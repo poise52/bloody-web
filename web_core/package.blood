@@ -1,0 +1,7 @@
+// Headless cross-platform web runtime core with zero FFI and pure Blood tests.
+Package {
+    name: "web_core"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+}

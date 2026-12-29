@@ -1,0 +1,191 @@
+// Pure Blood in-memory ScopedFs stub layer requiring zero capabilities.
+namespace web_fs
+
+priv struct StubFile {
+    priv path: str
+    priv data: Vec<u8>
+}
+
+priv struct StubStore {
+    priv files: Vec<StubFile>
+}
+
+pub layer ScopedFsStub(move policy: ScopedFsPolicy): ScopedFs {
+    let files: std.sync.Shared<std.sync.Mutex<StubStore>> =
+        std.sync.Shared.new_mutex<StubStore>(StubStore { files: Vec.new<StubFile>() })
+
+    fn read(path: str) -> Vec<u8> fails { web_core.WebError } {
+        stub_read(files, policy, path)?
+    }
+
+    fn read_text(path: str) -> str fails { web_core.WebError } {
+        let bytes = stub_read(files, policy, path)?
+        try {
+            std.bytes.to_str(bytes.view_of())?
+        } catch {
+            std.Malformed { .. } => fail web_core.WebError { kind: .InvalidPayload, detail: "file is not valid UTF-8" }
+        }
+    }
+
+    fn write(path: str, bytes: [u8]) fails { web_core.WebError } {
+        stub_write(files, policy, path, bytes)?
+    }
+
+    fn exists(path: str) -> bool fails { web_core.WebError } {
+        stub_exists(files, policy, path)?
+    }
+
+    fn list(path: str) -> Vec<str> fails { web_core.WebError } {
+        stub_list(files, policy, path)?
+    }
+
+    fn remove(path: str) fails { web_core.WebError } {
+        stub_remove(files, policy, path)?
+    }
+}
+
+priv fn stub_find(store: StubStore, canonical: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < store.files.len() {
+        if store.files[i].path == canonical {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn stub_store_read(mut store: StubStore, canonical: str, max_bytes: u64) -> Vec<u8> fails { web_core.WebError } {
+    let idx = match stub_find(store, canonical) {
+        .Some(i) => i
+        .None => fail web_core.WebError { kind: .InvalidPayload, detail: "file not found" }
+    }
+    let size = store.files[idx].data.len()
+    if size > max_bytes {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "file exceeds max read size" }
+    }
+    let out = Vec.with_capacity<u8>(size)
+    out.push_bytes(store.files[idx].data.view_of())
+    out
+}
+
+priv fn stub_store_write(mut store: StubStore, canonical: str, bytes: [u8]) -> () {
+    let data = Vec.with_capacity<u8>(bytes.len())
+    data.push_bytes(bytes)
+    match stub_find(store, canonical) {
+        .Some(i) => {
+            store.files[i].data = data
+        }
+        .None => {
+            store.files.push(StubFile { path: canonical.clone(), data: data })
+        }
+    }
+}
+
+priv fn stub_store_exists(store: StubStore, canonical: str) -> bool {
+    match stub_find(store, canonical) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+priv fn stub_store_list(store: StubStore, canonical: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for file in store.files {
+        if path_in_root(file.path, canonical) {
+            out.push(file.path.clone())
+        }
+    }
+    out
+}
+
+priv fn stub_store_remove(mut store: StubStore, canonical: str) -> () fails { web_core.WebError } {
+    let idx = match stub_find(store, canonical) {
+        .Some(i) => i
+        .None => fail web_core.WebError { kind: .InvalidPayload, detail: "file not found" }
+    }
+    try {
+        let _ = store.files.remove(idx)?
+    } catch {
+        std.NotFound { .. } => fail web_core.WebError { kind: .InvalidPayload, detail: "file not found" }
+    }
+}
+
+priv fn stub_read(
+    files: std.sync.Shared<std.sync.Mutex<StubStore>>,
+    policy: ScopedFsPolicy,
+    path: str,
+) -> Vec<u8> fails { web_core.WebError } {
+    let canonical = resolve_scoped_path(policy, path)?
+    let got: Result<Vec<u8>, web_core.WebError> = Result<Vec<u8>, web_core.WebError>.Ok(Vec.new<u8>())
+    std.sync.Shared.with_mutex<StubStore, ()>(files, |mut store: StubStore| {
+        got = try {
+            Result<Vec<u8>, web_core.WebError>.Ok(stub_store_read(mut store, canonical, policy.max_read_bytes)?)
+        } catch {
+            e => Result<Vec<u8>, web_core.WebError>.Err(e)
+        }
+    })
+    match got {
+        .Ok(data) => data
+        .Err(err) => fail err
+    }
+}
+
+priv fn stub_write(
+    files: std.sync.Shared<std.sync.Mutex<StubStore>>,
+    policy: ScopedFsPolicy,
+    path: str,
+    bytes: [u8],
+) -> () fails { web_core.WebError } {
+    let canonical = resolve_scoped_path(policy, path)?
+    std.sync.Shared.with_mutex<StubStore, ()>(files, |mut store: StubStore| {
+        stub_store_write(mut store, canonical, bytes)
+    })
+}
+
+priv fn stub_exists(
+    files: std.sync.Shared<std.sync.Mutex<StubStore>>,
+    policy: ScopedFsPolicy,
+    path: str,
+) -> bool fails { web_core.WebError } {
+    let canonical = resolve_scoped_path(policy, path)?
+    let found = false
+    std.sync.Shared.with_mutex<StubStore, ()>(files, |mut store: StubStore| {
+        found = stub_store_exists(store, canonical)
+    })
+    found
+}
+
+priv fn stub_list(
+    files: std.sync.Shared<std.sync.Mutex<StubStore>>,
+    policy: ScopedFsPolicy,
+    path: str,
+) -> Vec<str> fails { web_core.WebError } {
+    let canonical = resolve_scoped_path(policy, path)?
+    let got: Vec<str> = Vec.new<str>()
+    std.sync.Shared.with_mutex<StubStore, ()>(files, |mut store: StubStore| {
+        got = stub_store_list(store, canonical)
+    })
+    got
+}
+
+priv fn stub_remove(
+    files: std.sync.Shared<std.sync.Mutex<StubStore>>,
+    policy: ScopedFsPolicy,
+    path: str,
+) -> () fails { web_core.WebError } {
+    let canonical = resolve_scoped_path(policy, path)?
+    let got: Result<(), web_core.WebError> = Result<(), web_core.WebError>.Ok(())
+    std.sync.Shared.with_mutex<StubStore, ()>(files, |mut store: StubStore| {
+        got = try {
+            stub_store_remove(mut store, canonical)?
+            Result<(), web_core.WebError>.Ok(())
+        } catch {
+            e => Result<(), web_core.WebError>.Err(e)
+        }
+    })
+    match got {
+        .Ok(_) => ()
+        .Err(err) => fail err
+    }
+}

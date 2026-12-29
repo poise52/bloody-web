@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="description" content="bloody-web Vanilla TypeScript starter template" />
+    <title>bloody-web × Vanilla TS</title>
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+    <header class="app-header">
+      <h1>bloody-web starter</h1>
+      <p>Vanilla TypeScript + Vite talking to a Blood backend over IPC.</p>
+    </header>
+    <main id="main" class="app-main" tabindex="-1">
+      <form id="ping-form" class="ping-form">
+        <div class="field">
+          <label for="ping-message">Message</label>
+          <input
+            id="ping-message"
+            name="message"
+            type="text"
+            value="hello"
+            maxlength="200"
+            autocomplete="off"
+            aria-describedby="ping-hint"
+          />
+          <p id="ping-hint" class="hint">
+            Sent as the <code>message</code> argument of the <code>ping</code> command.
+          </p>
+        </div>
+        <button id="ping-button" type="submit">Ping backend</button>
+      </form>
+      <p id="ping-status" class="status" role="status" aria-live="polite" aria-atomic="true">
+        Ready.
+      </p>
+      <section aria-labelledby="reply-heading">
+        <h2 id="reply-heading">Latest reply</h2>
+        <p id="ping-reply" class="reply" data-source="idle">No reply yet.</p>
+      </section>
+    </main>
+    <footer class="app-footer">
+      <p>
+        Runs natively inside <code>bloody-web</code>; falls back to browser preview when
+        <code>__BLOODY_POST__</code> is unavailable.
+      </p>
+    </footer>
+    <noscript>
+      <p class="status">JavaScript is required to ping the backend.</p>
+    </noscript>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

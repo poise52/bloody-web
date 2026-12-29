@@ -1,0 +1,37 @@
+// Effectful WebView service contract and pure Blood stub layer for headless CI.
+namespace web_core
+
+pub service WebView {
+    fn backend_name() -> str
+    fn abi_version() -> u32
+    fn open_window(config: WindowConfig) -> u64 fails { WebError }
+    fn eval_js(window_id: u64, script: str) fails { WebError }
+    fn close_window(window_id: u64) fails { WebError }
+}
+
+pub layer WebViewStub: WebView {
+    fn backend_name() -> str { "stub" }
+    fn abi_version() -> u32 { 1 }
+
+    fn open_window(config: WindowConfig) -> u64 fails { WebError } {
+        if config.width == 0 || config.height == 0 {
+            fail WebError { kind: .WindowFailed, detail: "window dimensions must be positive" }
+        }
+        1
+    }
+
+    fn eval_js(window_id: u64, script: str) fails { WebError } {
+        if window_id == 0 {
+            fail WebError { kind: .InvalidHandle, detail: "invalid window handle" }
+        }
+        if script.len() == 0 {
+            fail WebError { kind: .EvalFailed, detail: "script must not be empty" }
+        }
+    }
+
+    fn close_window(window_id: u64) fails { WebError } {
+        if window_id == 0 {
+            fail WebError { kind: .InvalidHandle, detail: "invalid window handle" }
+        }
+    }
+}

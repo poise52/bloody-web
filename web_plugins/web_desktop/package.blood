@@ -1,0 +1,10 @@
+// Pure Blood desktop host plugin contract with headless stub and platform portal adapter.
+Package {
+    name: "web_desktop"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "web_core" }
+    ]
+}

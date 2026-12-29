@@ -1,0 +1,316 @@
+// Headless tests for desktop sanitization, clipboard limits, tray menu validation, and backends.
+namespace web_desktop
+
+priv fn repeated_text(total: u64) -> str {
+    let chunk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let out = ""
+    let i: u64 = 0
+    while i + 64 <= total {
+        out.push(chunk)
+        i += 64
+    }
+    while i < total {
+        out.push("a")
+        i += 1
+    }
+    out
+}
+
+priv fn dialog_rejected(title: str, filters: Vec<str>, default_dir: str) -> bool {
+    try {
+        let _ = FileDialogOptions.new(title, filters, default_dir)?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+}
+
+priv fn notification_rejected(title: str, body: str) -> bool {
+    try {
+        let _ = NotificationRequest.new(title, body)?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+}
+
+priv fn clipboard_rejected(text: str) -> bool {
+    try {
+        let _ = ClipboardText.new(text)?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+}
+
+priv fn tray_rejected(id: str, label: str, shortcut: str) -> bool {
+    try {
+        let _ = TrayMenuItem.new(id, label, shortcut)?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_hot_validators() -> bool {
+    !contains_control_chars("Report window")
+        && contains_control_chars("bad\ntext")
+        && is_shortcut_key("F12")
+        && !is_shortcut_key("F25")
+        && is_ascii_alnum('Z')
+        && shortcut_modifier_bit("Ctrl") == 4
+}
+
+test "desktop string validators stay zero allocation on safe inputs" {
+    assert check_hot_validators()
+}
+
+test "platform backend mapping covers all operating systems" {
+    assert backend_for_os(.MacOs) == .MacOsNative
+    assert backend_for_os(.Windows) == .WindowsNative
+    assert backend_for_os(.Linux) == .LinuxXdgPortal
+    assert backend_for_os(.Wasm) == .HeadlessStub
+    assert current_backend() == backend_for_os(std.os.target())
+    assert PlatformBackend.label(.MacOsNative) == "macos-native"
+    assert PlatformBackend.label(.WindowsNative) == "windows-native"
+    assert PlatformBackend.label(.LinuxXdgPortal) == "linux-xdg-portal-gtk-fallback"
+    assert PlatformBackend.label(.HeadlessStub) == "headless-stub"
+    let capabilities: Vec<DesktopCapability> = [.FileDialogs, .Notifications, .Clipboard, .TrayMenu]
+    for cap in capabilities {
+        assert PlatformBackend.supports(.MacOsNative, cap)
+        assert PlatformBackend.supports(.WindowsNative, cap)
+        assert PlatformBackend.supports(.LinuxXdgPortal, cap)
+        assert !PlatformBackend.supports(.HeadlessStub, cap)
+    }
+}
+
+test "FileDialogOptions sanitizes title filters and default directory" {
+    let filters: Vec<str> = ["*.txt", "*.md", "image_*"]
+    let options = FileDialogOptions.new("Open file", filters, "/sandbox")?
+    assert FileDialogOptions.title(options) == "Open file"
+    assert FileDialogOptions.filters(options).len() == 3
+    assert FileDialogOptions.default_dir(options) == "/sandbox"
+    let empty_dir_options = FileDialogOptions.new("Open", Vec.new<str>(), "")?
+    assert FileDialogOptions.default_dir(empty_dir_options) == ""
+    let windows_options = FileDialogOptions.new("Open", Vec.new<str>(), "C:/Data/sandbox")?
+    assert FileDialogOptions.default_dir(windows_options) == "C:/Data/sandbox"
+    let bad_title = repeated_text(MAX_DIALOG_TITLE_BYTES + 1)
+    assert dialog_rejected("", Vec.new<str>(), "/sandbox")
+    assert dialog_rejected(bad_title, Vec.new<str>(), "/sandbox")
+    assert dialog_rejected("bad\ntitle", Vec.new<str>(), "/sandbox")
+    assert dialog_rejected("bad\x00title", Vec.new<str>(), "/sandbox")
+    let many_filters = Vec.new<str>()
+    for _ in 0..MAX_DIALOG_FILTERS + 1 {
+        many_filters.push("*.txt")
+    }
+    assert dialog_rejected("Open", many_filters, "/sandbox")
+    let empty_filter: Vec<str> = [""]
+    assert dialog_rejected("Open", empty_filter, "/sandbox")
+    let slash_filter: Vec<str> = ["../secret"]
+    assert dialog_rejected("Open", slash_filter, "/sandbox")
+    let backslash_filter: Vec<str> = ["dir\\file"]
+    assert dialog_rejected("Open", backslash_filter, "/sandbox")
+    let long_filter: Vec<str> = [repeated_text(MAX_DIALOG_FILTER_BYTES + 1)]
+    assert dialog_rejected("Open", long_filter, "/sandbox")
+    assert dialog_rejected("Open", Vec.new<str>(), "relative/dir")
+    assert dialog_rejected("Open", Vec.new<str>(), "/sandbox/../secret")
+    assert dialog_rejected("Open", Vec.new<str>(), "/sandbox\\secret")
+    assert dialog_rejected("Open", Vec.new<str>(), "/sandbox/\x00bad")
+    let long_dir = repeated_text(MAX_DEFAULT_DIR_BYTES + 1)
+    assert dialog_rejected("Open", Vec.new<str>(), long_dir)
+}
+
+test "NotificationRequest enforces title body limits and control rejection" {
+    let title = repeated_text(MAX_NOTIFICATION_TITLE_BYTES)
+    let body = repeated_text(MAX_NOTIFICATION_BODY_BYTES)
+    let request = NotificationRequest.new(title, body)?
+    assert NotificationRequest.title(request).len() == MAX_NOTIFICATION_TITLE_BYTES
+    assert NotificationRequest.body(request).len() == MAX_NOTIFICATION_BODY_BYTES
+    let long_title = repeated_text(MAX_NOTIFICATION_TITLE_BYTES + 1)
+    let long_body = repeated_text(MAX_NOTIFICATION_BODY_BYTES + 1)
+    let empty = NotificationRequest.new("Build complete", "")?
+    assert NotificationRequest.body(empty) == ""
+    assert notification_rejected("", "body")
+    assert notification_rejected(long_title, "body")
+    assert notification_rejected("title", long_body)
+    assert notification_rejected("bad\ntitle", "body")
+    assert notification_rejected("title", "bad\tbody")
+    assert notification_rejected("title", "bad\x00body")
+    assert notification_rejected("title", "bad\x7fbody")
+}
+
+test "ClipboardText accepts one MiB boundary and rejects larger input" {
+    let small = ClipboardText.new("hello clipboard")?
+    assert ClipboardText.text(small) == "hello clipboard"
+    let boundary = repeated_text(MAX_CLIPBOARD_BYTES)
+    let accepted = ClipboardText.new(boundary)?
+    assert ClipboardText.text(accepted).len() == MAX_CLIPBOARD_BYTES
+    let oversized = repeated_text(MAX_CLIPBOARD_BYTES + 1)
+    assert clipboard_rejected(oversized)
+}
+
+test "TrayMenuItem validates id label and shortcut grammar" {
+    let item = TrayMenuItem.new("open_dashboard", "Open Dashboard", "CmdOrCtrl+Shift+O")?
+    assert TrayMenuItem.id(item) == "open_dashboard"
+    assert TrayMenuItem.label(item) == "Open Dashboard"
+    assert TrayMenuItem.shortcut(item) == "CmdOrCtrl+Shift+O"
+    let no_shortcut = TrayMenuItem.new("health", "Health", "")?
+    assert TrayMenuItem.shortcut(no_shortcut) == ""
+    let function_key = TrayMenuItem.new("refresh", "Refresh", "Alt+F12")?
+    assert TrayMenuItem.shortcut(function_key) == "Alt+F12"
+    let long_id = repeated_text(MAX_TRAY_ID_BYTES + 1)
+    let long_label = repeated_text(MAX_TRAY_LABEL_BYTES + 1)
+    let long_shortcut = repeated_text(MAX_TRAY_SHORTCUT_BYTES + 1)
+    assert tray_rejected("", "Label", "")
+    assert tray_rejected("bad id", "Label", "")
+    assert tray_rejected("bad/id", "Label", "")
+    assert tray_rejected("bad\nid", "Label", "")
+    assert tray_rejected(long_id, "Label", "")
+    assert tray_rejected("ok", "", "")
+    assert tray_rejected("ok", "bad\nlabel", "")
+    assert tray_rejected("ok", long_label, "")
+    assert tray_rejected("ok", "Label", "Open")
+    assert tray_rejected("ok", "Label", "Ctrl+")
+    assert tray_rejected("ok", "Label", "+O")
+    assert tray_rejected("ok", "Label", "Ctrl+Ctrl+O")
+    assert tray_rejected("ok", "Label", "Hyper+O")
+    assert tray_rejected("ok", "Label", "Ctrl+!")
+    assert tray_rejected("ok", "Label", "Ctrl+F25")
+    assert tray_rejected("ok", "Label", "Ctrl+F01")
+    assert tray_rejected("ok", "Label", "Ctrl+\x00O")
+    assert tray_rejected("ok", "Label", long_shortcut)
+}
+
+test "DesktopHostStub runs all operations deterministically headless" {
+    provide { DesktopHostStub } {
+        assert DesktopHost.backend_kind() == .HeadlessStub
+        let filters: Vec<str> = ["*.txt"]
+        let options = FileDialogOptions.new("Open file", filters, "/sandbox")?
+        match DesktopHost.open_file_dialog(options)? {
+            .Some(path) => assert path == "/sandbox/open.txt"
+            .None => assert false
+        }
+        match DesktopHost.save_file_dialog(options)? {
+            .Some(path) => assert path == "/sandbox/save.txt"
+            .None => assert false
+        }
+        let fallback_options = FileDialogOptions.new("Open", Vec.new<str>(), "")?
+        match DesktopHost.open_file_dialog(fallback_options)? {
+            .Some(path) => assert path == "/open.txt"
+            .None => assert false
+        }
+        let request = NotificationRequest.new("Build", "Finished")?
+        DesktopHost.notify(request)?
+        let items = Vec.new<TrayMenuItem>()
+        items.push(TrayMenuItem.new("open", "Open", "CmdOrCtrl+O")?)
+        DesktopHost.set_tray_menu(items)?
+        assert DesktopHost.clipboard_read()? == ""
+        let clip = ClipboardText.new("stub clipboard")?
+        DesktopHost.clipboard_write(clip)?
+        assert DesktopHost.clipboard_read()? == "stub clipboard"
+    }
+}
+
+test "DesktopHostStub rejects bypassed invalid values and duplicate tray ids" {
+    provide { DesktopHostStub } {
+        let bad_options = FileDialogOptions {
+            title: "bad\ntitle"
+            filters: Vec.new<str>()
+            default_dir: "/sandbox"
+        }
+        let rejected_dialog = try {
+            let _ = DesktopHost.open_file_dialog(bad_options)?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert rejected_dialog
+        let bad_request = NotificationRequest { title: "title", body: "bad\x00body" }
+        let rejected_notify = try {
+            DesktopHost.notify(bad_request)?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert rejected_notify
+        let duplicate = Vec.new<TrayMenuItem>()
+        duplicate.push(TrayMenuItem.new("same", "First", "")?)
+        duplicate.push(TrayMenuItem.new("same", "Second", "")?)
+        let rejected_menu = try {
+            DesktopHost.set_tray_menu(duplicate)?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert rejected_menu
+        let oversized = ClipboardText { text: repeated_text(MAX_CLIPBOARD_BYTES + 1) }
+        let rejected_clip = try {
+            DesktopHost.clipboard_write(oversized)?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert rejected_clip
+    }
+}
+
+test "DesktopHostPortal capability gate fails closed for headless backend" {
+    let denied = try {
+        ensure_capability(.HeadlessStub, .FileDialogs)?
+        false
+    } catch {
+        err => err.kind == .HostUnavailable
+    }
+    assert denied
+}
+
+@target(os: "macos")
+test "DesktopHostPortal selects macOS native backend" {
+    provide { DesktopHostPortal } {
+        assert DesktopHost.backend_kind() == .MacOsNative
+        let options = FileDialogOptions.new("Open", Vec.new<str>(), "/sandbox")?
+        assert DesktopHost.open_file_dialog(options)?.is_some()
+    }
+}
+
+@target(os: "windows")
+test "DesktopHostPortal selects Windows native backend" {
+    provide { DesktopHostPortal } {
+        assert DesktopHost.backend_kind() == .WindowsNative
+        let options = FileDialogOptions.new("Open", Vec.new<str>(), "/sandbox")?
+        assert DesktopHost.open_file_dialog(options)?.is_some()
+    }
+}
+
+@target(os: "linux")
+test "DesktopHostPortal selects Linux xdg portal fallback backend" {
+    provide { DesktopHostPortal } {
+        assert DesktopHost.backend_kind() == .LinuxXdgPortal
+        let options = FileDialogOptions.new("Open", Vec.new<str>(), "/sandbox")?
+        assert DesktopHost.open_file_dialog(options)?.is_some()
+    }
+}
+
+test "DesktopHostPortal checks capabilities and runs desktop operations" {
+    if std.os.target() is .Wasm {
+        return
+    }
+    provide { DesktopHostPortal } {
+        assert DesktopHost.backend_kind() == current_backend()
+        let filters: Vec<str> = ["*.txt"]
+        let options = FileDialogOptions.new("Save file", filters, "/sandbox")?
+        match DesktopHost.save_file_dialog(options)? {
+            .Some(path) => assert path == "/sandbox/save.txt"
+            .None => assert false
+        }
+        let request = NotificationRequest.new("Portal", "Ready")?
+        DesktopHost.notify(request)?
+        let clip = ClipboardText.new("portal clipboard")?
+        DesktopHost.clipboard_write(clip)?
+        assert DesktopHost.clipboard_read()? == "portal clipboard"
+        let items = Vec.new<TrayMenuItem>()
+        items.push(TrayMenuItem.new("quit", "Quit", "CmdOrCtrl+Q")?)
+        DesktopHost.set_tray_menu(items)?
+    }
+}

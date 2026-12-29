@@ -1,0 +1,153 @@
+// Headless tests for web_store validation, pure in-memory stub, and scoped live layer.
+namespace web_store
+
+priv fn make_key(len: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0
+    while i < len {
+        out.push_byte(97)
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn make_value(len: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(len)
+    let i: u64 = 0
+    while i < len {
+        out.push(97)
+        i += 1
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_key_limits_with_zero_heap() -> bool {
+    MAX_KEY_BYTES == 256 && MAX_VALUE_BYTES == 1048576
+}
+
+test "store limits match documented constants" {
+    assert check_key_limits_with_zero_heap()
+}
+
+test "validate_key rejects empty NUL separators and oversize keys" {
+    validate_key("plain")?
+    let empty = try { validate_key("")?; false } catch { err => err.kind == .InvalidKey }
+    assert empty
+    let nul = try { validate_key("a\x00b")?; false } catch { err => err.kind == .InvalidKey }
+    assert nul
+    let slash = try { validate_key("a/b")?; false } catch { err => err.kind == .InvalidKey }
+    assert slash
+    let backslash = try { validate_key("a\\b")?; false } catch { err => err.kind == .InvalidKey }
+    assert backslash
+    let too_long = try { validate_key(make_key(MAX_KEY_BYTES + 1))?; false } catch { err => err.kind == .KeyTooLarge }
+    assert too_long
+    try { validate_key(make_key(MAX_KEY_BYTES))? } catch { err => fail err }
+    let big = make_value(MAX_VALUE_BYTES + 1)
+    let value_too_big = try { validate_value(big.view_of())?; false } catch { err => err.kind == .ValueTooLarge }
+    assert value_too_big
+}
+
+test "KeyValueStoreStub round trips values and lists sorted keys" {
+    provide { KeyValueStoreStub } {
+        assert KeyValueStore.list_keys()?.len() == 0
+        KeyValueStore.set("beta", b"two")?
+        KeyValueStore.set("alpha", b"one")?
+        assert KeyValueStore.get("alpha")? == b"one"
+        assert KeyValueStore.get("beta")? == b"two"
+        KeyValueStore.set("alpha", b"updated")?
+        assert KeyValueStore.get("alpha")? == b"updated"
+        let keys = KeyValueStore.list_keys()?
+        assert keys.len() == 2
+        assert keys[0] == "alpha"
+        assert keys[1] == "beta"
+        KeyValueStore.delete("alpha")?
+        assert KeyValueStore.list_keys()?.len() == 1
+        KeyValueStore.clear()?
+        assert KeyValueStore.list_keys()?.len() == 0
+    }
+}
+
+test "KeyValueStoreStub reports missing keys as not found" {
+    provide { KeyValueStoreStub } {
+        let missing_get = try { let _ = KeyValueStore.get("absent")?; false } catch { err => err.kind == .NotFound }
+        assert missing_get
+        let missing_delete = try { let _ = KeyValueStore.delete("absent")?; false } catch { err => err.kind == .NotFound }
+        assert missing_delete
+    }
+}
+
+test "KeyValueStoreStub rejects invalid keys and oversize values" {
+    provide { KeyValueStoreStub } {
+        let empty = try { let _ = KeyValueStore.set("", b"x")?; false } catch { err => err.kind == .InvalidKey }
+        assert empty
+        let nul = try { let _ = KeyValueStore.set("a\x00b", b"x")?; false } catch { err => err.kind == .InvalidKey }
+        assert nul
+        let slash = try { let _ = KeyValueStore.set("a/b", b"x")?; false } catch { err => err.kind == .InvalidKey }
+        assert slash
+        let backslash = try { let _ = KeyValueStore.set("a\\b", b"x")?; false } catch { err => err.kind == .InvalidKey }
+        assert backslash
+        let too_long = try { let _ = KeyValueStore.set(make_key(MAX_KEY_BYTES + 1), b"x")?; false } catch { err => err.kind == .KeyTooLarge }
+        assert too_long
+        let max_key = make_key(MAX_KEY_BYTES)
+        KeyValueStore.set(max_key, b"ok")?
+        assert KeyValueStore.get(max_key)? == b"ok"
+        let big = make_value(MAX_VALUE_BYTES + 1)
+        let too_big = try { let _ = KeyValueStore.set("big", big.view_of())?; false } catch { err => err.kind == .ValueTooLarge }
+        assert too_big
+        let max_value = make_value(MAX_VALUE_BYTES)
+        KeyValueStore.set("max", max_value.view_of())?
+        assert KeyValueStore.get("max")?.len() == MAX_VALUE_BYTES
+    }
+}
+
+test "KeyValueStoreLive persists keys inside root with encoded names" {
+    let root = "/store"
+    provide { std.sys.MemFs, KeyValueStoreLive(root) } {
+        assert KeyValueStore.list_keys()?.len() == 0
+        KeyValueStore.set("greeting", b"hello")?
+        KeyValueStore.set("..", b"safe")?
+        assert KeyValueStore.get("greeting")? == b"hello"
+        assert KeyValueStore.get("..")? == b"safe"
+        let keys = KeyValueStore.list_keys()?
+        assert keys.len() == 2
+        assert keys[0] == ".."
+        assert keys[1] == "greeting"
+        let files = std.sys.Fs.list("/store")?
+        assert files.len() == 2
+        let has_encoded = false
+        for file in files {
+            if file.name == "2e2e.kv" {
+                has_encoded = true
+            }
+        }
+        assert has_encoded
+        KeyValueStore.set("greeting", b"bye")?
+        assert KeyValueStore.get("greeting")? == b"bye"
+        KeyValueStore.delete("greeting")?
+        let missing = try { let _ = KeyValueStore.get("greeting")?; false } catch { err => err.kind == .NotFound }
+        assert missing
+        KeyValueStore.clear()?
+        assert KeyValueStore.list_keys()?.len() == 0
+    }
+}
+
+test "KeyValueStoreLive rejects unsafe keys roots and oversize values" {
+    let root = "/store"
+    provide { std.sys.MemFs, KeyValueStoreLive(root) } {
+        let slash = try { let _ = KeyValueStore.set("../escape", b"x")?; false } catch { err => err.kind == .InvalidKey }
+        assert slash
+        let nul = try { let _ = KeyValueStore.get("bad\x00key")?; false } catch { err => err.kind == .InvalidKey }
+        assert nul
+        let big = make_value(MAX_VALUE_BYTES + 1)
+        let too_big = try { let _ = KeyValueStore.set("big", big.view_of())?; false } catch { err => err.kind == .ValueTooLarge }
+        assert too_big
+        let missing = try { let _ = KeyValueStore.get("missing")?; false } catch { err => err.kind == .NotFound }
+        assert missing
+    }
+    let relative = "relative/store"
+    provide { std.sys.MemFs, KeyValueStoreLive(relative) } {
+        let invalid_root = try { let _ = KeyValueStore.set("k", b"v")?; false } catch { err => err.kind == .InvalidRoot }
+        assert invalid_root
+    }
+}

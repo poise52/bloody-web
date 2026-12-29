@@ -1,0 +1,258 @@
+// Headless tests for signed update manifests, semver ordering, and Ed25519 verification.
+namespace cli
+
+priv fn repeated_hex(ch: str, count: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < count {
+        out.push(ch)
+        i += 1
+    }
+    out
+}
+
+priv fn manifest_json(
+    version: str,
+    url: str,
+    sha256_hex: str,
+    signature_hex: str,
+    pub_key_id: str,
+) -> str {
+    "{\"version\":\"$version\",\"url\":\"$url\",\"sha256_hex\":\"$sha256_hex\",\"signature_hex\":\"$signature_hex\",\"pub_key_id\":\"$pub_key_id\"}"
+}
+
+priv fn key_id_for(seed: [u8; 32]) -> str {
+    std.enc.hex_32(std.crypto.ed25519_public(seed))
+}
+
+priv fn build_signed_manifest(
+    signing_seed: [u8; 32],
+    key_id: str,
+    version: str,
+    url: str,
+    sha256_hex: str,
+) -> str fails { UpdateError } {
+    let draft = UpdateManifest {
+        version: parse_semver(version)?
+        url: url.clone()
+        sha256_hex: sha256_hex.clone()
+        signature_hex: ""
+        pub_key_id: key_id.clone()
+    }
+    let payload = update_signing_payload(draft)
+    let payload_bytes = std.bytes.of_str(payload)
+    let signature = std.crypto.ed25519_sign_bytes(signing_seed, payload_bytes.view_of())
+    let signature_hex = std.enc.hex_str(signature)
+    manifest_json(version, url, sha256_hex, signature_hex, key_id)
+}
+
+priv fn semver_rejected(text: str) -> bool {
+    try {
+        let _ = parse_semver(text)?
+        false
+    } catch {
+        err => err.kind == .InvalidSemver
+    }
+}
+
+priv fn manifest_rejects(json: str, expected: UpdateErrorKind) -> bool {
+    try {
+        let _ = parse_update_manifest(json)?
+        false
+    } catch {
+        err => err.kind == expected
+    }
+}
+
+priv fn evaluate_rejects(
+    current: str,
+    json: str,
+    trusted_key_id: str,
+    expected: UpdateErrorKind,
+) -> bool needs { SignatureVerifier } {
+    try {
+        let _ = evaluate_update(current, json, trusted_key_id)?
+        false
+    } catch {
+        err => err.kind == expected
+    }
+}
+
+test "semver parser accepts strict versions and compares in order" {
+    let v = parse_semver("1.2.3")?
+    assert v == Semver { major: 1, minor: 2, patch: 3 }
+    assert parse_semver("0.0.0")? == Semver { major: 0, minor: 0, patch: 0 }
+    assert parse_semver("10.20.30")? == Semver { major: 10, minor: 20, patch: 30 }
+    let a = parse_semver("1.2.3")?
+    let b = parse_semver("1.2.4")?
+    let c = parse_semver("1.3.0")?
+    let d = parse_semver("2.0.0")?
+    let big = parse_semver("1.10.0")?
+    let small = parse_semver("1.9.9")?
+    assert compare_semver(a, a) == .Equal
+    assert compare_semver(a, b) == .Less
+    assert compare_semver(b, a) == .Greater
+    assert compare_semver(a, c) == .Less
+    assert compare_semver(c, d) == .Less
+    assert compare_semver(d, c) == .Greater
+    assert compare_semver(small, big) == .Less
+    assert compare_semver(big, small) == .Greater
+}
+
+test "semver parser rejects malformed numeric components and overflow" {
+    assert semver_rejected("")
+    assert semver_rejected("1")
+    assert semver_rejected("1.2")
+    assert semver_rejected("1.2.3.4")
+    assert semver_rejected("v1.2.3")
+    assert semver_rejected("1.2.3-beta")
+    assert semver_rejected("1.2.3+build")
+    assert semver_rejected("01.2.3")
+    assert semver_rejected("1.02.3")
+    assert semver_rejected("1.2.-3")
+    assert semver_rejected("1..3")
+    assert semver_rejected("1.2.")
+    assert semver_rejected(".1.2")
+    assert semver_rejected("1.2.x")
+    assert semver_rejected("18446744073709551616.0.0")
+}
+
+test "manifest parser reads valid signed metadata with strict hex formats" {
+    let sha = repeated_hex("a", 64)
+    let sig = repeated_hex("b", 128)
+    let key = repeated_hex("c", 64)
+    let json = manifest_json("1.4.0", "https://releases.example.com/v1.4.0.tar.gz", sha, sig, key)
+    let parsed = parse_update_manifest(json)?
+    assert parsed.version == Semver { major: 1, minor: 4, patch: 0 }
+    assert parsed.url == "https://releases.example.com/v1.4.0.tar.gz"
+    assert parsed.sha256_hex == sha
+    assert parsed.signature_hex == sig
+    assert parsed.pub_key_id == key
+}
+
+test "manifest parser rejects malformed JSON missing fields and trailing data" {
+    assert manifest_rejects("{not json", .InvalidManifest)
+    assert manifest_rejects("", .InvalidManifest)
+    assert manifest_rejects("[]", .InvalidManifest)
+    assert manifest_rejects("{\"version\":\"1.0.0\"}", .InvalidManifest)
+    let sha = repeated_hex("a", 64)
+    let sig = repeated_hex("b", 128)
+    let key = repeated_hex("c", 64)
+    let valid = manifest_json("1.0.0", "https://example.com/app.tar.gz", sha, sig, key)
+    assert manifest_rejects("$valid trailing", .InvalidManifest)
+    let wrong_type = "{\"version\":1,\"url\":\"https://example.com/app\",\"sha256_hex\":\"$sha\",\"signature_hex\":\"$sig\",\"pub_key_id\":\"$key\"}"
+    assert manifest_rejects(wrong_type, .InvalidManifest)
+}
+
+test "manifest parser enforces https-only release urls" {
+    let sha = repeated_hex("a", 64)
+    let sig = repeated_hex("b", 128)
+    let key = repeated_hex("c", 64)
+    let http = manifest_json("1.0.0", "http://example.com/app.tar.gz", sha, sig, key)
+    assert manifest_rejects(http, .InsecureUrl)
+    let empty_host = manifest_json("1.0.0", "https:///app.tar.gz", sha, sig, key)
+    assert manifest_rejects(empty_host, .InsecureUrl)
+    let credentials = manifest_json("1.0.0", "https://user@evil.example/app.tar.gz", sha, sig, key)
+    assert manifest_rejects(credentials, .InsecureUrl)
+    let spaces = manifest_json("1.0.0", "https://example.com/app bad.tar.gz", sha, sig, key)
+    assert manifest_rejects(spaces, .InsecureUrl)
+    let ftp = manifest_json("1.0.0", "ftp://example.com/app.tar.gz", sha, sig, key)
+    assert manifest_rejects(ftp, .InsecureUrl)
+}
+
+test "manifest parser enforces exact sha256 and signature hex lengths" {
+    let sha = repeated_hex("a", 64)
+    let sig = repeated_hex("b", 128)
+    let key = repeated_hex("c", 64)
+    let short_hash = manifest_json("1.0.0", "https://example.com/app.tar.gz", repeated_hex("a", 63), sig, key)
+    assert manifest_rejects(short_hash, .InvalidHashFormat)
+    let long_hash = manifest_json("1.0.0", "https://example.com/app.tar.gz", repeated_hex("a", 65), sig, key)
+    assert manifest_rejects(long_hash, .InvalidHashFormat)
+    let non_hex_hash = manifest_json("1.0.0", "https://example.com/app.tar.gz", repeated_hex("g", 64), sig, key)
+    assert manifest_rejects(non_hex_hash, .InvalidHashFormat)
+    let short_sig = manifest_json("1.0.0", "https://example.com/app.tar.gz", sha, repeated_hex("b", 127), key)
+    assert manifest_rejects(short_sig, .InvalidSignatureFormat)
+    let long_sig = manifest_json("1.0.0", "https://example.com/app.tar.gz", sha, repeated_hex("b", 129), key)
+    assert manifest_rejects(long_sig, .InvalidSignatureFormat)
+    let non_hex_sig = manifest_json("1.0.0", "https://example.com/app.tar.gz", sha, repeated_hex("z", 128), key)
+    assert manifest_rejects(non_hex_sig, .InvalidSignatureFormat)
+    let bad_version = manifest_json("1.2", "https://example.com/app.tar.gz", sha, sig, key)
+    assert manifest_rejects(bad_version, .InvalidSemver)
+}
+
+test "SignatureVerifierStub verifies real Ed25519 signatures and rejects tampering" {
+    provide { SignatureVerifierStub } {
+        let seed: [u8; 32] = [7; 32]
+        let public_key = std.crypto.ed25519_public(seed)
+        let message = std.bytes.of_str("bloody-web-update-v1\n2.0.0\nhttps://example.com/app\n")
+        let signature = std.crypto.ed25519_sign_bytes(seed, message.view_of())
+        assert SignatureVerifier.verify_ed25519(public_key, message.view_of(), signature)
+        let zero_sig: [u8; 64] = [0; 64]
+        assert !SignatureVerifier.verify_ed25519(public_key, message.view_of(), zero_sig)
+        let short_sig: [u8; 63] = [0; 63]
+        assert !SignatureVerifier.verify_ed25519(public_key, message.view_of(), short_sig)
+        let other_message = std.bytes.of_str("bloody-web-update-v1\n2.0.1\nhttps://example.com/app\n")
+        assert !SignatureVerifier.verify_ed25519(public_key, other_message.view_of(), signature)
+    }
+}
+
+test "evaluate_update accepts a newer signed manifest for trusted key" {
+    provide { SignatureVerifierStub } {
+        let seed: [u8; 32] = [7; 32]
+        let key_id = key_id_for(seed)
+        let sha = repeated_hex("a", 64)
+        let url = "https://releases.example.com/bloody-web/v2.4.0.tar.gz"
+        let json = build_signed_manifest(seed, key_id, "2.4.0", url, sha)?
+        let accepted = evaluate_update("2.3.9", json, key_id)?
+        assert accepted.version == Semver { major: 2, minor: 4, patch: 0 }
+        assert accepted.url == url
+        assert accepted.sha256_hex == sha
+        assert accepted.pub_key_id == key_id
+    }
+}
+
+test "evaluate_update rejects downgrade and equal version" {
+    provide { SignatureVerifierStub } {
+        let seed: [u8; 32] = [7; 32]
+        let key_id = key_id_for(seed)
+        let sha = repeated_hex("a", 64)
+        let url = "https://releases.example.com/bloody-web/v1.2.3.tar.gz"
+        let older = build_signed_manifest(seed, key_id, "1.2.2", url, sha)?
+        assert evaluate_rejects("1.2.3", older, key_id, .Downgrade)
+        let same = build_signed_manifest(seed, key_id, "1.2.3", url, sha)?
+        assert evaluate_rejects("1.2.3", same, key_id, .NotNewer)
+        let newer = build_signed_manifest(seed, key_id, "1.10.0", url, sha)?
+        assert evaluate_rejects("1.9.9", newer, key_id, .Downgrade) == false
+    }
+}
+
+test "evaluate_update rejects insecure url bad hash and malformed json" {
+    provide { SignatureVerifierStub } {
+        let seed: [u8; 32] = [7; 32]
+        let key_id = key_id_for(seed)
+        let sha = repeated_hex("a", 64)
+        let http = build_signed_manifest(seed, key_id, "2.0.0", "http://example.com/app.tar.gz", sha)?
+        assert evaluate_rejects("1.0.0", http, key_id, .InsecureUrl)
+        let bad_hash = build_signed_manifest(seed, key_id, "2.0.0", "https://example.com/app.tar.gz", "abc")?
+        assert evaluate_rejects("1.0.0", bad_hash, key_id, .InvalidHashFormat)
+        assert evaluate_rejects("1.0.0", "{broken", key_id, .InvalidManifest)
+    }
+}
+
+test "evaluate_update rejects untrusted signer and invalid signature" {
+    provide { SignatureVerifierStub } {
+        let seed: [u8; 32] = [7; 32]
+        let wrong_seed: [u8; 32] = [9; 32]
+        let key_id = key_id_for(seed)
+        let other_key_id = key_id_for(wrong_seed)
+        let sha = repeated_hex("a", 64)
+        let url = "https://releases.example.com/bloody-web/v2.0.0.tar.gz"
+        let signed_by_other = build_signed_manifest(seed, key_id, "2.0.0", url, sha)?
+        assert evaluate_rejects("1.0.0", signed_by_other, other_key_id, .UntrustedKey)
+        let bad_signature = build_signed_manifest(wrong_seed, key_id, "2.0.0", url, sha)?
+        assert evaluate_rejects("1.0.0", bad_signature, key_id, .SignatureInvalid)
+        let non_hex_key = "not-a-valid-key-id"
+        let untrusted = build_signed_manifest(seed, non_hex_key, "2.0.0", url, sha)?
+        assert evaluate_rejects("1.0.0", untrusted, non_hex_key, .InvalidKeyId)
+    }
+}

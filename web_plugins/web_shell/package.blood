@@ -1,0 +1,10 @@
+// Scoped process and safe HTTP capability plugin manifest.
+Package {
+    name: "web_shell"
+    version: "0.1.0"
+    caps: [.Process, .Net]
+    test_caps: []
+    deps: [
+        Dep { name: "web_core" }
+    ]
+}

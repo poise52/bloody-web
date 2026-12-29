@@ -1,0 +1,306 @@
+// Verification tests for the web_host C23 ABI bridge and WebHostLive layer.
+namespace web_host
+
+priv fn secure_ping_handler(call: web_core.IpcCall) -> web_core.HandlerOutcome {
+    let _ = call
+    web_core.HandlerOutcome.Ok { body: "\"pong\"" }
+}
+
+test "dispatch_ipc_checked allows trusted origin and authorized command" {
+    let commands = web_core.CommandRegistry.new()
+    assert commands.register_public("ping", .None, secure_ping_handler)
+    let policy = web_core.OriginPolicy.default()
+    let acl = web_core.CommandAcl.new(1)
+    assert acl.allow("ping")
+    let response = dispatch_ipc_checked(
+        1,
+        "bloody://localhost",
+        true,
+        b"{\"id\":5,\"cmd\":\"ping\"}",
+        policy,
+        acl,
+        commands,
+        [],
+    )
+    assert response.id == 5
+    assert response.ok
+    assert response.body.contains("\"result\":\"pong\"")
+}
+
+test "dispatch_ipc_checked rejects untrusted origin with permission denied" {
+    let commands = web_core.CommandRegistry.new()
+    assert commands.register_public("ping", .None, secure_ping_handler)
+    let policy = web_core.OriginPolicy.default()
+    let acl = web_core.CommandAcl.new(1)
+    assert acl.allow("ping")
+    let response = dispatch_ipc_checked(
+        1,
+        "https://evil.example",
+        true,
+        b"{\"id\":6,\"cmd\":\"ping\"}",
+        policy,
+        acl,
+        commands,
+        [],
+    )
+    assert !response.ok
+    assert response.id == 6
+    assert response.body.contains("\"code\":-32001")
+}
+
+test "dispatch_ipc_checked rejects subframe dispatch with permission denied" {
+    let commands = web_core.CommandRegistry.new()
+    assert commands.register_public("ping", .None, secure_ping_handler)
+    let policy = web_core.OriginPolicy.default()
+    let acl = web_core.CommandAcl.new(1)
+    assert acl.allow("ping")
+    let response = dispatch_ipc_checked(
+        1,
+        "bloody://localhost",
+        false,
+        b"{\"id\":7,\"cmd\":\"ping\"}",
+        policy,
+        acl,
+        commands,
+        [],
+    )
+    assert !response.ok
+    assert response.id == 7
+    assert response.body.contains("\"code\":-32001")
+}
+
+test "dispatch_ipc_checked rejects unauthorized command with permission denied" {
+    let commands = web_core.CommandRegistry.new()
+    assert commands.register_public("ping", .None, secure_ping_handler)
+    assert commands.register_public("admin", .None, secure_ping_handler)
+    let policy = web_core.OriginPolicy.default()
+    let acl = web_core.CommandAcl.new(1)
+    assert acl.allow("ping")
+    let response = dispatch_ipc_checked(
+        1,
+        "bloody://localhost",
+        true,
+        b"{\"id\":8,\"cmd\":\"admin\"}",
+        policy,
+        acl,
+        commands,
+        [],
+    )
+    assert !response.ok
+    assert response.id == 8
+    assert response.body.contains("\"code\":-32001")
+}
+
+test "WebHostSys reports bw_abi version 1 and matching codes" {
+    provide { WebHostSys } {
+        assert WebHostSys.abi_version() == 1
+        assert BW_EVENT_NONE == 0
+        assert BW_EVENT_RESIZE == 1
+        assert BW_EVENT_FOCUS == 2
+        assert BW_EVENT_CLOSE == 3
+        assert BW_EVENT_IPC_READY == 4
+        assert BW_EVENT_PROTOCOL_READY == 5
+        assert BW_POLL_NONE == 0
+        assert BW_POLL_READY == 1
+        assert BW_POLL_TRUNCATED == 2
+        assert BW_POLL_INVALID == 3
+        assert BW_OK == 0
+        assert BW_ERR_INVALID_HANDLE == 2
+        assert BW_ERR_STALE_REQUEST == 10
+    }
+}
+
+test "WebHostLive delegates abi_version through WebView service" {
+    provide { WebHostSys, WebHostLive } {
+        assert web_core.WebView.backend_name() == "native-host"
+        assert web_core.WebView.abi_version() == 1
+    }
+}
+
+test "native bindings reject invalid handle 0 without crashing" {
+    provide { WebHostSys } {
+        let event = RawWebEvent {
+            kind: 0,
+            flags: 0,
+            width: 0,
+            height: 0,
+            window_id: 0,
+            payload_len: 0,
+        }
+        let got = WebHostSys.window_poll_event(0, mut event)
+        assert got == 0
+        assert event.kind == BW_EVENT_NONE
+
+        let script = std.bytes.of_str("1")
+        defer keep(script)
+        assert WebHostSys.window_eval_js(0, script.view_of(), script.len()) == BW_ERR_INVALID_HANDLE
+
+        let url = std.bytes.of_str("bloody://localhost/")
+        defer keep(url)
+        assert WebHostSys.window_navigate(0, url.view_of(), url.len()) == BW_ERR_INVALID_HANDLE
+
+        let title = std.bytes.of_str("title")
+        defer keep(title)
+        assert WebHostSys.window_set_title(0, title.view_of(), title.len()) == BW_ERR_INVALID_HANDLE
+
+        let req_id = 0
+        let url_len = 0
+        let url_buf = Vec.filled<u8>(64, 0)
+        defer keep(url_buf)
+        let poll_result = WebHostSys.window_poll_protocol_request(
+            0,
+            mut req_id,
+            mut url_buf.view_of_mut(),
+            64,
+            mut url_len,
+        )
+        assert poll_result == BW_POLL_INVALID
+        assert req_id == 0
+        assert url_len == 0
+
+        let mime = std.bytes.of_str("text/plain")
+        defer keep(mime)
+        let csp = std.bytes.of_str(web_core.DEFAULT_CSP)
+        defer keep(csp)
+        let body = std.bytes.of_str("ok")
+        defer keep(body)
+        let protocol_rc = WebHostSys.window_respond_protocol(
+            0,
+            1,
+            200,
+            mime.view_of(),
+            mime.len(),
+            csp.view_of(),
+            csp.len(),
+            body.view_of(),
+            body.len(),
+        )
+        assert protocol_rc == BW_ERR_INVALID_HANDLE
+
+        let call_id = 0
+        let origin_len = 0
+        let body_len = 0
+        let origin_buf = Vec.filled<u8>(64, 0)
+        defer keep(origin_buf)
+        let body_buf = Vec.filled<u8>(64, 0)
+        defer keep(body_buf)
+        let ipc_poll = WebHostSys.window_poll_ipc(
+            0,
+            mut call_id,
+            mut origin_buf.view_of_mut(),
+            64,
+            mut origin_len,
+            mut body_buf.view_of_mut(),
+            64,
+            mut body_len,
+        )
+        assert ipc_poll == BW_POLL_INVALID
+        assert call_id == 0
+        assert origin_len == 0
+        assert body_len == 0
+
+        let ipc_rc = WebHostSys.window_respond_ipc(0, 1, 1, body.view_of(), body.len())
+        assert ipc_rc == BW_ERR_INVALID_HANDLE
+    }
+}
+
+test "WebWindow methods are safe on invalid handle 0" {
+    provide { WebHostSys } {
+        let win = WebWindow { raw: 0 }
+        defer win.close()
+        assert win.poll_event() is .None
+
+        let eval_failed = try {
+            win.eval_js("1")?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert eval_failed
+
+        let navigate_failed = try {
+            win.navigate("bloody://localhost/")?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert navigate_failed
+
+        let title_failed = try {
+            win.set_title("hello")?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert title_failed
+
+        let protocol_poll_failed = try {
+            let _ = win.poll_protocol_request()?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert protocol_poll_failed
+
+        let protocol_respond_failed = try {
+            win.respond_protocol(1, 200, "text/plain", web_core.DEFAULT_CSP, b"ok")?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert protocol_respond_failed
+
+        let ipc_poll_failed = try {
+            let _ = win.poll_ipc()?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert ipc_poll_failed
+
+        let ipc_respond_failed = try {
+            win.respond_ipc(1, true, "\"pong\"")?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert ipc_respond_failed
+    }
+}
+
+test "WebViewStub dispatch runs headlessly" {
+    provide { web_core.WebViewStub } {
+        assert web_core.WebView.backend_name() == "stub"
+        assert web_core.WebView.abi_version() == 1
+        let config = web_core.WindowConfig.default_window("hello", "bloody://localhost/")
+        let id = web_core.WebView.open_window(config)?
+        assert id == 1
+        web_core.WebView.eval_js(id, "window.__BLOODY__ = 1")?
+        web_core.WebView.close_window(id)?
+
+        let invalid = try {
+            web_core.WebView.close_window(0)?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert invalid
+
+        let bad_config = web_core.WindowConfig {
+            title: "bad",
+            url: "bloody://localhost/",
+            width: 0,
+            height: 0,
+            min_width: 0,
+            min_height: 0,
+            flags: web_core.WindowFlags.defaults(),
+        }
+        let bad_window = try {
+            web_core.WebView.open_window(bad_config)?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .WindowFailed,
+        }
+        assert bad_window
+    }
+}

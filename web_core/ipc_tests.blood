@@ -1,0 +1,263 @@
+// Headless tests for JSON-RPC routing, JSON escaping, and embedded asset protocol handling.
+namespace web_core
+
+priv fn ping_handler(call: IpcCall) -> HandlerOutcome {
+    let _ = call
+    HandlerOutcome.Ok { body: "\"pong\"" }
+}
+
+priv fn echo_handler(call: IpcCall) -> HandlerOutcome {
+    if call.has_params {
+        HandlerOutcome.Ok { body: call.params.clone() }
+    } else {
+        HandlerOutcome.InvalidParams { message: "missing params" }
+    }
+}
+
+priv fn object_handler(call: IpcCall) -> HandlerOutcome {
+    HandlerOutcome.Ok { body: call.params.clone() }
+}
+
+priv fn reject_handler(call: IpcCall) -> HandlerOutcome {
+    let _ = call
+    HandlerOutcome.InvalidParams { message: "rejected params" }
+}
+
+priv fn deny_handler(call: IpcCall) -> HandlerOutcome {
+    let _ = call
+    HandlerOutcome.PermissionDenied { message: "denied by handler" }
+}
+
+test "json_escape escapes quotes backslashes and control characters" {
+    assert json_escape("a\"b\\c\n\t\x01") == "a\\\"b\\\\c\\n\\t\\u0001"
+}
+
+test "valid JSON-RPC requests parse and dispatch to registered handlers" {
+    let registry = CommandRegistry.new()
+    assert registry.register_public("ping", .None, ping_handler)
+    assert registry.register_public("echo", .Any, echo_handler)
+    assert registry.len() == 2
+    assert !registry.register_public("ping", .None, ping_handler)
+
+    let parsed = parse_jsonrpc_request(b"{\"id\":42,\"cmd\":\"ping\"}")?
+    assert parsed.id == 42
+    assert parsed.cmd == "ping"
+    assert !parsed.has_params
+
+    let pong = registry.dispatch(b"{\"id\":42,\"cmd\":\"ping\"}", [])
+    assert pong.id == 42
+    assert pong.ok
+    assert pong.body.contains("\"jsonrpc\":\"2.0\"")
+    assert pong.body.contains("\"id\":42")
+    assert pong.body.contains("\"result\":\"pong\"")
+
+    let echoed = registry.dispatch(b"{\"id\":7,\"cmd\":\"echo\",\"params\":{\"k\":[1,2]}}", [])
+    assert echoed.id == 7
+    assert echoed.ok
+    assert echoed.body.contains("\"result\":{\"k\":[1,2]}")
+}
+
+test "malformed JSON and missing envelope fields return invalid request" {
+    let registry = CommandRegistry.new()
+    assert registry.register_public("ping", .None, ping_handler)
+
+    let malformed = registry.dispatch(b"{\"id\":1,\"cmd\":", [])
+    assert !malformed.ok
+    assert malformed.body.contains("\"code\":-32600")
+
+    let trailing = registry.dispatch(b"{\"id\":1,\"cmd\":\"ping\"} trailing", [])
+    assert !trailing.ok
+    assert trailing.body.contains("\"code\":-32600")
+
+    let not_object = registry.dispatch(b"[1,2,3]", [])
+    assert !not_object.ok
+    assert not_object.body.contains("\"code\":-32600")
+
+    let missing_id = registry.dispatch(b"{\"cmd\":\"ping\"}", [])
+    assert !missing_id.ok
+    assert missing_id.body.contains("\"code\":-32600")
+
+    let missing_cmd = registry.dispatch(b"{\"id\":9}", [])
+    assert !missing_cmd.ok
+    assert missing_cmd.id == 0
+    assert missing_cmd.body.contains("\"code\":-32600")
+
+    let bad_id = registry.dispatch(b"{\"id\":\"abc\",\"cmd\":\"ping\"}", [])
+    assert !bad_id.ok
+    assert bad_id.body.contains("\"code\":-32600")
+}
+
+test "oversized payloads are rejected before parsing" {
+    let registry = CommandRegistry.new()
+    assert registry.register_public("ping", .None, ping_handler)
+    let huge = Vec.filled<u8>(MAX_JSONRPC_PAYLOAD + 1, 32)
+    let rejected = registry.dispatch(huge, [])
+    assert !rejected.ok
+    assert rejected.id == 0
+    assert rejected.body.contains("\"code\":-32600")
+    assert rejected.body.contains("payload too large")
+}
+
+test "unknown commands return method not found" {
+    let registry = CommandRegistry.new()
+    assert registry.register_public("ping", .None, ping_handler)
+    let missing = registry.dispatch(b"{\"id\":3,\"cmd\":\"nope\"}", [])
+    assert !missing.ok
+    assert missing.id == 3
+    assert missing.body.contains("\"code\":-32601")
+    assert missing.body.contains("method not found")
+}
+
+test "invalid params are rejected by validation and handler outcomes" {
+    let registry = CommandRegistry.new()
+    assert registry.register_public("echo", .Any, echo_handler)
+    assert registry.register_public("obj", .Object, object_handler)
+    assert registry.register_public("reject", .Any, reject_handler)
+
+    let missing = registry.dispatch(b"{\"id\":1,\"cmd\":\"echo\"}", [])
+    assert !missing.ok
+    assert missing.body.contains("\"code\":-32602")
+
+    let wrong_kind = registry.dispatch(b"{\"id\":2,\"cmd\":\"obj\",\"params\":[]}", [])
+    assert !wrong_kind.ok
+    assert wrong_kind.body.contains("\"code\":-32602")
+
+    let good_obj = registry.dispatch(b"{\"id\":3,\"cmd\":\"obj\",\"params\":{\"a\":1}}", [])
+    assert good_obj.ok
+    assert good_obj.body.contains("\"result\":{\"a\":1}")
+
+    let handler_reject = registry.dispatch(b"{\"id\":4,\"cmd\":\"reject\",\"params\":true}", [])
+    assert !handler_reject.ok
+    assert handler_reject.body.contains("\"code\":-32602")
+    assert handler_reject.body.contains("rejected params")
+}
+
+test "permission-gated commands return permission denied without grants" {
+    let registry = CommandRegistry.new()
+    assert registry.register("secret", "fs.read", .None, ping_handler)
+    assert registry.register_public("handler_denied", .None, deny_handler)
+
+    let denied = registry.dispatch(b"{\"id\":5,\"cmd\":\"secret\"}", [])
+    assert !denied.ok
+    assert denied.id == 5
+    assert denied.body.contains("\"code\":-32001")
+    assert denied.body.contains("permission denied")
+
+    let grants: Vec<str> = ["fs.read"]
+    let allowed = registry.dispatch(b"{\"id\":6,\"cmd\":\"secret\"}", grants)
+    assert allowed.ok
+    assert allowed.body.contains("\"result\":\"pong\"")
+
+    let handler_denied = registry.dispatch(b"{\"id\":7,\"cmd\":\"handler_denied\"}", [])
+    assert !handler_denied.ok
+    assert handler_denied.body.contains("\"code\":-32001")
+    assert handler_denied.body.contains("denied by handler")
+}
+
+test "MIME detection covers static assets and fallback" {
+    assert mime_for_path("/index.html") == "text/html"
+    assert mime_for_path("/APP.HTML") == "text/html"
+    assert mime_for_path("/app.js") == "text/javascript"
+    assert mime_for_path("/module.mjs") == "text/javascript"
+    assert mime_for_path("/style.css") == "text/css"
+    assert mime_for_path("/data.json") == "application/json"
+    assert mime_for_path("/icon.svg") == "image/svg+xml"
+    assert mime_for_path("/logo.png") == "image/png"
+    assert mime_for_path("/favicon.ico") == "image/x-icon"
+    assert mime_for_path("/core.wasm") == "application/wasm"
+    assert mime_for_path("/notes.txt") == "text/plain"
+    assert mime_for_path("/blob.unknown") == "application/octet-stream"
+}
+
+test "AssetRegistry serves root and typed assets with MIME and strict CSP" {
+    let assets = AssetRegistry.new()
+    assert assets.register_typed("/", b"<!doctype html>")
+    assert assets.register_typed("/assets/app.js", b"console.log(1)")
+    assert assets.register_typed("/assets/style.css", b"body{}")
+    assert assets.register("", b"", "text/plain") == false
+    assert assets.register("/data/blob", b"\x00\x01", "")
+    assert assets.register("/custom.bin", b"raw", "application/x-custom")
+    assert assets.len() == 5
+    assert !assets.register_typed("/", b"duplicate")
+    assert !assets.register("/../bad", b"nope", "text/plain")
+
+    let root = assets.resolve("bloody://localhost/")
+    assert root.status == 200
+    assert root.mime == "text/html"
+    assert root.csp == DEFAULT_CSP
+    assert root.body.len() == 15
+    assert root.body[0] == '<'
+
+    let root_direct = assets.resolve("/index.html")
+    assert root_direct.status == 200
+    assert root_direct.mime == "text/html"
+
+    let js = assets.resolve("bloody://localhost/assets/app.js?v=2#frag")
+    assert js.status == 200
+    assert js.mime == "text/javascript"
+    assert js.csp == DEFAULT_CSP
+    assert js.body.len() == 14
+
+    let css = assets.resolve("/assets/style.css")
+    assert css.status == 200
+    assert css.mime == "text/css"
+    assert css.csp == DEFAULT_CSP
+
+    let fallback = assets.resolve("/data/blob")
+    assert fallback.status == 200
+    assert fallback.mime == "application/octet-stream"
+    assert fallback.body.len() == 2
+    assert fallback.body[0] == 0
+    assert fallback.body[1] == 1
+
+    let custom = assets.resolve("/custom.bin")
+    assert custom.status == 200
+    assert custom.mime == "application/x-custom"
+
+    let virtual_host = assets.resolve("https://bloody.localhost/assets/app.js")
+    assert virtual_host.status == 200
+    assert virtual_host.mime == "text/javascript"
+}
+
+test "AssetRegistry rejects traversal percent encoding and control characters" {
+    let assets = AssetRegistry.new()
+    assert assets.register_typed("/index.html", b"ok")
+
+    let attacks: Vec<str> = [
+        "/../etc/passwd",
+        "/a/../b",
+        "/assets/..\\secret",
+        "bloody://localhost/../secret",
+        "bloody://evil/../secret",
+        "/%2e%2e/etc/passwd",
+        "/%2E%2E/etc/passwd",
+        "/%2fetc/passwd",
+        "/a%5csecret",
+        "/a%00b",
+        "/%zz",
+        "/a\x01b",
+        "http://evil.test/index.html",
+        "relative/path.js",
+    ]
+    for path in attacks {
+        let response = assets.resolve(path)
+        assert response.status == 400
+        assert response.csp == DEFAULT_CSP
+    }
+
+    assert normalize_asset_path("/") == .Some("/index.html")
+    assert normalize_asset_path("bloody://localhost/") == .Some("/index.html")
+    assert normalize_asset_path("bloody://localhost/assets/a.js?x=1#y") == .Some("/assets/a.js")
+    assert normalize_asset_path("http://evil.test/x") == .None
+    assert normalize_asset_path("bloody://evil/x") == .None
+}
+
+test "AssetRegistry returns 404 for missing assets with CSP attached" {
+    let assets = AssetRegistry.new()
+    assert assets.register_typed("/index.html", b"ok")
+    let missing = assets.resolve("/missing.js")
+    assert missing.status == 404
+    assert missing.mime == "text/plain"
+    assert missing.csp == DEFAULT_CSP
+    assert missing.body.len() == 0
+}

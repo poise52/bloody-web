@@ -1,0 +1,482 @@
+// Hybrid Metal viewport HUD example with CSP assets, binary param frames, and overlay routing.
+namespace example_hybrid_metal
+
+priv const HUD_HTML: str = """
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Bloody Metal HUD</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<aside id="inspector" class="panel" aria-label="Viewport parameters">
+<h1>Viewport</h1>
+<div class="row">
+<label for="exposure">Exposure</label>
+<output id="exposure-value" for="exposure">0.00</output>
+</div>
+<input id="exposure" type="range" min="-8" max="8" step="0.05" value="0">
+<div class="row">
+<label for="roughness">Roughness</label>
+<output id="roughness-value" for="roughness">0.50</output>
+</div>
+<input id="roughness" type="range" min="0" max="1" step="0.01" value="0.5">
+<label class="toggle"><input id="wireframe" type="checkbox"> Wireframe</label>
+<button id="snapshot" type="button">Snapshot</button>
+<p id="status" role="status">Overlay ready</p>
+</aside>
+<script src="/hud.js"></script>
+</body>
+</html>
+"""
+
+priv const HUD_CSS: str = """
+:root {
+    color-scheme: dark;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+html, body {
+    margin: 0;
+    width: 100%;
+    height: 100%;
+    background: transparent;
+    overflow: hidden;
+}
+body {
+    color: #e6edf7;
+}
+.panel {
+    position: fixed;
+    top: 16px;
+    left: 16px;
+    width: 320px;
+    box-sizing: border-box;
+    padding: 14px;
+    border: 1px solid rgba(125, 211, 252, 0.35);
+    border-radius: 12px;
+    background: rgba(9, 14, 24, 0.78);
+    backdrop-filter: blur(8px);
+}
+h1 {
+    margin: 0 0 10px;
+    font-size: 15px;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: #7dd3fc;
+}
+.row {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    margin-top: 10px;
+    font-size: 12px;
+}
+input[type="range"] {
+    width: 100%;
+    accent-color: #38bdf8;
+}
+.toggle {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 12px 0;
+    font-size: 12px;
+}
+button {
+    width: 100%;
+    padding: 8px 10px;
+    border: 0;
+    border-radius: 8px;
+    background: #38bdf8;
+    color: #082f49;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+}
+button:hover {
+    background: #7dd3fc;
+}
+#status {
+    margin: 10px 0 0;
+    min-height: 16px;
+    font-size: 11px;
+    color: #94a3b8;
+}
+"""
+
+priv const HUD_JS: str = """
+(function () {
+    var MAGIC = 0x46425742;
+    var VERSION = 1;
+    var FLAG_WIREFRAME = 1;
+    var PAYLOAD_LEN = 8;
+    var HZ_INTERVAL_MS = 1000 / 120;
+    var nextId = 1;
+    var lastSent = 0;
+    var pending = false;
+    var exposure = document.getElementById("exposure");
+    var roughness = document.getElementById("roughness");
+    var wireframe = document.getElementById("wireframe");
+    var exposureValue = document.getElementById("exposure-value");
+    var roughnessValue = document.getElementById("roughness-value");
+    var snapshot = document.getElementById("snapshot");
+    var status = document.getElementById("status");
+
+    function readState() {
+        return {
+            exposure: parseFloat(exposure.value),
+            roughness: parseFloat(roughness.value),
+            wireframe: !!wireframe.checked
+        };
+    }
+
+    function encodeFrame(reqId, state) {
+        var buffer = new ArrayBuffer(16 + PAYLOAD_LEN);
+        var view = new DataView(buffer);
+        view.setUint32(0, MAGIC, true);
+        view.setUint16(4, VERSION, true);
+        view.setUint16(6, state.wireframe ? FLAG_WIREFRAME : 0, true);
+        view.setUint32(8, reqId, true);
+        view.setUint32(12, PAYLOAD_LEN, true);
+        view.setFloat32(16, state.exposure, true);
+        view.setFloat32(20, state.roughness, true);
+        return new Uint8Array(buffer);
+    }
+
+    function sendBinary(frame) {
+        if (typeof window.__BLOODY_POST_BINARY__ === "function") {
+            return window.__BLOODY_POST_BINARY__(frame);
+        }
+        return fetch("/__bw_bin/params.update", { method: "POST", body: frame });
+    }
+
+    function refreshLabels(state) {
+        exposureValue.textContent = state.exposure.toFixed(2);
+        roughnessValue.textContent = state.roughness.toFixed(2);
+    }
+
+    function flush() {
+        if (!pending) {
+            return;
+        }
+        var now = performance.now();
+        if (now - lastSent < HZ_INTERVAL_MS) {
+            window.setTimeout(flush, Math.ceil(HZ_INTERVAL_MS));
+            return;
+        }
+        pending = false;
+        lastSent = now;
+        var state = readState();
+        refreshLabels(state);
+        var reqId = nextId;
+        nextId = nextId + 1;
+        Promise.resolve(sendBinary(encodeFrame(reqId, state))).catch(function (error) {
+            status.textContent = "Binary send failed: " + String(error);
+        });
+    }
+
+    function queueUpdate() {
+        pending = true;
+        window.setTimeout(flush, 8);
+    }
+
+    function applySnapshot(result) {
+        if (typeof result === "string") {
+            result = JSON.parse(result);
+        }
+        if (result && typeof result.exposure === "number") {
+            exposure.value = String(result.exposure);
+        }
+        if (result && typeof result.roughness === "number") {
+            roughness.value = String(result.roughness);
+        }
+        if (result && typeof result.wireframe === "boolean") {
+            wireframe.checked = result.wireframe;
+        }
+        refreshLabels(readState());
+    }
+
+    function requestSnapshot() {
+        var requestId = nextId;
+        nextId = nextId + 1;
+        status.textContent = "Requesting snapshot";
+        window.__BLOODY_POST__({ id: requestId, cmd: "hud.snapshot" })
+            .then(function (raw) {
+                var text = typeof raw === "string" ? raw : JSON.stringify(raw);
+                var parsed = JSON.parse(text);
+                if (parsed.error) {
+                    status.textContent = "Snapshot error: " + parsed.error.message;
+                    return;
+                }
+                applySnapshot(parsed.result);
+                status.textContent = "Snapshot applied";
+            })
+            .catch(function (error) {
+                status.textContent = "Snapshot failed: " + String(error);
+            });
+    }
+
+    exposure.addEventListener("input", queueUpdate);
+    roughness.addEventListener("input", queueUpdate);
+    wireframe.addEventListener("change", queueUpdate);
+    snapshot.addEventListener("click", requestSnapshot);
+    refreshLabels(readState());
+    requestSnapshot();
+})();
+"""
+
+priv const MIN_EXPOSURE: f32 = -8.0
+priv const MAX_EXPOSURE: f32 = 8.0
+priv const MIN_ROUGHNESS: f32 = 0.0
+priv const MAX_ROUGHNESS: f32 = 1.0
+priv const PARAM_FLAG_WIREFRAME: u16 = 1
+priv const PARAM_PAYLOAD_LEN: u64 = 8
+priv const SNAPSHOT_COMMAND: str = "hud.snapshot"
+
+@derive(Copy, Eq, Show)
+priv enum ParamCodecError {
+    FrameTruncated
+    FrameBadMagic
+    FrameUnsupportedVersion
+    FramePayloadTooLarge
+    FrameMismatch
+    BufferTooSmall
+    InvalidPayload
+    NonFinite
+    OutOfRange
+}
+
+@derive(Copy, Show)
+priv struct ParamFrame {
+    exposure: f32
+    roughness: f32
+    wireframe: bool
+}
+
+@derive(Copy, Show)
+priv struct ParamUpdate {
+    req_id: u32
+    exposure: f32
+    roughness: f32
+    wireframe: bool
+}
+
+priv fn validate_param_values(exposure: f32, roughness: f32) fails { ParamCodecError } {
+    if !exposure.is_finite() || !roughness.is_finite() {
+        fail .NonFinite
+    }
+    if exposure < MIN_EXPOSURE || exposure > MAX_EXPOSURE {
+        fail .OutOfRange
+    }
+    if roughness < MIN_ROUGHNESS || roughness > MAX_ROUGHNESS {
+        fail .OutOfRange
+    }
+}
+
+priv fn write_u32_le(mut out: [u8], at: u64, value: u32) {
+    out[at] = value.to_u8()
+    out[at + 1] = (value >> 8).to_u8()
+    out[at + 2] = (value >> 16).to_u8()
+    out[at + 3] = (value >> 24).to_u8()
+}
+
+priv fn read_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1].to_u32() << 8)
+        | (bytes[at + 2].to_u32() << 16)
+        | (bytes[at + 3].to_u32() << 24)
+}
+
+priv fn write_param_payload(frame: ParamFrame, mut out: [u8]) -> u64 fails { ParamCodecError } {
+    validate_param_values(frame.exposure, frame.roughness)?
+    if out.len() < PARAM_PAYLOAD_LEN {
+        fail .BufferTooSmall
+    }
+    write_u32_le(mut out, 0, frame.exposure.to_bits())
+    write_u32_le(mut out, 4, frame.roughness.to_bits())
+    PARAM_PAYLOAD_LEN
+}
+
+priv fn read_param_values(bytes: [u8], at: u64) -> ParamFrame fails { ParamCodecError } {
+    if bytes.len() < at + PARAM_PAYLOAD_LEN {
+        fail .BufferTooSmall
+    }
+    let exposure = f32.from_bits(read_u32_le(bytes, at))
+    let roughness = f32.from_bits(read_u32_le(bytes, at + 4))
+    validate_param_values(exposure, roughness)?
+    ParamFrame { exposure: exposure, roughness: roughness, wireframe: false }
+}
+
+priv fn parse_param_payload(payload: [u8]) -> ParamFrame fails { ParamCodecError } {
+    if payload.len() != PARAM_PAYLOAD_LEN {
+        fail .InvalidPayload
+    }
+    read_param_values(payload, 0)?
+}
+
+priv fn map_frame_error(err: web_core.BinaryFrameError) -> ParamCodecError {
+    match err {
+        .TruncatedHeader => .FrameTruncated
+        .BadMagic => .FrameBadMagic
+        .UnsupportedVersion => .FrameUnsupportedVersion
+        .PayloadTooLarge => .FramePayloadTooLarge
+        .PayloadMismatch => .FrameMismatch
+        .BufferTooSmall => .BufferTooSmall
+    }
+}
+
+priv fn decode_frame_header(bytes: [u8]) -> web_core.BinaryFrameHeader fails { ParamCodecError } {
+    let header = try {
+        web_core.BinaryFrameHeader.decode(bytes)?
+    } catch {
+        err => fail map_frame_error(err)
+    }
+    header
+}
+
+priv fn parse_param_frame(bytes: [u8]) -> ParamUpdate fails { ParamCodecError } {
+    let header = decode_frame_header(bytes)?
+    if header.payload_len != PARAM_PAYLOAD_LEN.to_u32() {
+        fail .InvalidPayload
+    }
+    let values = read_param_values(bytes, web_core.BINARY_FRAME_HEADER_LEN)?
+    ParamUpdate {
+        req_id: header.req_id
+        exposure: values.exposure
+        roughness: values.roughness
+        wireframe: (header.flags & PARAM_FLAG_WIREFRAME) != 0
+    }
+}
+
+priv fn encode_param_frame(req_id: u32, frame: ParamFrame) -> Vec<u8> fails { ParamCodecError } {
+    let payload: [u8; 8] = [0u8; 8]
+    let _ = write_param_payload(frame, mut payload)?
+    let flags: u16 = if frame.wireframe { PARAM_FLAG_WIREFRAME } else { 0 }
+    let bytes = try {
+        web_core.encode_binary_frame(flags, req_id, payload)?
+    } catch {
+        err => fail map_frame_error(err)
+    }
+    bytes
+}
+
+priv fn default_frame() -> ParamFrame {
+    ParamFrame { exposure: 0.0, roughness: 0.5, wireframe: false }
+}
+
+priv fn snapshot_body(frame: ParamFrame) -> str {
+    let exposure = frame.exposure
+    let roughness = frame.roughness
+    let wireframe = if frame.wireframe { "true" } else { "false" }
+    "{\"exposure\":${exposure},\"roughness\":${roughness},\"wireframe\":$wireframe}"
+}
+
+priv fn snapshot_handler(call: web_core.IpcCall) -> web_core.HandlerOutcome {
+    let _ = call
+    web_core.HandlerOutcome.Ok { body: snapshot_body(default_frame()) }
+}
+
+priv fn build_commands() -> web_core.CommandRegistry {
+    let commands = web_core.CommandRegistry.new()
+    let registered = commands.register_public(SNAPSHOT_COMMAND, .None, snapshot_handler)
+    if !registered {
+        return web_core.CommandRegistry.new()
+    }
+    commands
+}
+
+priv fn build_assets() -> web_core.AssetRegistry {
+    let assets = web_core.AssetRegistry.new()
+    let html = std.bytes.of_str(HUD_HTML)
+    let css = std.bytes.of_str(HUD_CSS)
+    let js = std.bytes.of_str(HUD_JS)
+    let _ = assets.register_typed("/index.html", html)
+    let _ = assets.register_typed("/style.css", css)
+    let _ = assets.register_typed("/hud.js", js)
+    assets
+}
+
+priv fn viewport_rect() -> web_hybrid.OverlayRect {
+    web_hybrid.OverlayRect { x: 0, y: 0, width: 1280, height: 720 }
+}
+
+priv fn inspector_rect() -> web_hybrid.OverlayRect {
+    web_hybrid.OverlayRect { x: 16, y: 16, width: 320, height: 240 }
+}
+
+priv fn hud_config(parent: u64) -> web_hybrid.HybridOverlayConfig {
+    web_hybrid.HybridOverlayConfig {
+        parent_native_view: parent
+        viewport: viewport_rect()
+        transparent: true
+        url: "bloody://localhost/"
+    }
+}
+
+priv fn hud_hit_regions() -> [web_hybrid.HitRegion; 2] {
+    let regions: [web_hybrid.HitRegion; 2] = [
+        web_hybrid.HitRegion { rect: viewport_rect(), pass_through: true }
+        web_hybrid.HitRegion { rect: inspector_rect(), pass_through: false }
+    ]
+    regions
+}
+
+priv fn forwards_pointer_to_webview(px: u32, py: u32) -> bool {
+    web_hybrid.should_forward_to_webview(hud_hit_regions(), px, py)
+}
+
+priv fn run_headless() -> u8 needs { web_hybrid.HybridOverlay } {
+    let assets = build_assets()
+    if assets.len() != 3 {
+        return 1
+    }
+    let index = assets.resolve("bloody://localhost/")
+    if index.status != 200 || index.csp != web_core.DEFAULT_CSP {
+        return 1
+    }
+    let commands = build_commands()
+    if commands.len() != 1 {
+        return 1
+    }
+    let sample = ParamFrame { exposure: 1.25, roughness: 0.4, wireframe: true }
+    let encoded = encode_param_frame(7, sample) ?? Vec.new<u8>()
+    if encoded.len() != 24 {
+        return 1
+    }
+    let update = parse_param_frame(encoded.view_of()) ?? ParamUpdate { req_id: 0, exposure: 0.0, roughness: 0.0, wireframe: false }
+    if update.req_id != 7 || !update.wireframe || update.exposure != sample.exposure || update.roughness != sample.roughness {
+        return 1
+    }
+    let snapshot = commands.dispatch(b"{\"id\":11,\"cmd\":\"hud.snapshot\"}", [])
+    if !snapshot.ok || !snapshot.body.contains("\"wireframe\":false") {
+        return 1
+    }
+    let overlay = try {
+        web_hybrid.HybridOverlay.attach_to_native_view(hud_config(1))?
+    } catch {
+        web_core.WebError { .. } => return 1,
+    }
+    defer overlay.detach()
+    try {
+        web_hybrid.HybridOverlay.sync_viewport(overlay, viewport_rect())?
+        web_hybrid.HybridOverlay.set_pass_through(overlay, true)?
+    } catch {
+        web_core.WebError { .. } => return 1,
+    }
+    if !forwards_pointer_to_webview(40, 40) {
+        return 1
+    }
+    if forwards_pointer_to_webview(640, 360) {
+        return 1
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { web_hybrid.HybridOverlayStub } {
+        run_headless()
+    }
+}

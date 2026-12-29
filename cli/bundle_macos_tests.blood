@@ -1,0 +1,278 @@
+// Headless tests for macOS bundle validation, Info.plist escaping, layout, and argv specs.
+namespace cli
+
+priv fn sample_bundle_config() -> MacBundleConfig {
+    MacBundleConfig {
+        app_name: "Hello Mac"
+        bundle_id: "com.example.hellomac"
+        version: "1.2.3"
+        binary_path: "build/hello_mac"
+        icon_path: ""
+        out_dir: "dist"
+        codesign_identity: "Developer ID Application: Example Corp (TEAM123456)"
+        create_dmg: true
+    }
+}
+
+test "bundle id validation requires reverse DNS ASCII labels" {
+    assert is_valid_bundle_id("com.example.app")
+    assert is_valid_bundle_id("io.github.bloody-web")
+    assert validate_bundle_id("org.example.app2")
+    assert !validate_bundle_id("single")
+    assert !is_valid_bundle_id("")
+    assert !is_valid_bundle_id("com..app")
+    assert !is_valid_bundle_id(".com.app")
+    assert !is_valid_bundle_id("com.app.")
+    assert !is_valid_bundle_id("com.1app")
+    assert !is_valid_bundle_id("com.app-")
+    assert !is_valid_bundle_id("-com.app")
+    assert !is_valid_bundle_id("com.example_app")
+    assert !is_valid_bundle_id("com.example/app")
+    assert !is_valid_bundle_id("com.exämple.app")
+    assert !is_valid_bundle_id("com.example app")
+}
+
+test "semver validation accepts strict releases and prerelease metadata" {
+    assert is_valid_version("1.2.3")
+    assert is_valid_version("0.1.0")
+    assert is_valid_version("10.20.30")
+    assert is_valid_version("1.2.3-rc.1")
+    assert is_valid_version("1.2.3-alpha.1+build.7")
+    assert validate_version("1.2.3+exp.sha.5114f85")
+    assert !validate_version("1.2")
+    assert !is_valid_version("")
+    assert !is_valid_version("v1.2.3")
+    assert !is_valid_version("01.2.3")
+    assert !is_valid_version("1.02.3")
+    assert !is_valid_version("1.2.3.4")
+    assert !is_valid_version("1.2.3-")
+    assert !is_valid_version("1.2.3+")
+    assert !is_valid_version("1.2.3-01")
+    assert !is_valid_version("1.2.3-bad_meta")
+    assert !is_valid_version("1.2.3+bad_meta")
+    assert !is_valid_version("1.2.3+meta-pre")
+    assert !is_valid_version(" 1.2.3")
+}
+
+test "app name validation blocks path and control characters" {
+    assert is_valid_app_name("Hello Mac")
+    assert is_valid_app_name("bloody_app-2")
+    assert validate_app_name("Tom & Jerry")
+    assert !validate_app_name("")
+    assert !is_valid_app_name(".")
+    assert !is_valid_app_name("..")
+    assert !is_valid_app_name(".hidden")
+    assert !is_valid_app_name("../evil")
+    assert !is_valid_app_name("bad/name")
+    assert !is_valid_app_name("bad\\name")
+    assert !is_valid_app_name("bad:name")
+    assert !is_valid_app_name("trailing ")
+    assert !is_valid_app_name("line\nbreak")
+}
+
+test "info plist renders required keys and escapes XML metacharacters" {
+    let config = sample_bundle_config()
+    let escaped = MacBundleConfig {
+        app_name: "Tom & <Jerry> \"App\" 'x'"
+        bundle_id: "com.example.escaped"
+        version: "2.0.0"
+        binary_path: "build/hello_mac"
+        icon_path: "assets/icon.icns"
+        out_dir: "dist"
+        codesign_identity: ""
+        create_dmg: false
+    }
+    let plist = render_info_plist(escaped)
+    assert info_plist(escaped) == plist
+    assert plist.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    assert plist.contains("<key>CFBundleName</key>\n  <string>Tom &amp; &lt;Jerry&gt; &quot;App&quot; &apos;x&apos;</string>")
+    assert plist.contains("<key>CFBundleIdentifier</key>\n  <string>com.example.escaped</string>")
+    assert plist.contains("<key>CFBundleExecutable</key>\n  <string>hello_mac</string>")
+    assert plist.contains("<key>CFBundleVersion</key>\n  <string>2.0.0</string>")
+    assert plist.contains("<key>LSMinimumSystemVersion</key>\n  <string>11.0</string>")
+    assert plist.contains("<key>NSHighResolutionCapable</key>\n  <true/>")
+    assert plist.contains("<key>NSAppTransportSecurity</key>\n  <dict>")
+    assert plist.contains("<key>CFBundleIconFile</key>\n  <string>icon.icns</string>")
+    assert !plist.contains("<string>Tom & <Jerry>")
+    let plain = render_info_plist(config)
+    assert !plain.contains("CFBundleIconFile")
+    assert xml_escape("a&b<c>d\"e'f") == "a&amp;b&lt;c&gt;d&quot;e&apos;f"
+}
+
+test "bundle layout creates app tree files and plan on MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("build")?
+        std.sys.Fs.make_dir_all("assets")?
+        std.sys.Fs.write("build/hello_mac", b"#!/bin/sh\necho hi\n")?
+        std.sys.Fs.write("assets/icon.icns", b"icns-bytes")?
+        let config = MacBundleConfig {
+            app_name: "Hello Mac"
+            bundle_id: "com.example.hellomac"
+            version: "1.2.3"
+            binary_path: "build/hello_mac"
+            icon_path: "assets/icon.icns"
+            out_dir: "dist"
+            codesign_identity: ""
+            create_dmg: true
+        }
+        let plan = bundle_macos_app(config)?
+        assert plan.app_name == "Hello Mac"
+        assert plan.app_dir == "dist/Hello Mac.app"
+        assert plan.app_path == "dist/Hello Mac.app"
+        assert plan.contents_dir == "dist/Hello Mac.app/Contents"
+        assert plan.macos_dir == "dist/Hello Mac.app/Contents/MacOS"
+        assert plan.resources_dir == "dist/Hello Mac.app/Contents/Resources"
+        assert plan.info_plist_path == "dist/Hello Mac.app/Contents/Info.plist"
+        assert plan.pkg_info_path == "dist/Hello Mac.app/Contents/PkgInfo"
+        assert plan.executable_path == "dist/Hello Mac.app/Contents/MacOS/hello_mac"
+        assert plan.icon_path == "dist/Hello Mac.app/Contents/Resources/icon.icns"
+        assert plan.dmg_path == "dist/Hello Mac.dmg"
+        assert plan.pkg_info == "APPL????"
+        assert std.sys.Fs.exists(plan.info_plist_path)?
+        assert std.sys.Fs.exists(plan.pkg_info_path)?
+        assert std.sys.Fs.exists(plan.executable_path)?
+        assert std.sys.Fs.exists(plan.icon_path)?
+        let plist = std.sys.Fs.read_text(plan.info_plist_path)?
+        assert plist.contains("<string>com.example.hellomac</string>")
+        assert plist.contains("<key>CFBundleExecutable</key>\n  <string>hello_mac</string>")
+        assert std.sys.Fs.read_text(plan.pkg_info_path)? == "APPL????"
+        assert std.sys.Fs.read_text(plan.executable_path)? == "#!/bin/sh\necho hi\n"
+        assert std.sys.Fs.read_text(plan.icon_path)? == "icns-bytes"
+    }
+}
+
+test "codesign and hdiutil argv use explicit vectors without shell interpolation" {
+    let config = sample_bundle_config()
+    let plan_args = codesign_argv(config, "dist/Hello Mac.app")
+    assert plan_args.len() == 6
+    assert plan_args[0] == "codesign"
+    assert plan_args[1] == "--force"
+    assert plan_args[2] == "--deep"
+    assert plan_args[3] == "--sign"
+    assert plan_args[4] == "Developer ID Application: Example Corp (TEAM123456)"
+    assert plan_args[5] == "dist/Hello Mac.app"
+    let dmg_args = dmg_argv(config, "dist/Hello Mac.app", "dist/Hello Mac.dmg")
+    assert dmg_args.len() == 10
+    assert dmg_args[0] == "hdiutil"
+    assert dmg_args[1] == "create"
+    assert dmg_args[2] == "-volname"
+    assert dmg_args[3] == "Hello Mac"
+    assert dmg_args[4] == "-srcfolder"
+    assert dmg_args[5] == "dist/Hello Mac.app"
+    assert dmg_args[6] == "-ov"
+    assert dmg_args[7] == "-format"
+    assert dmg_args[8] == "UDZO"
+    assert dmg_args[9] == "dist/Hello Mac.dmg"
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("build")?
+        std.sys.Fs.write("build/hello_mac", b"bin")?
+        let adhoc = MacBundleConfig {
+            app_name: "Hello Mac"
+            bundle_id: "com.example.hellomac"
+            version: "1.2.3"
+            binary_path: "build/hello_mac"
+            icon_path: ""
+            out_dir: "dist"
+            codesign_identity: ""
+            create_dmg: false
+        }
+        let plan = bundle_macos_app(adhoc)?
+        assert plan.codesign_argv[4] == "-"
+        assert plan.codesign_argv[5] == "dist/Hello Mac.app"
+        assert plan.dmg_argv.len() == 0
+        assert plan.dmg_path == ""
+        assert plan.icon_path == ""
+    }
+}
+
+test "bundle planner rejects invalid configs and missing inputs" {
+    provide { std.sys.MemFs } {
+        let base = sample_bundle_config()
+        let bad_name = MacBundleConfig {
+            app_name: "../Evil"
+            bundle_id: base.bundle_id.clone()
+            version: base.version.clone()
+            binary_path: base.binary_path.clone()
+            icon_path: base.icon_path.clone()
+            out_dir: base.out_dir.clone()
+            codesign_identity: base.codesign_identity.clone()
+            create_dmg: false
+        }
+        match try bundle_macos_app(bad_name) {
+            .Ok(_) => assert false
+            .Err(err) => assert err.kind == .InvalidAppName
+        }
+        let bad_id = MacBundleConfig {
+            app_name: "Hello Mac"
+            bundle_id: "not-reverse-dns"
+            version: "1.2.3"
+            binary_path: "build/hello_mac"
+            icon_path: ""
+            out_dir: "dist"
+            codesign_identity: ""
+            create_dmg: false
+        }
+        match try bundle_macos_app(bad_id) {
+            .Ok(_) => assert false
+            .Err(err) => assert err.kind == .InvalidBundleId
+        }
+        let bad_version = MacBundleConfig {
+            app_name: "Hello Mac"
+            bundle_id: "com.example.hellomac"
+            version: "1.2"
+            binary_path: "build/hello_mac"
+            icon_path: ""
+            out_dir: "dist"
+            codesign_identity: ""
+            create_dmg: false
+        }
+        match try bundle_macos_app(bad_version) {
+            .Ok(_) => assert false
+            .Err(err) => assert err.kind == .InvalidVersion
+        }
+        let missing = MacBundleConfig {
+            app_name: "Hello Mac"
+            bundle_id: "com.example.hellomac"
+            version: "1.2.3"
+            binary_path: "build/missing"
+            icon_path: ""
+            out_dir: "dist"
+            codesign_identity: ""
+            create_dmg: false
+        }
+        match try bundle_macos_app(missing) {
+            .Ok(_) => assert false
+            .Err(err) => assert err.kind == .MissingBinary
+        }
+        std.sys.Fs.make_dir_all("build")?
+        std.sys.Fs.write("build/hello_mac", b"bin")?
+        let missing_icon = MacBundleConfig {
+            app_name: "Hello Mac"
+            bundle_id: "com.example.hellomac"
+            version: "1.2.3"
+            binary_path: "build/hello_mac"
+            icon_path: "assets/missing.icns"
+            out_dir: "dist"
+            codesign_identity: ""
+            create_dmg: false
+        }
+        match try bundle_macos_app(missing_icon) {
+            .Ok(_) => assert false
+            .Err(err) => assert err.kind == .MissingIcon
+        }
+        let unsafe_out = MacBundleConfig {
+            app_name: "Hello Mac"
+            bundle_id: "com.example.hellomac"
+            version: "1.2.3"
+            binary_path: "build/hello_mac"
+            icon_path: ""
+            out_dir: "../dist"
+            codesign_identity: ""
+            create_dmg: false
+        }
+        match try bundle_macos_app(unsafe_out) {
+            .Ok(_) => assert false
+            .Err(err) => assert err.kind == .InvalidOutDir
+        }
+    }
+}

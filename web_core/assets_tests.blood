@@ -1,0 +1,337 @@
+// Headless tests for asset negotiation, compression safety, and event dispatch.
+namespace web_core
+
+priv fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn zeros(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        out.push(0)
+        i += 1
+    }
+    out
+}
+
+priv fn token_maps(token: str, enc: ContentEncoding) -> bool {
+    match ContentEncoding.from_token(token) {
+        .Some(value) => value == enc
+        .None => false
+    }
+}
+
+priv fn serve_fail_kind(store: CompressedAssetStore, path: str, accept: str, kind: WebErrorKind) -> bool {
+    try {
+        let _served = store.serve(path, accept)?
+        false
+    } catch {
+        err => err.kind == kind
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn negotiate_zero_alloc(header: str) -> bool {
+    negotiate_encoding(header) == .Gzip
+}
+
+test "content encoding tokens round trip case insensitively" {
+    assert ContentEncoding.Raw.token() == "identity"
+    assert ContentEncoding.Gzip.token() == "gzip"
+    assert ContentEncoding.Zstd.token() == "zstd"
+    assert ContentEncoding.Deflate.token() == "deflate"
+    assert ContentEncoding.Raw.header_value() == ""
+    assert ContentEncoding.Gzip.header_value() == "gzip"
+    assert ContentEncoding.Zstd.header_value() == "zstd"
+    assert ContentEncoding.Deflate.header_value() == "deflate"
+    assert token_maps(" GZip ", .Gzip)
+    assert token_maps("IDENTITY", .Raw)
+    assert token_maps("raw", .Raw)
+    assert token_maps("ZSTD", .Zstd)
+    assert token_maps("Deflate", .Deflate)
+    assert ContentEncoding.from_token("br") is .None
+}
+
+test "accept encoding negotiation selects best supported coding" {
+    assert negotiate_encoding("") == .Raw
+    assert negotiate_encoding("gzip, deflate, br") == .Gzip
+    assert negotiate_encoding("zstd, gzip") == .Zstd
+    assert negotiate_encoding("deflate;q=0.9, gzip;q=0.5") == .Deflate
+    assert negotiate_encoding("gzip;q=0, deflate;q=0.5") == .Deflate
+    assert negotiate_encoding("gzip;q=0.5, zstd;q=0.5") == .Zstd
+    assert negotiate_encoding("identity") == .Raw
+    assert negotiate_encoding("identity;q=1, gzip;q=0.5") == .Raw
+    assert negotiate_encoding("*") == .Zstd
+    assert negotiate_encoding("GZIP;Q=0.7, zstd;q=0.6") == .Gzip
+    assert negotiate_encoding("br, *;q=0.2") == .Zstd
+    assert negotiate_encoding("br") == .Raw
+}
+
+test "accept encoding negotiation is zero heap allocations" {
+    assert negotiate_zero_alloc("gzip, deflate;q=0.8")
+}
+
+test "raw asset serves identity bytes" {
+    let store = CompressedAssetStore.standard()
+    let raw = std.bytes.of_str("console.log('bloody-web')")
+    store.put_raw("/assets/app.js", "text/javascript", raw)?
+    assert store.contains("/assets/app.js")
+    assert !store.contains("/assets/missing.js")
+    assert store.variant_count() == 1
+    assert store.max_decompressed() == MAX_DECOMPRESSED_BYTES
+    assert store.encodings("/assets/app.js").len() == 1
+    let served = store.serve("/assets/app.js", "identity")?
+    assert served.encoding == .Raw
+    assert served.content_type == "text/javascript"
+    assert served.header_value() == ""
+    assert same_bytes(served.body, raw)
+}
+
+test "gzip asset negotiates gzip and falls back to identity decompression" {
+    let store = CompressedAssetStore.standard()
+    let raw = std.bytes.of_str("bloody-web gzip gzip gzip gzip gzip gzip gzip")
+    store.put_gzip("/assets/app.js", "text/javascript", raw)?
+    let compressed = store.serve("/assets/app.js", "gzip, deflate")?
+    assert compressed.encoding == .Gzip
+    assert compressed.header_value() == "gzip"
+    let decoded = std.compress.gzip.decompress(compressed.body, 4096)?
+    assert same_bytes(decoded, raw)
+    let identity = store.serve("/assets/app.js", "identity")?
+    assert identity.encoding == .Raw
+    assert identity.header_value() == ""
+    assert same_bytes(identity.body, raw)
+    let unsupported = store.serve("/assets/app.js", "zstd")?
+    assert unsupported.encoding == .Raw
+    assert same_bytes(unsupported.body, raw)
+}
+
+test "zstd asset negotiates zstd and falls back to identity decompression" {
+    let store = CompressedAssetStore.standard()
+    let raw = std.bytes.of_str("bloody-web zstd zstd zstd zstd zstd zstd zstd")
+    store.put_zstd("/assets/app.js", "text/javascript", raw)?
+    let compressed = store.serve("/assets/app.js", "zstd, gzip")?
+    assert compressed.encoding == .Zstd
+    assert compressed.header_value() == "zstd"
+    let decoded = std.compress.zstd.decompress(compressed.body, 4096)?
+    assert same_bytes(decoded, raw)
+    let identity = store.serve("/assets/app.js", "identity")?
+    assert identity.encoding == .Raw
+    assert same_bytes(identity.body, raw)
+}
+
+test "deflate asset negotiates deflate and falls back to identity decompression" {
+    let store = CompressedAssetStore.standard()
+    let raw = std.bytes.of_str("bloody-web deflate deflate deflate deflate deflate")
+    store.put_deflate("/assets/app.js", "text/javascript", raw)?
+    let compressed = store.serve("/assets/app.js", "deflate, gzip")?
+    assert compressed.encoding == .Deflate
+    assert compressed.header_value() == "deflate"
+    let options = std.compress.deflate.Options { max_out: 4096 }
+    let decoded = std.compress.deflate.inflate_zlib(compressed.body, options)?
+    assert same_bytes(decoded, raw)
+    let identity = store.serve("/assets/app.js", "identity")?
+    assert identity.encoding == .Raw
+    assert same_bytes(identity.body, raw)
+}
+
+test "store selects matching variant by quality and server preference" {
+    let store = CompressedAssetStore.standard()
+    let raw = std.bytes.of_str("bloody-web mixed variant payload mixed variant payload")
+    store.put_raw("/mix", "text/plain", raw)?
+    store.put_gzip("/mix", "text/plain", raw)?
+    store.put_zstd("/mix", "text/plain", raw)?
+    store.put_deflate("/mix", "text/plain", raw)?
+    assert store.variant_count() == 4
+    assert store.encodings("/mix").len() == 4
+    let gz = store.serve("/mix", "gzip, zstd;q=0.5")?
+    assert gz.encoding == .Gzip
+    let zs = store.serve("/mix", "zstd")?
+    assert zs.encoding == .Zstd
+    let df = store.serve("/mix", "deflate;q=0.8, gzip;q=0.4")?
+    assert df.encoding == .Deflate
+    let id = store.serve("/mix", "identity;q=0.9, gzip;q=0.5")?
+    assert id.encoding == .Raw
+    assert same_bytes(id.body, raw)
+    let tied = store.serve("/mix", "gzip;q=0.5, zstd;q=0.5")?
+    assert tied.encoding == .Zstd
+    let wild = store.serve("/mix", "*")?
+    assert wild.encoding == .Zstd
+}
+
+test "raw variant requested with identity wins over compressed fallback" {
+    let store = CompressedAssetStore.standard()
+    let raw = std.bytes.of_str("plain payload")
+    store.put_raw("/plain", "text/plain", raw)?
+    store.put_gzip("/plain", "text/plain", raw)?
+    let served = store.serve("/plain", "gzip, identity;q=1")?
+    assert served.encoding == .Gzip
+    let plain = store.serve("/plain", "identity")?
+    assert plain.encoding == .Raw
+    assert same_bytes(plain.body, raw)
+}
+
+test "gzip zip bomb exceeding max decompressed size is rejected" {
+    let store = CompressedAssetStore.new(128)
+    let big = zeros(4096)
+    store.put_gzip("/bomb", "application/octet-stream", big)?
+    let gz = store.serve("/bomb", "gzip")?
+    assert gz.encoding == .Gzip
+    assert gz.body.len() < big.len()
+    assert serve_fail_kind(store, "/bomb", "identity", .InvalidPayload)
+}
+
+test "zstd and deflate zip bombs respect max decompressed size" {
+    let big = zeros(4096)
+    let zstore = CompressedAssetStore.new(128)
+    zstore.put_zstd("/bomb", "application/octet-stream", big)?
+    assert serve_fail_kind(zstore, "/bomb", "identity", .InvalidPayload)
+    let dstore = CompressedAssetStore.new(128)
+    dstore.put_deflate("/bomb", "application/octet-stream", big)?
+    assert serve_fail_kind(dstore, "/bomb", "identity", .InvalidPayload)
+}
+
+test "oversized raw asset is rejected by max decompressed size" {
+    let store = CompressedAssetStore.new(16)
+    let raw = zeros(32)
+    store.put_raw("/raw", "application/octet-stream", raw)?
+    assert serve_fail_kind(store, "/raw", "identity", .InvalidPayload)
+}
+
+test "asset store validates paths, content types, and missing assets" {
+    let store = CompressedAssetStore.standard()
+    let raw = std.bytes.of_str("x")
+    let bad_path = try {
+        store.put_raw("../secret", "text/plain", raw)?
+        false
+    } catch {
+        err => err.kind == .ProtocolRejected
+    }
+    assert bad_path
+    let bad_type = try {
+        store.put_raw("/ok", "", raw)?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert bad_type
+    assert serve_fail_kind(store, "/missing", "gzip", .ProtocolRejected)
+    assert serve_fail_kind(store, "/../etc", "gzip", .ProtocolRejected)
+}
+
+test "json quote escapes script breaking characters safely" {
+    let quoted = json_quote("a\"b\\c\n\t<>&")
+    assert quoted == r#""a\"b\\c\n\t\u003c\u003e\u0026""#
+    assert json_quote("hello") == "\"hello\""
+    let empty = json_quote("")
+    assert empty == "\"\""
+}
+
+test "event script embeds escaped topic and payload" {
+    let event = WebEvent {
+        window_id: 7
+        topic: "tick\");alert(1)"
+        payload: "</script><script>x</script>"
+    }
+    let script = event_script(event)
+    assert script.starts_with("window.__BLOODY_EMIT__&&window.__BLOODY_EMIT__(")
+    assert script.ends_with(")")
+    assert script.contains("\\\"")
+    assert !script.contains("</script>")
+    assert script.contains("\\u003c/script\\u003e")
+}
+
+test "event bus tracks subscriptions validates emits and drains in order" {
+    let bus = EventBus.new()
+    assert bus.pending() == 0
+    let added = bus.subscribe(1, "tick")?
+    assert added
+    let duplicate = bus.subscribe(1, "tick")?
+    assert !duplicate
+    let added_two = bus.subscribe(2, "sync")?
+    assert added_two
+    assert bus.subscription_count() == 2
+    assert bus.is_subscribed(1, "tick")
+    assert !bus.is_subscribed(2, "tick")
+    let bad_sub = try {
+        let _ = bus.subscribe(0, "tick")?
+        false
+    } catch {
+        err => err.kind == .InvalidHandle
+    }
+    assert bad_sub
+    bus.emit(1, "tick", "one")?
+    bus.emit(2, "sync", "two")?
+    assert bus.pending() == 2
+    let bad_window = try {
+        bus.emit(0, "tick", "x")?
+        false
+    } catch {
+        err => err.kind == .InvalidHandle
+    }
+    assert bad_window
+    let bad_topic = try {
+        bus.emit(1, "", "x")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert bad_topic
+    assert bus.pending() == 2
+    let events = bus.drain()
+    assert events.len() == 2
+    assert events[0].window_id == 1 && events[0].topic == "tick" && events[0].payload == "one"
+    assert events[1].window_id == 2 && events[1].topic == "sync" && events[1].payload == "two"
+    assert bus.pending() == 0
+    assert bus.unsubscribe(1, "tick")
+    assert !bus.unsubscribe(1, "tick")
+    assert !bus.is_subscribed(1, "tick")
+    assert bus.subscription_count() == 1
+}
+
+test "event bus flushes queued events through WebViewStub" {
+    provide { WebViewStub } {
+        let bus = EventBus.new()
+        bus.emit(1, "tick", "{\"n\":1}")?
+        bus.emit(2, "notice", "hello")?
+        let flushed = bus.flush()?
+        assert flushed == 2
+        assert bus.pending() == 0
+        let empty = bus.flush()?
+        assert empty == 0
+    }
+}
+
+test "dispatch_event rejects invalid events under WebViewStub" {
+    provide { WebViewStub } {
+        let bad_window = WebEvent { window_id: 0, topic: "tick", payload: "x" }
+        let rejected_window = try {
+            dispatch_event(bad_window)?
+            false
+        } catch {
+            err => err.kind == .InvalidHandle
+        }
+        assert rejected_window
+        let bad_topic = WebEvent { window_id: 1, topic: "", payload: "x" }
+        let rejected_topic = try {
+            dispatch_event(bad_topic)?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert rejected_topic
+        let good = WebEvent { window_id: 3, topic: "ok", payload: "1" }
+        dispatch_event(good)?
+        assert true
+    }
+}

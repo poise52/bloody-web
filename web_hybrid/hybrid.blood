@@ -1,0 +1,279 @@
+// Hybrid native parent-child WebView overlay types, hit routing, and service layers.
+namespace web_hybrid
+
+@derive(Copy, Eq, Show)
+pub struct OverlayRect {
+    pub x: u32
+    pub y: u32
+    pub width: u32
+    pub height: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct HitRegion {
+    pub rect: OverlayRect
+    pub pass_through: bool
+}
+
+pub struct HybridOverlayConfig {
+    pub parent_native_view: u64
+    pub viewport: OverlayRect
+    pub transparent: bool
+    pub url: str
+}
+
+pub linear struct OverlayHandle {
+    priv raw: u64
+}
+
+pub fn OverlayRect.contains(r: OverlayRect, px: u32, py: u32) -> bool {
+    if px < r.x || py < r.y {
+        return false
+    }
+    let dx = px - r.x
+    let dy = py - r.y
+    dx < r.width && dy < r.height
+}
+
+pub fn should_forward_to_webview(regions: [HitRegion], px: u32, py: u32) -> bool {
+    let i: u64 = 0
+    let n = regions.len()
+    while i < n {
+        let hit = regions[i]
+        if !hit.pass_through && hit.rect.contains(px, py) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn OverlayHandle.raw(h: OverlayHandle) -> u64 {
+    h.raw
+}
+
+pub fn OverlayHandle.detach(move h: OverlayHandle) needs { HybridOverlay } {
+    HybridOverlay.detach(move h)
+}
+
+pub service HybridOverlay {
+    fn attach_to_native_view(config: HybridOverlayConfig) -> OverlayHandle fails { web_core.WebError }
+    fn sync_viewport(handle: OverlayHandle, viewport: OverlayRect) fails { web_core.WebError }
+    fn set_pass_through(handle: OverlayHandle, enabled: bool) fails { web_core.WebError }
+    fn detach(move handle: OverlayHandle)
+}
+
+priv fn keep<T>(_v: T) {}
+
+@derive(Copy)
+priv struct OverlayRecord {
+    priv handle: u64
+    priv viewport: OverlayRect
+    priv pass_through: bool
+}
+
+priv struct OverlayRegistry {
+    priv next_handle: u64
+    priv records: Vec<OverlayRecord>
+}
+
+priv fn validate_config(config: HybridOverlayConfig) fails { web_core.WebError } {
+    if config.parent_native_view == 0 {
+        fail web_core.WebError { kind: .InvalidHandle, detail: "parent native view handle must be non-zero" }
+    }
+    if config.viewport.width == 0 || config.viewport.height == 0 {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "overlay viewport dimensions must be positive" }
+    }
+}
+
+priv fn validate_viewport(viewport: OverlayRect) fails { web_core.WebError } {
+    if viewport.width == 0 || viewport.height == 0 {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "overlay viewport dimensions must be positive" }
+    }
+}
+
+priv fn registry_index(registry: OverlayRegistry, handle: u64) -> Option<u64> {
+    let i: u64 = 0
+    let n = registry.records.len()
+    while i < n {
+        if registry.records[i].handle == handle {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn registry_insert_with(mut registry: OverlayRegistry, handle: u64, viewport: OverlayRect) {
+    registry.records.push(OverlayRecord {
+        handle: handle
+        viewport: viewport
+        pass_through: false
+    })
+}
+
+priv fn registry_insert(mut registry: OverlayRegistry, viewport: OverlayRect) -> u64 {
+    let handle = registry.next_handle
+    registry.next_handle = handle + 1
+    registry_insert_with(mut registry, handle, viewport)
+    handle
+}
+
+priv fn registry_remove(mut registry: OverlayRegistry, handle: u64) -> () {
+    let idx: Option<u64> = .None
+    let i: u64 = 0
+    let n = registry.records.len()
+    while i < n {
+        if idx is .None && registry.records[i].handle == handle {
+            idx = .Some(i)
+        }
+        i += 1
+    }
+    if idx is .Some(found) {
+        let fallback = OverlayRecord {
+            handle: 0
+            viewport: OverlayRect { x: 0, y: 0, width: 0, height: 0 }
+            pass_through: false
+        }
+        let _ = try {
+            registry.records.swap_remove(found)?
+        } catch {
+            std.NotFound { .. } => fallback
+        }
+    }
+}
+
+pub layer HybridOverlayStub: HybridOverlay {
+    let state: std.sync.Shared<std.sync.Mutex<OverlayRegistry>> =
+        std.sync.Shared.new_mutex<OverlayRegistry>(OverlayRegistry {
+            next_handle: 1
+            records: Vec.new<OverlayRecord>()
+        })
+
+    fn attach_to_native_view(config: HybridOverlayConfig) -> OverlayHandle fails { web_core.WebError } {
+        validate_config(config)?
+        let raw = 0
+        std.sync.Shared.with_mutex<OverlayRegistry, ()>(state, |mut registry: OverlayRegistry| {
+            raw = registry_insert(mut registry, config.viewport)
+        })
+        OverlayHandle { raw: raw }
+    }
+
+    fn sync_viewport(handle: OverlayHandle, viewport: OverlayRect) fails { web_core.WebError } {
+        validate_viewport(viewport)?
+        let raw = handle.raw()
+        let ok = false
+        std.sync.Shared.with_mutex<OverlayRegistry, ()>(state, |mut registry: OverlayRegistry| {
+            match registry_index(registry, raw) {
+                .Some(idx) => {
+                    registry.records[idx].viewport = viewport
+                    ok = true
+                }
+                .None => {}
+            }
+        })
+        if !ok {
+            fail web_core.WebError { kind: .InvalidHandle, detail: "overlay handle is not attached" }
+        }
+    }
+
+    fn set_pass_through(handle: OverlayHandle, enabled: bool) fails { web_core.WebError } {
+        let raw = handle.raw()
+        let ok = false
+        std.sync.Shared.with_mutex<OverlayRegistry, ()>(state, |mut registry: OverlayRegistry| {
+            match registry_index(registry, raw) {
+                .Some(idx) => {
+                    registry.records[idx].pass_through = enabled
+                    ok = true
+                }
+                .None => {}
+            }
+        })
+        if !ok {
+            fail web_core.WebError { kind: .InvalidHandle, detail: "overlay handle is not attached" }
+        }
+    }
+
+    fn detach(move handle: OverlayHandle) {
+        let OverlayHandle { raw } = move handle
+        std.sync.Shared.with_mutex<OverlayRegistry, ()>(state, |mut registry: OverlayRegistry| {
+            registry_remove(mut registry, raw)
+        })
+    }
+}
+
+pub layer HybridOverlayLive: HybridOverlay needs { web_host.WebHostSys } {
+    let state: std.sync.Shared<std.sync.Mutex<OverlayRegistry>> =
+        std.sync.Shared.new_mutex<OverlayRegistry>(OverlayRegistry {
+            next_handle: 1
+            records: Vec.new<OverlayRecord>()
+        })
+
+    fn attach_to_native_view(config: HybridOverlayConfig) -> OverlayHandle fails { web_core.WebError } {
+        validate_config(config)?
+        let title_bytes = std.bytes.of_str("bloody-overlay")
+        defer keep(title_bytes)
+        let url_bytes = std.bytes.of_str(config.url)
+        defer keep(url_bytes)
+        let flags: u32 = if config.transparent { 7 } else { 3 }
+        let raw = web_host.WebHostSys.window_create(
+            config.viewport.width,
+            config.viewport.height,
+            flags,
+            title_bytes.view_of(),
+            title_bytes.len(),
+            url_bytes.view_of(),
+            url_bytes.len(),
+        )
+        if raw == 0 {
+            fail web_core.WebError { kind: .WindowFailed, detail: "failed to attach child overlay webview" }
+        }
+        std.sync.Shared.with_mutex<OverlayRegistry, ()>(state, |mut registry: OverlayRegistry| {
+            registry_insert_with(mut registry, raw, config.viewport)
+        })
+        OverlayHandle { raw: raw }
+    }
+
+    fn sync_viewport(handle: OverlayHandle, viewport: OverlayRect) fails { web_core.WebError } {
+        validate_viewport(viewport)?
+        let raw = handle.raw()
+        let ok = false
+        std.sync.Shared.with_mutex<OverlayRegistry, ()>(state, |mut registry: OverlayRegistry| {
+            match registry_index(registry, raw) {
+                .Some(idx) => {
+                    registry.records[idx].viewport = viewport
+                    ok = true
+                }
+                .None => {}
+            }
+        })
+        if !ok {
+            fail web_core.WebError { kind: .InvalidHandle, detail: "overlay handle is not attached" }
+        }
+    }
+
+    fn set_pass_through(handle: OverlayHandle, enabled: bool) fails { web_core.WebError } {
+        let raw = handle.raw()
+        let ok = false
+        std.sync.Shared.with_mutex<OverlayRegistry, ()>(state, |mut registry: OverlayRegistry| {
+            match registry_index(registry, raw) {
+                .Some(idx) => {
+                    registry.records[idx].pass_through = enabled
+                    ok = true
+                }
+                .None => {}
+            }
+        })
+        if !ok {
+            fail web_core.WebError { kind: .InvalidHandle, detail: "overlay handle is not attached" }
+        }
+    }
+
+    fn detach(move handle: OverlayHandle) {
+        let OverlayHandle { raw } = move handle
+        std.sync.Shared.with_mutex<OverlayRegistry, ()>(state, |mut registry: OverlayRegistry| {
+            registry_remove(mut registry, raw)
+        })
+        web_host.WebHostSys.window_destroy(raw)
+    }
+}

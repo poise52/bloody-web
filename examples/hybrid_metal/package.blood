@@ -1,0 +1,11 @@
+// Hybrid Metal viewport HUD overlay example manifest with core and hybrid dependencies.
+Package {
+    name: "example_hybrid_metal"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "web_core" }
+        Dep { name: "web_hybrid", allow_ffi: true }
+    ]
+}

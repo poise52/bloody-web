@@ -1,0 +1,10 @@
+// Persistent key-value store capability plugin manifest with manifest-gated Fs access.
+Package {
+    name: "web_store"
+    version: "0.1.0"
+    caps: [.Fs]
+    test_caps: []
+    deps: [
+        Dep { name: "web_core" }
+    ]
+}

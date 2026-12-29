@@ -1,0 +1,312 @@
+// Streaming JSON-RPC envelope parser, typed command registry router, and response serializer.
+namespace web_core
+
+pub const MAX_JSONRPC_PAYLOAD: u64 = 1_048_576
+pub const ERR_CODE_INVALID_REQUEST: i64 = -32600
+pub const ERR_CODE_METHOD_NOT_FOUND: i64 = -32601
+pub const ERR_CODE_INVALID_PARAMS: i64 = -32602
+pub const ERR_CODE_PERMISSION_DENIED: i64 = -32001
+
+@derive(Eq, Show)
+pub struct IpcError {
+    pub code: i64
+    pub message: str
+}
+
+pub struct JsonRpcRequest {
+    pub id: u64
+    pub cmd: str
+    pub params: str
+    pub has_params: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum ParamKind {
+    None
+    Any
+    Object
+    Array
+    Text
+    Number
+    Boolean
+}
+
+pub struct IpcCall {
+    pub id: u64
+    pub cmd: str
+    pub params: str
+    pub has_params: bool
+}
+
+pub enum HandlerOutcome {
+    Ok { body: str }
+    InvalidParams { message: str }
+    PermissionDenied { message: str }
+}
+
+pub struct CommandEntry {
+    pub name: str
+    pub permission: str
+    pub params: ParamKind
+    pub handler: fn(IpcCall) -> HandlerOutcome
+}
+
+pub struct CommandRegistry {
+    priv entries: Vec<CommandEntry>
+}
+
+priv fn hex_digit(v: u8) -> u8 {
+    if v < 10 { 48 + v } else { 87 + v }
+}
+
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_byte(92)
+            out.push_byte(34)
+        } else if b == 92 {
+            out.push_byte(92)
+            out.push_byte(92)
+        } else if b == 10 {
+            out.push_byte(92)
+            out.push_byte(110)
+        } else if b == 13 {
+            out.push_byte(92)
+            out.push_byte(114)
+        } else if b == 9 {
+            out.push_byte(92)
+            out.push_byte(116)
+        } else if b == 8 {
+            out.push_byte(92)
+            out.push_byte(98)
+        } else if b == 12 {
+            out.push_byte(92)
+            out.push_byte(102)
+        } else if b < 32 || b == 127 {
+            out.push_byte(92)
+            out.push_byte(117)
+            out.push_byte(48)
+            out.push_byte(48)
+            out.push_byte(hex_digit((b >> 4) & 15))
+            out.push_byte(hex_digit(b & 15))
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn jsonrpc_success_body(id: u64, result: str) -> str {
+    let value = if result.len() == 0 { "null" } else { result }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$value}"
+}
+
+pub fn jsonrpc_error_body(id: u64, code: i64, message: str) -> str {
+    let escaped = json_escape(message)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":\"$escaped\"}}"
+}
+
+priv fn error_response(id: u64, code: i64, message: str) -> IpcResponse {
+    IpcResponse { id: id, ok: false, body: jsonrpc_error_body(id, code, message) }
+}
+
+pub fn parse_jsonrpc_request(payload: [u8]) -> JsonRpcRequest fails { IpcError } {
+    if payload.len() > MAX_JSONRPC_PAYLOAD {
+        fail IpcError { code: ERR_CODE_INVALID_REQUEST, message: "payload too large" }
+    }
+    let stream = std.json.Cursor.new(payload)
+    let doc = try {
+        stream.next_doc()?
+    } catch {
+        std.json.Bad { .. } => fail IpcError { code: ERR_CODE_INVALID_REQUEST, message: "invalid JSON" },
+    }
+    let .Some(root) = doc else {
+        fail IpcError { code: ERR_CODE_INVALID_REQUEST, message: "empty request" }
+    }
+    let extra = try {
+        stream.next_doc()?
+    } catch {
+        std.json.Bad { .. } => fail IpcError { code: ERR_CODE_INVALID_REQUEST, message: "invalid JSON" },
+    }
+    if extra is .Some(_) {
+        fail IpcError { code: ERR_CODE_INVALID_REQUEST, message: "trailing data" }
+    }
+    let id_cursor = try {
+        root.get_field("id")?
+    } catch {
+        std.json.Bad { .. } => fail IpcError { code: ERR_CODE_INVALID_REQUEST, message: "invalid request" },
+    }
+    let .Some(id_value) = id_cursor else {
+        fail IpcError { code: ERR_CODE_INVALID_REQUEST, message: "missing id" }
+    }
+    let id = try {
+        id_value.as_u64()?
+    } catch {
+        std.json.Bad { .. } => fail IpcError { code: ERR_CODE_INVALID_REQUEST, message: "invalid id" },
+    }
+    let cmd_cursor = try {
+        root.get_field("cmd")?
+    } catch {
+        std.json.Bad { .. } => fail IpcError { code: ERR_CODE_INVALID_REQUEST, message: "invalid request" },
+    }
+    let .Some(cmd_value) = cmd_cursor else {
+        fail IpcError { code: ERR_CODE_INVALID_REQUEST, message: "missing cmd" }
+    }
+    let cmd = try {
+        cmd_value.as_str()?
+    } catch {
+        std.json.Bad { .. } => fail IpcError { code: ERR_CODE_INVALID_REQUEST, message: "invalid cmd" },
+    }
+    let params_cursor = try {
+        root.get_field("params")?
+    } catch {
+        std.json.Bad { .. } => fail IpcError { code: ERR_CODE_INVALID_REQUEST, message: "invalid request" },
+    }
+    if params_cursor is .Some(params_value) {
+        let kind = try {
+            params_value.kind()?
+        } catch {
+            std.json.Bad { .. } => fail IpcError { code: ERR_CODE_INVALID_REQUEST, message: "invalid params" },
+        }
+        if kind is .Null {
+            return JsonRpcRequest { id: id, cmd: cmd, params: "", has_params: false }
+        }
+        let raw = try {
+            params_value.raw()?
+        } catch {
+            std.json.Bad { .. } => fail IpcError { code: ERR_CODE_INVALID_REQUEST, message: "invalid params" },
+        }
+        let text = try {
+            std.text.from_utf8_slice(raw)?
+        } catch {
+            std.Malformed { at: _ } => fail IpcError { code: ERR_CODE_INVALID_REQUEST, message: "invalid params" },
+        }
+        return JsonRpcRequest { id: id, cmd: cmd, params: text, has_params: true }
+    }
+    JsonRpcRequest { id: id, cmd: cmd, params: "", has_params: false }
+}
+
+priv fn params_valid(has_params: bool, params: str, kind: ParamKind) -> bool {
+    if kind is .None {
+        return !has_params
+    }
+    if !has_params {
+        return false
+    }
+    let cursor = std.json.Cursor.new(params)
+    let actual = try {
+        cursor.kind()?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    match kind {
+        .None => false,
+        .Any => true,
+        .Object => actual is .Object,
+        .Array => actual is .Array,
+        .Text => actual is .Str,
+        .Number => actual is .Number,
+        .Boolean => actual is .Bool,
+    }
+}
+
+priv fn has_grant(grants: [str], wanted: str) -> bool {
+    let i: u64 = 0
+    while i < grants.len() {
+        if grants[i] == wanted {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub fn CommandRegistry.new() -> CommandRegistry {
+    CommandRegistry { entries: [] }
+}
+
+pub fn CommandRegistry.register(
+    mut r: CommandRegistry,
+    name: str,
+    permission: str,
+    params: ParamKind,
+    handler: fn(IpcCall) -> HandlerOutcome,
+) -> bool {
+    if name.len() == 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i < r.entries.len() {
+        if r.entries[i].name == name {
+            return false
+        }
+        i = i + 1
+    }
+    r.entries.push(CommandEntry {
+        name: name.clone(),
+        permission: permission.clone(),
+        params: params,
+        handler: handler,
+    })
+    true
+}
+
+pub fn CommandRegistry.register_public(
+    mut r: CommandRegistry,
+    name: str,
+    params: ParamKind,
+    handler: fn(IpcCall) -> HandlerOutcome,
+) -> bool {
+    r.register(name, "", params, handler)
+}
+
+pub fn CommandRegistry.find(r: CommandRegistry, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < r.entries.len() {
+        if r.entries[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn CommandRegistry.len(r: CommandRegistry) -> u64 {
+    r.entries.len()
+}
+
+pub fn CommandRegistry.dispatch(r: CommandRegistry, payload: [u8], grants: [str]) -> IpcResponse {
+    let request = try {
+        parse_jsonrpc_request(payload)?
+    } catch {
+        IpcError { code, message } => return error_response(0, code, message),
+    }
+    let request_id = request.id
+    let found = r.find(request.cmd)
+    let .Some(index) = found else {
+        return error_response(request_id, ERR_CODE_METHOD_NOT_FOUND, "method not found")
+    }
+    let entry = r.entries[index]
+    if entry.permission.len() > 0 && !has_grant(grants, entry.permission) {
+        return error_response(request_id, ERR_CODE_PERMISSION_DENIED, "permission denied")
+    }
+    if !params_valid(request.has_params, request.params, entry.params) {
+        return error_response(request_id, ERR_CODE_INVALID_PARAMS, "invalid params")
+    }
+    let handler = entry.handler
+    let call = IpcCall {
+        id: request_id,
+        cmd: request.cmd,
+        params: request.params,
+        has_params: request.has_params,
+    }
+    match handler(call) {
+        .Ok { body } => IpcResponse { id: request_id, ok: true, body: jsonrpc_success_body(request_id, body) },
+        .InvalidParams { message } => error_response(request_id, ERR_CODE_INVALID_PARAMS, message),
+        .PermissionDenied { message } => error_response(request_id, ERR_CODE_PERMISSION_DENIED, message),
+    }
+}

@@ -1,0 +1,238 @@
+// Headless tests for Blood command parsing, identifier safety, type mapping, and TS emission.
+namespace cli
+
+priv fn rejects_type(ty: str) -> bool {
+    let outcome: i32 = try {
+        let mapped = map_blood_type(ty)?
+        if mapped.len() > 0 {
+            2
+        } else {
+            1
+        }
+    } catch {
+        err => match err.kind {
+            .UnsupportedType => 0
+            _ => 1
+        }
+    }
+    outcome == 0
+}
+
+test "maps Blood primitive, byte, option, and vec types to TypeScript" {
+    assert map_blood_type("str")? == "string"
+    assert map_blood_type("bool")? == "boolean"
+    assert map_blood_type("i8")? == "number"
+    assert map_blood_type("i16")? == "number"
+    assert map_blood_type("i32")? == "number"
+    assert map_blood_type("i64")? == "number"
+    assert map_blood_type("u8")? == "number"
+    assert map_blood_type("u16")? == "number"
+    assert map_blood_type("u32")? == "number"
+    assert map_blood_type("u64")? == "number"
+    assert map_blood_type("f32")? == "number"
+    assert map_blood_type("f64")? == "number"
+    assert map_blood_type("[u8]")? == "Uint8Array"
+    assert map_blood_type("Vec<u8>")? == "Uint8Array"
+    assert map_blood_type("Option<str>")? == "string | null"
+    assert map_blood_type("Option<i64>")? == "number | null"
+    assert map_blood_type("Option<[u8]>")? == "Uint8Array | null"
+    assert map_blood_type("Vec<str>")? == "Array<string>"
+    assert map_blood_type("Vec<Option<bool>>")? == "Array<boolean | null>"
+    assert map_blood_type("()")? == "void"
+    assert map_blood_type("  Option< str >  ")? == "string | null"
+}
+
+test "rejects unsafe, empty, and unsupported Blood type strings" {
+    assert rejects_type("str; process.exit(1)")
+    assert rejects_type("str\\\" | any")
+    assert rejects_type("str\nnumber")
+    assert rejects_type("string")
+    assert rejects_type("Widget")
+    assert rejects_type("   ")
+    assert rejects_type("Vec<>")
+    assert rejects_type("Option<>")
+    assert rejects_type("Option<str")
+    assert rejects_type("Vec<Option<Widget>>")
+    assert rejects_type("{ value: string }")
+    assert rejects_type("str{}")
+}
+
+test "accepts safe identifiers and rejects unsafe or reserved ones" {
+    assert is_safe_identifier("ping")
+    assert is_safe_identifier("get_user2")
+    assert is_safe_identifier("_internal")
+    assert is_safe_identifier("a")
+    assert !is_safe_identifier("")
+    assert !is_safe_identifier("1bad")
+    assert !is_safe_identifier("bad-name")
+    assert !is_safe_identifier("bad name")
+    assert !is_safe_identifier("a.b")
+    assert !is_safe_identifier("foo(bar)")
+    assert !is_safe_identifier("foo;process.exit(1)")
+    assert !is_safe_identifier("foo\\\";process.exit(1)")
+    assert !is_safe_identifier("foo\nbar")
+    assert !is_safe_identifier("class")
+    assert !is_safe_identifier("function")
+    assert !is_safe_identifier("await")
+    assert !is_safe_identifier("a@b")
+}
+
+test "parses command declaration source into specs" {
+    let source = "command ping(name: str, count: u32) -> str\n\n@command shutdown() -> bool\n# ignored line\ncommand read(path: str)->[u8]\n"
+    let specs = parse_command_declarations(source)?
+    assert specs.len() == 3
+    assert specs[0].name == "ping"
+    assert specs[0].returns == "str"
+    assert specs[0].params.len() == 2
+    assert specs[0].params[0].name == "name"
+    assert specs[0].params[0].ty == "str"
+    assert specs[0].params[1].name == "count"
+    assert specs[0].params[1].ty == "u32"
+    assert specs[1].name == "shutdown"
+    assert specs[1].params.len() == 0
+    assert specs[1].returns == "bool"
+    assert specs[2].name == "read"
+    assert specs[2].returns == "[u8]"
+}
+
+test "parser rejects malformed declarations, unsafe names, and duplicate parameters" {
+    let missing_keyword = try {
+        let _specs = parse_command_declarations("ping() -> str")?
+        false
+    } catch {
+        err => err.kind == .MalformedDeclaration
+    }
+    assert missing_keyword
+    let missing_arrow = try {
+        let _specs = parse_command_declarations("command ping() str")?
+        false
+    } catch {
+        err => err.kind == .MalformedDeclaration
+    }
+    assert missing_arrow
+    let missing_return = try {
+        let _specs = parse_command_declarations("command ping() ->")?
+        false
+    } catch {
+        err => err.kind == .MalformedDeclaration
+    }
+    assert missing_return
+    let bad_name = try {
+        let _specs = parse_command_declarations("command bad-name() -> str")?
+        false
+    } catch {
+        err => err.kind == .InvalidIdentifier
+    }
+    assert bad_name
+    let bad_param_name = try {
+        let _specs = parse_command_declarations("command ping(bad-name: str) -> str")?
+        false
+    } catch {
+        err => err.kind == .InvalidIdentifier
+    }
+    assert bad_param_name
+    let duplicate_param = try {
+        let _specs = parse_command_declarations("command ping(a: str, a: u32) -> str")?
+        false
+    } catch {
+        err => err.kind == .DuplicateParam
+    }
+    assert duplicate_param
+    let bad_type = try {
+        let _specs = parse_command_declarations("command ping(x: Widget) -> str")?
+        false
+    } catch {
+        err => err.kind == .UnsupportedType
+    }
+    assert bad_type
+    let empty_source = try {
+        let _specs = parse_command_declarations("  \n# only comments\n")?
+        false
+    } catch {
+        err => err.kind == .EmptyCommands
+    }
+    assert empty_source
+}
+
+test "emits deterministic d.ts interfaces and typed invoke wrappers" {
+    let source = "command ping(name: str, count: u32) -> str\ncommand shutdown() -> bool\n"
+    let specs = parse_command_declarations(source)?
+    let generated = emit_typescript(specs)?
+    let expected_dts = "export interface pingArgs {\n  name: string;\n  count: number;\n}\n\nexport type pingResult = string;\n\nexport declare function invoke_ping(args: pingArgs): Promise<pingResult>;\n\nexport interface shutdownArgs {\n}\n\nexport type shutdownResult = boolean;\n\nexport declare function invoke_shutdown(): Promise<shutdownResult>;\n\n"
+    assert generated.dts == expected_dts
+    let expected_source = "import { invoke } from \"@bloody-web/api\";\n\nexport interface pingArgs {\n  name: string;\n  count: number;\n}\n\nexport type pingResult = string;\n\nexport function invoke_ping(args: pingArgs): Promise<pingResult> {\n  return invoke<pingResult>(\"ping\", args);\n}\n\nexport interface shutdownArgs {\n}\n\nexport type shutdownResult = boolean;\n\nexport function invoke_shutdown(): Promise<shutdownResult> {\n  return invoke<shutdownResult>(\"shutdown\", {});\n}\n\n"
+    assert generated.source == expected_source
+    let again = emit_typescript(specs)?
+    assert again == generated
+}
+
+test "emit_from_source targets @bloody-web/api end to end" {
+    let generated = emit_from_source("command echo(msg: str) -> str\n")?
+    assert generated.source.contains("from \"@bloody-web/api\"")
+    assert generated.source.contains("export interface echoArgs {")
+    assert generated.source.contains("  msg: string;")
+    assert generated.source.contains("export type echoResult = string;")
+    assert generated.source.contains("export function invoke_echo(args: echoArgs): Promise<echoResult> {")
+    assert generated.source.contains("return invoke<echoResult>(\"echo\", args);")
+    assert generated.dts.contains("export declare function invoke_echo(args: echoArgs): Promise<echoResult>;")
+}
+
+test "emitter rejects empty lists, duplicates, unsafe names, and unsupported types" {
+    let empty: Vec<CommandSpec> = Vec.new<CommandSpec>()
+    let empty_rejected = try {
+        let _module = emit_typescript(empty)?
+        false
+    } catch {
+        err => err.kind == .EmptyCommands
+    }
+    assert empty_rejected
+
+    let bad_params = Vec.new<ParamSpec>()
+    let bad_commands = Vec.new<CommandSpec>()
+    bad_commands.push(CommandSpec { name: "bad;name", params: bad_params, returns: "str" })
+    let bad_name_rejected = try {
+        let _module = emit_typescript(bad_commands)?
+        false
+    } catch {
+        err => err.kind == .InvalidIdentifier
+    }
+    assert bad_name_rejected
+
+    let first_params = Vec.new<ParamSpec>()
+    let duplicate_commands = Vec.new<CommandSpec>()
+    duplicate_commands.push(CommandSpec { name: "ping", params: first_params, returns: "str" })
+    let second_params = Vec.new<ParamSpec>()
+    duplicate_commands.push(CommandSpec { name: "ping", params: second_params, returns: "bool" })
+    let duplicate_rejected = try {
+        let _module = emit_typescript(duplicate_commands)?
+        false
+    } catch {
+        err => err.kind == .DuplicateCommand
+    }
+    assert duplicate_rejected
+
+    let duplicated_params = Vec.new<ParamSpec>()
+    duplicated_params.push(ParamSpec { name: "x", ty: "str" })
+    duplicated_params.push(ParamSpec { name: "x", ty: "u32" })
+    let duplicate_param_commands = Vec.new<CommandSpec>()
+    duplicate_param_commands.push(CommandSpec { name: "ping", params: duplicated_params, returns: "str" })
+    let duplicate_param_rejected = try {
+        let _module = emit_typescript(duplicate_param_commands)?
+        false
+    } catch {
+        err => err.kind == .DuplicateParam
+    }
+    assert duplicate_param_rejected
+
+    let unknown_params = Vec.new<ParamSpec>()
+    unknown_params.push(ParamSpec { name: "x", ty: "Widget" })
+    let unknown_commands = Vec.new<CommandSpec>()
+    unknown_commands.push(CommandSpec { name: "ping", params: unknown_params, returns: "str" })
+    let unknown_type_rejected = try {
+        let _module = emit_typescript(unknown_commands)?
+        false
+    } catch {
+        err => err.kind == .UnsupportedType
+    }
+    assert unknown_type_rejected
+}

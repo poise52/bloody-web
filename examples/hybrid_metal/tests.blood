@@ -1,0 +1,261 @@
+// Headless tests for the hybrid Metal HUD example assets, codec, snapshot IPC, and overlay routing.
+namespace example_hybrid_metal
+
+priv fn parse_error(bytes: [u8]) -> Option<ParamCodecError> {
+    try {
+        let _ = parse_param_frame(bytes)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+}
+
+priv fn payload_error(payload: [u8]) -> Option<ParamCodecError> {
+    try {
+        let _ = parse_param_payload(payload)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+}
+
+priv fn encode_error(frame: ParamFrame) -> Option<ParamCodecError> {
+    try {
+        let _ = encode_param_frame(1, frame)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+}
+
+priv fn write_error(frame: ParamFrame, mut out: [u8]) -> Option<ParamCodecError> {
+    try {
+        let _ = write_param_payload(frame, mut out)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn codec_zero_alloc(frame_bytes: [u8]) -> bool {
+    let decoded = parse_param_frame(frame_bytes) ?? ParamUpdate { req_id: 0, exposure: 0.0, roughness: 0.0, wireframe: false }
+    let payload: [u8; 8] = [0u8; 8]
+    let frame = ParamFrame { exposure: decoded.exposure, roughness: decoded.roughness, wireframe: decoded.wireframe }
+    let written = write_param_payload(frame, mut payload) ?? 0
+    let parsed = parse_param_payload(payload) ?? ParamFrame { exposure: 0.0, roughness: 0.0, wireframe: false }
+    written == PARAM_PAYLOAD_LEN
+        && parsed.exposure == decoded.exposure
+        && parsed.roughness == decoded.roughness
+        && parsed.roughness == 0.25
+        && decoded.wireframe
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hit_routing_zero_alloc() -> bool {
+    let regions = hud_hit_regions()
+    web_hybrid.should_forward_to_webview(regions, 40, 40)
+        && web_hybrid.should_forward_to_webview(regions, 20, 200)
+        && !web_hybrid.should_forward_to_webview(regions, 900, 600)
+        && !web_hybrid.should_forward_to_webview(regions, 336, 16)
+}
+
+test "embedded HUD assets are served with strict CSP and external script and style" {
+    let assets = build_assets()
+    assert assets.len() == 3
+
+    let root = assets.resolve("bloody://localhost/")
+    assert root.status == 200
+    assert root.mime == "text/html"
+    assert root.csp == web_core.DEFAULT_CSP
+    let html = std.text.from_utf8_slice(root.body.view_of())?
+    assert html.starts_with("<!doctype html>")
+    assert html.contains("href=\"/style.css\"")
+    assert html.contains("src=\"/hud.js\"")
+    assert html.contains("id=\"inspector\"")
+    assert html.contains("id=\"exposure\"")
+    assert html.contains("id=\"roughness\"")
+    assert html.contains("id=\"wireframe\"")
+    assert html.contains("id=\"snapshot\"")
+    assert !html.contains("<script>")
+    assert !html.contains("<style>")
+    assert !html.contains("style=")
+    assert !html.contains("onclick")
+
+    let css_response = assets.resolve("/style.css")
+    assert css_response.status == 200
+    assert css_response.mime == "text/css"
+    assert css_response.csp == web_core.DEFAULT_CSP
+    let css = std.text.from_utf8_slice(css_response.body.view_of())?
+    assert css.contains("background: transparent")
+    assert css.contains(".panel")
+    assert css.contains("#inspector") || css.contains(".panel")
+
+    let js_response = assets.resolve("/hud.js")
+    assert js_response.status == 200
+    assert js_response.mime == "text/javascript"
+    assert js_response.csp == web_core.DEFAULT_CSP
+    let js = std.text.from_utf8_slice(js_response.body.view_of())?
+    assert js.contains("hud.snapshot")
+    assert js.contains("__BLOODY_POST__")
+    assert js.contains("__BLOODY_POST_BINARY__")
+    assert js.contains("DataView")
+    assert js.contains("setFloat32")
+    assert js.contains("setUint32")
+    assert js.contains("0x46425742")
+    assert js.contains("1000 / 120")
+    assert js.contains("/__bw_bin/params.update")
+
+    assert assets.resolve("/missing.js").status == 404
+    assert assets.resolve("/../secret").status == 400
+}
+
+test "param frames encode exposure and roughness as little-endian floats" {
+    let update = ParamFrame { exposure: 1.5, roughness: 0.25, wireframe: true }
+    let frame = encode_param_frame(42, update)?
+    assert frame.len() == 24
+    let header = web_core.BinaryFrameHeader.decode(frame)?
+    assert header.flags == PARAM_FLAG_WIREFRAME
+    assert header.req_id == 42
+    assert header.payload_len == 8
+    assert frame[16] == 0x00 && frame[17] == 0x00 && frame[18] == 0xc0 && frame[19] == 0x3f
+    assert frame[20] == 0x00 && frame[21] == 0x00 && frame[22] == 0x80 && frame[23] == 0x3e
+
+    let parsed = parse_param_frame(frame)?
+    assert parsed.req_id == 42
+    assert parsed.exposure == 1.5
+    assert parsed.roughness == 0.25
+    assert parsed.wireframe
+
+    let payload: [u8; 8] = [0u8; 8]
+    assert write_param_payload(update, mut payload)? == PARAM_PAYLOAD_LEN
+    let from_payload = parse_param_payload(payload)?
+    assert from_payload.exposure == 1.5
+    assert from_payload.roughness == 0.25
+    for i in 0..8 {
+        assert payload[i] == frame[16 + i]
+    }
+
+    let plain = encode_param_frame(7, ParamFrame { exposure: -2.25, roughness: 0.75, wireframe: false })?
+    let plain_header = web_core.BinaryFrameHeader.decode(plain)?
+    assert plain_header.flags == 0
+    assert plain_header.req_id == 7
+    let plain_update = parse_param_frame(plain)?
+    assert plain_update.exposure == -2.25
+    assert plain_update.roughness == 0.75
+    assert !plain_update.wireframe
+
+    let bounds = encode_param_frame(8, ParamFrame { exposure: -8.0, roughness: 1.0, wireframe: false })?
+    let bounds_update = parse_param_frame(bounds)?
+    assert bounds_update.exposure == -8.0
+    assert bounds_update.roughness == 1.0
+}
+
+test "param codec rejects malformed frames and out-of-range or non-finite values" {
+    let empty: [u8; 0] = b""
+    let short: [u8; 15] = [0u8; 15]
+    assert parse_error(empty) == .Some(ParamCodecError.FrameTruncated)
+    assert parse_error(short) == .Some(ParamCodecError.FrameTruncated)
+
+    let bad_magic = web_core.BinaryFrameHeader { magic: 0, version: 1, flags: 0, req_id: 1, payload_len: 0 }.to_vec()
+    assert parse_error(bad_magic) == .Some(ParamCodecError.FrameBadMagic)
+    let bad_version = web_core.BinaryFrameHeader { magic: web_core.BINARY_FRAME_MAGIC, version: 2, flags: 0, req_id: 1, payload_len: 0 }.to_vec()
+    assert parse_error(bad_version) == .Some(ParamCodecError.FrameUnsupportedVersion)
+    let mismatch = web_core.BinaryFrameHeader.new(0, 1, 8).to_vec()
+    assert parse_error(mismatch) == .Some(ParamCodecError.FrameMismatch)
+
+    let wrong_len = web_core.encode_binary_frame(0, 5, b"abc")?
+    assert parse_error(wrong_len) == .Some(ParamCodecError.InvalidPayload)
+    assert payload_error(b"abc") == .Some(ParamCodecError.InvalidPayload)
+
+    let nan_payload: [u8; 8] = [0x00, 0x00, 0xc0, 0x7f, 0x00, 0x00, 0x00, 0x00]
+    let nan_frame = web_core.encode_binary_frame(0, 3, nan_payload)?
+    assert parse_error(nan_frame) == .Some(ParamCodecError.NonFinite)
+
+    let high: f32 = 9.0
+    let bad_exposure_payload: [u8; 8] = [0u8; 8]
+    write_u32_le(mut bad_exposure_payload, 0, high.to_bits())
+    let bad_exposure_frame = web_core.encode_binary_frame(0, 4, bad_exposure_payload)?
+    assert parse_error(bad_exposure_frame) == .Some(ParamCodecError.OutOfRange)
+
+    let low: f32 = -0.1
+    let bad_roughness_payload: [u8; 8] = [0u8; 8]
+    write_u32_le(mut bad_roughness_payload, 4, low.to_bits())
+    let bad_roughness_frame = web_core.encode_binary_frame(0, 5, bad_roughness_payload)?
+    assert parse_error(bad_roughness_frame) == .Some(ParamCodecError.OutOfRange)
+
+    assert encode_error(ParamFrame { exposure: 9.0, roughness: 0.5, wireframe: false }) == .Some(ParamCodecError.OutOfRange)
+    assert encode_error(ParamFrame { exposure: 0.0, roughness: 1.5, wireframe: false }) == .Some(ParamCodecError.OutOfRange)
+    let nan_value = f32.from_bits(0x7fc00000)
+    assert encode_error(ParamFrame { exposure: nan_value, roughness: 0.5, wireframe: false }) == .Some(ParamCodecError.NonFinite)
+
+    let small: [u8; 4] = [0u8; 4]
+    let valid = ParamFrame { exposure: 0.0, roughness: 0.5, wireframe: false }
+    assert write_error(valid, mut small) == .Some(ParamCodecError.BufferTooSmall)
+}
+
+test "binary param codec runs with zero heap allocations" {
+    let frame = encode_param_frame(9, ParamFrame { exposure: 1.5, roughness: 0.25, wireframe: true })?
+    assert frame.len() == 24
+    assert codec_zero_alloc(frame.view_of())
+}
+
+test "JSON-RPC hud.snapshot command returns current HUD state" {
+    let commands = build_commands()
+    assert commands.len() == 1
+    let response = commands.dispatch(b"{\"id\":7,\"cmd\":\"hud.snapshot\"}", [])
+    assert response.id == 7
+    assert response.ok
+    assert response.body.contains("\"jsonrpc\":\"2.0\"")
+    assert response.body.contains("\"result\":{\"exposure\":0.0,\"roughness\":0.5,\"wireframe\":false}")
+
+    let custom = snapshot_body(ParamFrame { exposure: 1.5, roughness: 0.25, wireframe: true })
+    assert custom == "{\"exposure\":1.5,\"roughness\":0.25,\"wireframe\":true}"
+
+    let with_params = commands.dispatch(b"{\"id\":8,\"cmd\":\"hud.snapshot\",\"params\":{}}", [])
+    assert !with_params.ok
+    assert with_params.body.contains("\"code\":-32602")
+    let unknown = commands.dispatch(b"{\"id\":9,\"cmd\":\"hud.unknown\"}", [])
+    assert !unknown.ok
+    assert unknown.body.contains("\"code\":-32601")
+}
+
+test "HybridOverlayStub attaches transparent HUD and routes only inspector hits" {
+    provide { web_hybrid.HybridOverlayStub } {
+        let config = hud_config(64)
+        assert config.transparent
+        assert config.parent_native_view == 64
+        let overlay = web_hybrid.HybridOverlay.attach_to_native_view(config)?
+        defer overlay.detach()
+        assert web_hybrid.OverlayHandle.raw(overlay) != 0
+        web_hybrid.HybridOverlay.sync_viewport(overlay, web_hybrid.OverlayRect { x: 0, y: 0, width: 1920, height: 1080 })?
+        web_hybrid.HybridOverlay.set_pass_through(overlay, true)?
+
+        assert forwards_pointer_to_webview(16, 16)
+        assert forwards_pointer_to_webview(40, 40)
+        assert forwards_pointer_to_webview(335, 255)
+        assert !forwards_pointer_to_webview(336, 255)
+        assert !forwards_pointer_to_webview(15, 16)
+        assert !forwards_pointer_to_webview(640, 360)
+        assert !forwards_pointer_to_webview(1279, 719)
+
+        let rejected = try {
+            let bad = web_hybrid.HybridOverlay.attach_to_native_view(hud_config(0))?
+            bad.detach()
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle
+        }
+        assert rejected
+    }
+}
+
+test "HUD hit routing runs with zero heap allocations" {
+    assert hit_routing_zero_alloc()
+}
+
+test "headless HUD demo completes with embedded assets and overlay" {
+    provide { web_hybrid.HybridOverlayStub } {
+        assert run_headless() == 0
+    }
+}

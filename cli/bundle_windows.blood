@@ -1,0 +1,531 @@
+// Windows WiX and NSIS bundle validation, escaping, manifest generation, and layout builders.
+namespace cli
+
+@derive(Copy, Eq, Show)
+pub enum WindowsBundleErrorKind {
+    InvalidProductName
+    InvalidManufacturer
+    InvalidVersion
+    InvalidGuid
+    InvalidDescription
+    InvalidInstallDir
+    InvalidBinaryName
+    InvalidPath
+    IoFailed
+}
+
+@derive(Eq, Show)
+pub struct WindowsBundleError {
+    pub kind: WindowsBundleErrorKind
+    pub detail: str
+}
+
+@derive(Eq, Show)
+pub struct WindowsBundleConfig {
+    pub product_name: str
+    pub manufacturer: str
+    pub version: str
+    pub upgrade_code: str
+    pub description: str
+    pub install_dir: str
+    pub binary_name: str
+    pub binary_path: str
+}
+
+@derive(Eq, Show)
+pub struct WindowsBundleInput {
+    pub product_name: str
+    pub manufacturer: str
+    pub version: str
+    pub upgrade_code: str
+    pub binary_path: str
+}
+
+@derive(Eq, Show)
+pub struct WindowsBundleLayout {
+    pub root: str
+    pub wix_path: str
+    pub nsis_path: str
+    pub payload_path: str
+}
+
+priv fn windows_err(kind: WindowsBundleErrorKind, detail: str) -> WindowsBundleError {
+    WindowsBundleError { kind: kind, detail: detail.clone() }
+}
+
+priv fn windows_basename(path: str) -> str {
+    let n = path.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            start = i + 1
+        }
+        i += 1
+    }
+    path[start..n].clone()
+}
+
+priv fn windows_is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn windows_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn windows_default_install_dir(product_name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(product_name.len())
+    let i: u64 = 0
+    while i < product_name.len() {
+        let b = product_name.byte(i)
+        let forbidden = b < 32 || b == 127 || b == '\\' || b == '/' || b == ':' || b == '*' || b == '?' || b == '"' || b == '<' || b == '>' || b == '|'
+        if forbidden {
+            out.push_byte('_')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    let cleaned = out.to_str() ?? "BloodyWeb"
+    if cleaned.len() == 0 || cleaned == "." || cleaned == ".." {
+        return "BloodyWeb"
+    }
+    cleaned
+}
+
+priv fn windows_bundle_config(input: WindowsBundleInput) -> WindowsBundleConfig {
+    let base = windows_basename(input.binary_path)
+    let resolved_binary = if base.len() == 0 {
+        "app.exe"
+    } else {
+        base
+    }
+    let install_dir = windows_default_install_dir(input.product_name)
+    WindowsBundleConfig {
+        product_name: input.product_name.clone()
+        manufacturer: input.manufacturer.clone()
+        version: input.version.clone()
+        upgrade_code: input.upgrade_code.clone()
+        description: input.product_name.clone()
+        install_dir: install_dir
+        binary_name: resolved_binary
+        binary_path: input.binary_path.clone()
+    }
+}
+
+priv fn is_valid_windows_product_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > 128 {
+        return false
+    }
+    let has_graphic = false
+    let i: u64 = 0
+    while i < n {
+        let b = name.byte(i)
+        if b < 32 || b == 127 {
+            return false
+        }
+        if b != ' ' {
+            has_graphic = true
+        }
+        i += 1
+    }
+    has_graphic
+}
+
+priv fn is_valid_windows_version(version: str) -> bool {
+    let n = version.len()
+    if n == 0 || n > 20 {
+        return false
+    }
+    let pieces = version.split(".")
+    let count = pieces.len()
+    if count != 3 && count != 4 {
+        return false
+    }
+    for piece in pieces {
+        let plen = piece.len()
+        if plen == 0 || plen > 5 {
+            return false
+        }
+        let value: u64 = 0
+        let i: u64 = 0
+        while i < plen {
+            let b = piece.byte(i)
+            if !windows_is_digit(b) {
+                return false
+            }
+            value = value * 10 + (b - '0').to_u64()
+            i += 1
+        }
+        if value > 65535 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_windows_guid(guid: str) -> bool {
+    let n = guid.len()
+    let start: u64 = if n == 38 {
+        if guid.byte(0) != '{' || guid.byte(37) != '}' {
+            return false
+        }
+        1
+    } else if n == 36 {
+        0
+    } else {
+        return false
+    }
+    let nonzero = false
+    let i: u64 = 0
+    while i < 36 {
+        let b = guid.byte(start + i)
+        let hyphen_slot = i == 8 || i == 13 || i == 18 || i == 23
+        if hyphen_slot {
+            if b != '-' {
+                return false
+            }
+        } else {
+            let hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+            if !hex {
+                return false
+            }
+            if b != '0' {
+                nonzero = true
+            }
+        }
+        i += 1
+    }
+    nonzero
+}
+
+priv fn windows_guid_wrapped(guid: str) -> str {
+    if guid.len() == 38 {
+        return guid.clone()
+    }
+    let out = "{"
+    out.push(guid)
+    out.push("}")
+    out
+}
+
+priv fn windows_version_quad(version: str) -> str {
+    let pieces = version.split(".")
+    if pieces.len() == 3 {
+        return "${version}.0"
+    }
+    version.clone()
+}
+
+priv fn windows_is_clean_line(text: str, max_len: u64) -> bool {
+    let n = text.len()
+    if n == 0 || n > max_len {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b < 32 || b == 127 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn windows_is_valid_install_dir(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > 128 {
+        return false
+    }
+    if name == "." || name == ".." {
+        return false
+    }
+    let first = name.byte(0)
+    let last = name.byte(n - 1)
+    if first == ' ' || last == ' ' || last == '.' {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = name.byte(i)
+        let forbidden = b < 32 || b == 127 || b == '\\' || b == '/' || b == ':' || b == '*' || b == '?' || b == '"' || b == '<' || b == '>' || b == '|'
+        if forbidden {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn windows_is_safe_component(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > 128 {
+        return false
+    }
+    let first = name.byte(0)
+    if !windows_is_ascii_alnum(first) && first != '_' {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = name.byte(i)
+        let ok = windows_is_ascii_alnum(b) || b == '_' || b == '-' || b == '.' || b == '+'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn windows_is_safe_path(path: str) -> bool {
+    let n = path.len()
+    if n == 0 || n > 512 {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = path.byte(i)
+        if b < 32 || b == 127 {
+            return false
+        }
+        i += 1
+    }
+    for segment in path.split("/") {
+        if segment == ".." {
+            return false
+        }
+    }
+    for segment in path.split("\\") {
+        if segment == ".." {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_windows_bundle_config(config: WindowsBundleConfig) fails { WindowsBundleError } {
+    if !is_valid_windows_product_name(config.product_name) {
+        fail windows_err(.InvalidProductName, "product name must be a non-empty single line of at most 128 characters")
+    }
+    if !windows_is_clean_line(config.manufacturer, 128) {
+        fail windows_err(.InvalidManufacturer, "manufacturer must be a non-empty single line of at most 128 characters")
+    }
+    if !is_valid_windows_version(config.version) {
+        fail windows_err(.InvalidVersion, "version must have three or four numeric components between 0 and 65535")
+    }
+    if !is_valid_windows_guid(config.upgrade_code) {
+        fail windows_err(.InvalidGuid, "upgrade code must be a canonical non-zero GUID")
+    }
+    if !windows_is_clean_line(config.description, 512) {
+        fail windows_err(.InvalidDescription, "description must be a non-empty single line of at most 512 characters")
+    }
+    if !windows_is_valid_install_dir(config.install_dir) {
+        fail windows_err(.InvalidInstallDir, "install directory must be a safe single Windows path component")
+    }
+    if !windows_is_safe_component(config.binary_name) {
+        fail windows_err(.InvalidBinaryName, "binary name must be a single safe file name")
+    }
+    if !windows_is_safe_path(config.binary_path) {
+        fail windows_err(.InvalidPath, "binary path must not contain parent segments or control characters")
+    }
+}
+
+priv fn win_xml_escape(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else if b == '"' {
+            out.push_str("&quot;")
+        } else if b == '\'' {
+            out.push_str("&apos;")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn nsis_escape(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '$' {
+            out.push_byte('$')
+            out.push_byte('$')
+        } else if b == '"' {
+            out.push_byte('$')
+            out.push_byte('\\')
+            out.push_byte('"')
+        } else if b == '\r' {
+            out.push_byte('$')
+            out.push_byte('\\')
+            out.push_byte('r')
+        } else if b == '\n' {
+            out.push_byte('$')
+            out.push_byte('\\')
+            out.push_byte('n')
+        } else if b == '\t' {
+            out.push_byte('$')
+            out.push_byte('\\')
+            out.push_byte('t')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn windows_nsis_path(path: str) -> str {
+    let unified = path.replace("/", "\\")
+    nsis_escape(unified)
+}
+
+priv fn render_wix_manifest(config: WindowsBundleConfig) -> str fails { WindowsBundleError } {
+    validate_windows_bundle_config(config)?
+    let product = win_xml_escape(config.product_name)
+    let manufacturer = win_xml_escape(config.manufacturer)
+    let description = win_xml_escape(config.description)
+    let install_dir = win_xml_escape(config.install_dir)
+    let binary_name = win_xml_escape(config.binary_name)
+    let binary_source = win_xml_escape(config.binary_path)
+    let guid = windows_guid_wrapped(config.upgrade_code)
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    out.push("<Wix xmlns=\"http://schemas.microsoft.com/wix/2006/wi\">\n")
+    out.push("  <Product Id=\"*\" Name=\"${product}\" Language=\"1033\" Codepage=\"1252\" Version=\"${config.version}\" Manufacturer=\"${manufacturer}\" UpgradeCode=\"${guid}\">\n")
+    out.push("    <Package InstallerVersion=\"500\" Compressed=\"yes\" InstallScope=\"perMachine\" Description=\"${description}\" />\n")
+    out.push("    <MajorUpgrade DowngradeErrorMessage=\"A newer version of [ProductName] is already installed.\" />\n")
+    out.push("    <MediaTemplate EmbedCab=\"yes\" />\n")
+    out.push("    <Directory Id=\"TARGETDIR\" Name=\"SourceDir\">\n")
+    out.push("      <Directory Id=\"ProgramFiles64Folder\">\n")
+    out.push("        <Directory Id=\"INSTALLFOLDER\" Name=\"${install_dir}\">\n")
+    out.push("          <Component Id=\"MainExecutable\" Guid=\"*\" Win64=\"yes\">\n")
+    out.push("            <File Id=\"AppExecutable\" Name=\"${binary_name}\" Source=\"${binary_source}\" KeyPath=\"yes\" />\n")
+    out.push("          </Component>\n")
+    out.push("        </Directory>\n")
+    out.push("      </Directory>\n")
+    out.push("    </Directory>\n")
+    out.push("    <Feature Id=\"MainFeature\" Title=\"${product}\" Level=\"1\">\n")
+    out.push("      <ComponentRef Id=\"MainExecutable\" />\n")
+    out.push("    </Feature>\n")
+    out.push("  </Product>\n")
+    out.push("</Wix>\n")
+    out
+}
+
+priv fn render_nsis_installer(config: WindowsBundleConfig) -> str fails { WindowsBundleError } {
+    validate_windows_bundle_config(config)?
+    let product = nsis_escape(config.product_name)
+    let manufacturer = nsis_escape(config.manufacturer)
+    let description = nsis_escape(config.description)
+    let install_dir = nsis_escape(config.install_dir)
+    let binary_name = nsis_escape(config.binary_name)
+    let binary_source = windows_nsis_path(config.binary_path)
+    let version = nsis_escape(config.version)
+    let quad = windows_version_quad(config.version)
+    let out = "Unicode true\n"
+    out.push("!include \"MUI2.nsh\"\n")
+    out.push("Name \"${product}\"\n")
+    out.push("OutFile \"installer.exe\"\n")
+    out.push("InstallDir \"$$PROGRAMFILES64\\${install_dir}\"\n")
+    out.push("InstallDirRegKey HKLM \"Software\\${manufacturer}\\${product}\" \"InstallDir\"\n")
+    out.push("RequestExecutionLevel admin\n")
+    out.push("VIProductVersion \"${quad}\"\n")
+    out.push("VIAddVersionKey \"ProductName\" \"${product}\"\n")
+    out.push("VIAddVersionKey \"CompanyName\" \"${manufacturer}\"\n")
+    out.push("VIAddVersionKey \"FileDescription\" \"${description}\"\n")
+    out.push("VIAddVersionKey \"FileVersion\" \"${version}\"\n")
+    out.push("VIAddVersionKey \"ProductVersion\" \"${version}\"\n")
+    out.push("!define MUI_ABORTWARNING\n")
+    out.push("!insertmacro MUI_PAGE_WELCOME\n")
+    out.push("!insertmacro MUI_PAGE_DIRECTORY\n")
+    out.push("!insertmacro MUI_PAGE_INSTFILES\n")
+    out.push("!insertmacro MUI_PAGE_FINISH\n")
+    out.push("!insertmacro MUI_LANGUAGE \"English\"\n")
+    out.push("Section \"Install\"\n")
+    out.push("  SetOutPath \"$$INSTDIR\"\n")
+    out.push("  File \"${binary_source}\"\n")
+    out.push("  CreateShortCut \"$$DESKTOP\\${product}.lnk\" \"$$INSTDIR\\${binary_name}\"\n")
+    out.push("  CreateShortCut \"$$SMPROGRAMS\\${product}.lnk\" \"$$INSTDIR\\${binary_name}\"\n")
+    out.push("  WriteUninstaller \"$$INSTDIR\\uninstall.exe\"\n")
+    out.push("SectionEnd\n")
+    out.push("Section \"Uninstall\"\n")
+    out.push("  Delete \"$$DESKTOP\\${product}.lnk\"\n")
+    out.push("  Delete \"$$SMPROGRAMS\\${product}.lnk\"\n")
+    out.push("  Delete \"$$INSTDIR\\${binary_name}\"\n")
+    out.push("  Delete \"$$INSTDIR\\uninstall.exe\"\n")
+    out.push("  RMDir \"$$INSTDIR\"\n")
+    out.push("SectionEnd\n")
+    out
+}
+
+priv fn windows_fs_make_dir(path: str) needs { std.sys.Fs } fails { WindowsBundleError } {
+    match try std.sys.Fs.make_dir_all(path) {
+        .Ok(_) => {}
+        .Err(_) => fail windows_err(.IoFailed, "failed to create Windows bundle directory")
+    }
+}
+
+priv fn windows_fs_write(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { WindowsBundleError } {
+    match try std.sys.Fs.write(path, bytes) {
+        .Ok(_) => {}
+        .Err(_) => fail windows_err(.IoFailed, "failed to write Windows bundle file")
+    }
+}
+
+priv fn windows_fs_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { WindowsBundleError } {
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => bytes
+        .Err(_) => fail windows_err(.IoFailed, "failed to read Windows bundle input file")
+    }
+}
+
+priv fn build_windows_bundle_layout(config: WindowsBundleConfig, root: str) -> WindowsBundleLayout needs { std.sys.Fs } fails { WindowsBundleError } {
+    validate_windows_bundle_config(config)?
+    if !windows_is_safe_path(root) {
+        fail windows_err(.InvalidPath, "Windows bundle output directory must be a safe path")
+    }
+    windows_fs_make_dir(root)?
+    let payload_dir = std.path.join(root, "payload")
+    windows_fs_make_dir(payload_dir)?
+    let rel_payload = std.path.join("payload", config.binary_name)
+    let payload_path = std.path.join(root, rel_payload)
+    let binary_bytes = windows_fs_read(config.binary_path)?
+    windows_fs_write(payload_path, binary_bytes)?
+    let layout_config = WindowsBundleConfig {
+        product_name: config.product_name.clone()
+        manufacturer: config.manufacturer.clone()
+        version: config.version.clone()
+        upgrade_code: config.upgrade_code.clone()
+        description: config.description.clone()
+        install_dir: config.install_dir.clone()
+        binary_name: config.binary_name.clone()
+        binary_path: rel_payload.clone()
+    }
+    let wix_text = render_wix_manifest(layout_config)?
+    let nsis_text = render_nsis_installer(layout_config)?
+    let wix_path = std.path.join(root, "installer.wxs")
+    let nsis_path = std.path.join(root, "installer.nsi")
+    windows_fs_write(wix_path, std.bytes.of_str(wix_text))?
+    windows_fs_write(nsis_path, std.bytes.of_str(nsis_text))?
+    WindowsBundleLayout {
+        root: root.clone()
+        wix_path: wix_path
+        nsis_path: nsis_path
+        payload_path: payload_path
+    }
+}

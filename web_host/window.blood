@@ -1,0 +1,485 @@
+// Linear Blood handle wrapper and live WebView layer backed by WebHostSys.
+namespace web_host
+
+pub linear struct WebWindow {
+    priv raw: u64
+}
+
+pub struct ProtocolRequest {
+    pub request_id: u64
+    pub url: str
+}
+
+pub struct IpcMessage {
+    pub call_id: u64
+    pub origin: str
+    pub body: Vec<u8>
+}
+
+priv const URL_BUF_INITIAL: u64 = 4096
+priv const IPC_BUF_INITIAL: u64 = 4096
+priv const MAX_URL_BYTES: u64 = 65536
+priv const MAX_ORIGIN_BYTES: u64 = 1024
+priv const MAX_BODY_BYTES: u64 = 33554432
+
+priv fn keep<T>(_v: T) {}
+
+priv fn poll_kind(raw: u64) -> web_core.WebErrorKind {
+    if raw == 0 { .InvalidHandle } else { .WindowFailed }
+}
+
+pub fn WebWindow.open(config: web_core.WindowConfig) -> WebWindow needs { WebHostSys } fails { web_core.WebError } {
+    let title_bytes = std.bytes.of_str(config.title)
+    defer keep(title_bytes)
+    let url_bytes = std.bytes.of_str(config.url)
+    defer keep(url_bytes)
+    let raw = WebHostSys.window_create(
+        config.width,
+        config.height,
+        config.flags.raw(),
+        title_bytes.view_of(),
+        title_bytes.len(),
+        url_bytes.view_of(),
+        url_bytes.len(),
+    )
+    if raw == 0 {
+        fail web_core.WebError { kind: .WindowFailed, detail: "failed to open native webview window" }
+    }
+    WebWindow { raw }
+}
+
+pub fn WebWindow.raw(w: WebWindow) -> u64 {
+    w.raw
+}
+
+pub fn WebWindow.pump(w: WebWindow) -> bool needs { WebHostSys } {
+    WebHostSys.window_pump(w.raw) != 0
+}
+
+pub fn WebWindow.poll_event(w: WebWindow) -> Option<RawWebEvent> needs { WebHostSys } {
+    let event = RawWebEvent {
+        kind: BW_EVENT_NONE,
+        flags: 0,
+        width: 0,
+        height: 0,
+        window_id: 0,
+        payload_len: 0,
+    }
+    let got = WebHostSys.window_poll_event(w.raw, mut event)
+    if got != 0 { .Some(event) } else { .None }
+}
+
+pub fn WebWindow.eval_js(w: WebWindow, script: str) needs { WebHostSys } fails { web_core.WebError } {
+    let bytes = std.bytes.of_str(script)
+    defer keep(bytes)
+    let rc = WebHostSys.window_eval_js(w.raw, bytes.view_of(), bytes.len())
+    if rc != 0 {
+        fail web_core.WebError { kind: web_core.WebErrorKind.from_code(rc), detail: "eval_js failed" }
+    }
+}
+
+pub fn WebWindow.navigate(w: WebWindow, url: str) needs { WebHostSys } fails { web_core.WebError } {
+    let bytes = std.bytes.of_str(url)
+    defer keep(bytes)
+    let rc = WebHostSys.window_navigate(w.raw, bytes.view_of(), bytes.len())
+    if rc != 0 {
+        fail web_core.WebError { kind: web_core.WebErrorKind.from_code(rc), detail: "navigate failed" }
+    }
+}
+
+pub fn WebWindow.set_title(w: WebWindow, title: str) needs { WebHostSys } fails { web_core.WebError } {
+    let bytes = std.bytes.of_str(title)
+    defer keep(bytes)
+    let rc = WebHostSys.window_set_title(w.raw, bytes.view_of(), bytes.len())
+    if rc != 0 {
+        fail web_core.WebError { kind: web_core.WebErrorKind.from_code(rc), detail: "set_title failed" }
+    }
+}
+
+pub fn WebWindow.poll_protocol_request(w: WebWindow) -> Option<ProtocolRequest> needs { WebHostSys } fails { web_core.WebError } {
+    let url_buf = Vec.filled<u8>(URL_BUF_INITIAL, 0)
+    defer keep(url_buf)
+    let req_id = 0
+    let url_len = 0
+    let rc = WebHostSys.window_poll_protocol_request(
+        w.raw,
+        mut req_id,
+        mut url_buf.view_of_mut(),
+        URL_BUF_INITIAL,
+        mut url_len,
+    )
+    if rc == BW_POLL_NONE {
+        return .None
+    }
+    if rc == BW_POLL_INVALID {
+        fail web_core.WebError { kind: poll_kind(w.raw), detail: "poll_protocol_request failed" }
+    }
+    if rc == BW_POLL_TRUNCATED {
+        if url_len > MAX_URL_BYTES {
+            fail web_core.WebError { kind: .InvalidPayload, detail: "protocol request url too large" }
+        }
+        let big_buf = Vec.filled<u8>(url_len, 0)
+        defer keep(big_buf)
+        let req_id2 = 0
+        let url_len2 = 0
+        let rc2 = WebHostSys.window_poll_protocol_request(
+            w.raw,
+            mut req_id2,
+            mut big_buf.view_of_mut(),
+            url_len,
+            mut url_len2,
+        )
+        if rc2 == BW_POLL_NONE {
+            return .None
+        }
+        if rc2 == BW_POLL_INVALID {
+            fail web_core.WebError { kind: poll_kind(w.raw), detail: "poll_protocol_request failed" }
+        }
+        if rc2 != BW_POLL_READY {
+            fail web_core.WebError { kind: .InvalidPayload, detail: "protocol request truncated" }
+        }
+        let url = std.text.from_utf8_slice(big_buf[0..url_len2]) ?? ""
+        return .Some(ProtocolRequest { request_id: req_id2, url: url })
+    }
+    if rc != BW_POLL_READY {
+        fail web_core.WebError { kind: .WindowFailed, detail: "poll_protocol_request failed" }
+    }
+    let url = std.text.from_utf8_slice(url_buf[0..url_len]) ?? ""
+    .Some(ProtocolRequest { request_id: req_id, url: url })
+}
+
+pub fn WebWindow.respond_protocol(
+    w: WebWindow,
+    request_id: u64,
+    status: u32,
+    mime: str,
+    csp: str,
+    body: [u8],
+) needs { WebHostSys } fails { web_core.WebError } {
+    let mime_bytes = std.bytes.of_str(mime)
+    defer keep(mime_bytes)
+    let csp_bytes = std.bytes.of_str(csp)
+    defer keep(csp_bytes)
+    let rc = WebHostSys.window_respond_protocol(
+        w.raw,
+        request_id,
+        status,
+        mime_bytes.view_of(),
+        mime_bytes.len(),
+        csp_bytes.view_of(),
+        csp_bytes.len(),
+        body,
+        body.len(),
+    )
+    if rc != 0 {
+        fail web_core.WebError { kind: web_core.WebErrorKind.from_code(rc), detail: "respond_protocol failed" }
+    }
+}
+
+pub fn WebWindow.poll_ipc(w: WebWindow) -> Option<IpcMessage> needs { WebHostSys } fails { web_core.WebError } {
+    let origin_buf = Vec.filled<u8>(IPC_BUF_INITIAL, 0)
+    defer keep(origin_buf)
+    let body_buf = Vec.filled<u8>(IPC_BUF_INITIAL, 0)
+    defer keep(body_buf)
+    let call_id = 0
+    let origin_len = 0
+    let body_len = 0
+    let rc = WebHostSys.window_poll_ipc(
+        w.raw,
+        mut call_id,
+        mut origin_buf.view_of_mut(),
+        IPC_BUF_INITIAL,
+        mut origin_len,
+        mut body_buf.view_of_mut(),
+        IPC_BUF_INITIAL,
+        mut body_len,
+    )
+    if rc == BW_POLL_NONE {
+        return .None
+    }
+    if rc == BW_POLL_INVALID {
+        fail web_core.WebError { kind: poll_kind(w.raw), detail: "poll_ipc failed" }
+    }
+    if rc == BW_POLL_TRUNCATED {
+        if origin_len > MAX_ORIGIN_BYTES || body_len > MAX_BODY_BYTES {
+            fail web_core.WebError { kind: .InvalidPayload, detail: "ipc payload too large" }
+        }
+        let big_origin = Vec.filled<u8>(origin_len, 0)
+        defer keep(big_origin)
+        let big_body = Vec.filled<u8>(body_len, 0)
+        defer keep(big_body)
+        let call_id2 = 0
+        let origin_len2 = 0
+        let body_len2 = 0
+        let rc2 = WebHostSys.window_poll_ipc(
+            w.raw,
+            mut call_id2,
+            mut big_origin.view_of_mut(),
+            origin_len,
+            mut origin_len2,
+            mut big_body.view_of_mut(),
+            body_len,
+            mut body_len2,
+        )
+        if rc2 == BW_POLL_NONE {
+            return .None
+        }
+        if rc2 == BW_POLL_INVALID {
+            fail web_core.WebError { kind: poll_kind(w.raw), detail: "poll_ipc failed" }
+        }
+        if rc2 != BW_POLL_READY {
+            fail web_core.WebError { kind: .InvalidPayload, detail: "ipc payload truncated" }
+        }
+        let origin = std.text.from_utf8_slice(big_origin[0..origin_len2]) ?? ""
+        let body: Vec<u8> = []
+        body.push_bytes(big_body[0..body_len2])
+        return .Some(IpcMessage { call_id: call_id2, origin: origin, body: body })
+    }
+    if rc != BW_POLL_READY {
+        fail web_core.WebError { kind: .WindowFailed, detail: "poll_ipc failed" }
+    }
+    let origin = std.text.from_utf8_slice(origin_buf[0..origin_len]) ?? ""
+    let body: Vec<u8> = []
+    body.push_bytes(body_buf[0..body_len])
+    .Some(IpcMessage { call_id: call_id, origin: origin, body: body })
+}
+
+pub fn WebWindow.respond_ipc(w: WebWindow, call_id: u64, ok: bool, body: str) needs { WebHostSys } fails { web_core.WebError } {
+    let body_bytes = std.bytes.of_str(body)
+    defer keep(body_bytes)
+    let ok_raw: u32 = if ok { 1 } else { 0 }
+    let rc = WebHostSys.window_respond_ipc(w.raw, call_id, ok_raw, body_bytes.view_of(), body_bytes.len())
+    if rc != 0 {
+        fail web_core.WebError { kind: web_core.WebErrorKind.from_code(rc), detail: "respond_ipc failed" }
+    }
+}
+
+priv fn serve_protocol_once(w: WebWindow, assets: web_core.AssetRegistry) -> bool needs { WebHostSys } {
+    let pending: Option<ProtocolRequest> = try {
+        w.poll_protocol_request()?
+    } catch {
+        web_core.WebError { .. } => .None,
+    }
+    let .Some(request) = pending else { return true }
+    let response = assets.resolve(request.url)
+    try {
+        w.respond_protocol(
+            request.request_id,
+            response.status,
+            response.mime,
+            response.csp,
+            response.body.view_of(),
+        )?
+        true
+    } catch {
+        web_core.WebError { .. } => false,
+    }
+}
+
+priv fn ipc_error_response(id: u64, code: i64, message: str) -> web_core.IpcResponse {
+    web_core.IpcResponse {
+        id: id,
+        ok: false,
+        body: web_core.jsonrpc_error_body(id, code, message),
+    }
+}
+
+pub fn dispatch_ipc_checked(
+    window_id: u64,
+    origin: str,
+    is_main_frame: bool,
+    body: [u8],
+    policy: web_core.OriginPolicy,
+    acl: web_core.CommandAcl,
+    commands: web_core.CommandRegistry,
+    grants: [str],
+) -> web_core.IpcResponse {
+    let request = try {
+        web_core.parse_jsonrpc_request(body)?
+    } catch {
+        err => return ipc_error_response(0, err.code, err.message),
+    }
+    let request_id = request.id
+    if !policy.allows(origin) {
+        return ipc_error_response(
+            request_id,
+            web_core.ERR_CODE_PERMISSION_DENIED,
+            "origin not allowed",
+        )
+    }
+    if !acl.authorize(policy, window_id, origin, request.cmd, is_main_frame) {
+        return ipc_error_response(
+            request_id,
+            web_core.ERR_CODE_PERMISSION_DENIED,
+            "command not authorized",
+        )
+    }
+    commands.dispatch(body, grants)
+}
+
+priv fn dispatch_ipc_origin_checked(
+    origin: str,
+    body: [u8],
+    policy: web_core.OriginPolicy,
+    commands: web_core.CommandRegistry,
+    grants: [str],
+) -> web_core.IpcResponse {
+    let request = try {
+        web_core.parse_jsonrpc_request(body)?
+    } catch {
+        err => return ipc_error_response(0, err.code, err.message),
+    }
+    let request_id = request.id
+    if !policy.allows(origin) {
+        return ipc_error_response(
+            request_id,
+            web_core.ERR_CODE_PERMISSION_DENIED,
+            "origin not allowed",
+        )
+    }
+    commands.dispatch(body, grants)
+}
+
+priv fn serve_ipc_once(
+    w: WebWindow,
+    commands: web_core.CommandRegistry,
+    policy: web_core.OriginPolicy,
+    acl: web_core.CommandAcl,
+    enforce_acl: bool,
+    grants: [str],
+) -> bool needs { WebHostSys } {
+    let pending: Option<IpcMessage> = try {
+        w.poll_ipc()?
+    } catch {
+        web_core.WebError { .. } => .None,
+    }
+    let .Some(call) = pending else { return true }
+    let response = if enforce_acl {
+        dispatch_ipc_checked(
+            w.raw,
+            call.origin,
+            true,
+            call.body.view_of(),
+            policy,
+            acl,
+            commands,
+            grants,
+        )
+    } else {
+        dispatch_ipc_origin_checked(call.origin, call.body.view_of(), policy, commands, grants)
+    }
+    try {
+        w.respond_ipc(call.call_id, response.ok, response.body)?
+        true
+    } catch {
+        web_core.WebError { .. } => false,
+    }
+}
+
+priv fn poll_events_and_assets(w: WebWindow, assets: web_core.AssetRegistry) -> bool needs { WebHostSys } {
+    let alive = w.pump()
+    let closed = false
+    while true {
+        let next = w.poll_event()
+        let .Some(event) = next else { break }
+        if event.kind == BW_EVENT_CLOSE {
+            closed = true
+        }
+    }
+    if !alive || closed {
+        return false
+    }
+    let _ = serve_protocol_once(w, assets)
+    true
+}
+
+pub fn WebWindow.pump_with_handlers(
+    w: WebWindow,
+    assets: web_core.AssetRegistry,
+    commands: web_core.CommandRegistry,
+) -> bool needs { WebHostSys } {
+    let grants: Vec<str> = []
+    w.pump_with_handlers_grants(assets, commands, grants)
+}
+
+pub fn WebWindow.pump_with_handlers_grants(
+    w: WebWindow,
+    assets: web_core.AssetRegistry,
+    commands: web_core.CommandRegistry,
+    grants: [str],
+) -> bool needs { WebHostSys } {
+    let policy = web_core.OriginPolicy.default()
+    let acl = web_core.CommandAcl.new(0)
+    let alive = poll_events_and_assets(w, assets)
+    if !alive {
+        return false
+    }
+    let _ = serve_ipc_once(w, commands, policy, acl, false, grants)
+    true
+}
+
+pub fn WebWindow.pump_with_security(
+    w: WebWindow,
+    assets: web_core.AssetRegistry,
+    commands: web_core.CommandRegistry,
+    policy: web_core.OriginPolicy,
+    acl: web_core.CommandAcl,
+    grants: [str],
+) -> bool needs { WebHostSys } {
+    let alive = poll_events_and_assets(w, assets)
+    if !alive {
+        return false
+    }
+    let _ = serve_ipc_once(w, commands, policy, acl, true, grants)
+    true
+}
+
+pub fn WebWindow.native_view(w: WebWindow) -> u64 needs { WebHostSys } {
+    WebHostSys.window_native_view(w.raw)
+}
+
+pub fn WebWindow.close(move w: WebWindow) needs { WebHostSys } {
+    let WebWindow { raw } = move w
+    WebHostSys.window_destroy(raw)
+}
+
+pub layer WebHostLive: web_core.WebView needs { WebHostSys } {
+    fn backend_name() -> str { "native-host" }
+    fn abi_version() -> u32 { WebHostSys.abi_version() }
+
+    fn open_window(config: web_core.WindowConfig) -> u64 fails { web_core.WebError } {
+        let title_bytes = std.bytes.of_str(config.title)
+        defer keep(title_bytes)
+        let url_bytes = std.bytes.of_str(config.url)
+        defer keep(url_bytes)
+        let raw = WebHostSys.window_create(
+            config.width,
+            config.height,
+            config.flags.raw(),
+            title_bytes.view_of(),
+            title_bytes.len(),
+            url_bytes.view_of(),
+            url_bytes.len(),
+        )
+        if raw == 0 {
+            fail web_core.WebError { kind: .WindowFailed, detail: "failed to open native webview window" }
+        }
+        raw
+    }
+
+    fn eval_js(window_id: u64, script: str) fails { web_core.WebError } {
+        let bytes = std.bytes.of_str(script)
+        defer keep(bytes)
+        let rc = WebHostSys.window_eval_js(window_id, bytes.view_of(), bytes.len())
+        if rc != 0 {
+            fail web_core.WebError { kind: web_core.WebErrorKind.from_code(rc), detail: "eval_js failed" }
+        }
+    }
+
+    fn close_window(window_id: u64) fails { web_core.WebError } {
+        if window_id == 0 {
+            fail web_core.WebError { kind: .InvalidHandle, detail: "invalid window handle" }
+        }
+        WebHostSys.window_destroy(window_id)
+    }
+}

@@ -1,0 +1,147 @@
+// Pure scope policy and strict path canonicalization for the ScopedFs plugin.
+namespace web_fs
+
+pub const DEFAULT_MAX_READ_BYTES: u64 = 1048576u64
+
+@derive(Eq, Show)
+pub struct ScopedFsPolicy {
+    pub allowed_roots: Vec<str>
+    pub max_read_bytes: u64
+}
+
+pub fn ScopedFsPolicy.new(allowed_roots: Vec<str>, max_read_bytes: u64) -> ScopedFsPolicy {
+    let roots = Vec.new<str>()
+    for root in allowed_roots {
+        match normalize_root(root) {
+            .Some(normalized) => roots.push(normalized)
+            .None => ()
+        }
+    }
+    ScopedFsPolicy { allowed_roots: roots, max_read_bytes }
+}
+
+pub fn ScopedFsPolicy.single(root: str, max_read_bytes: u64) -> ScopedFsPolicy {
+    let roots = Vec.new<str>()
+    match normalize_root(root) {
+        .Some(normalized) => roots.push(normalized)
+        .None => ()
+    }
+    ScopedFsPolicy { allowed_roots: roots, max_read_bytes }
+}
+
+pub fn canonicalize_path(raw: str) -> str fails { web_core.WebError } {
+    let n = raw.len()
+    if n == 0 {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "path must not be empty" }
+    }
+    if raw.byte(0) != 47 {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "path must be absolute" }
+    }
+    let k: u64 = 0
+    while k < n {
+        let b = raw.byte(k)
+        if b == 0 {
+            fail web_core.WebError { kind: .PermissionDenied, detail: "path contains a NUL byte" }
+        }
+        if b == 92 {
+            fail web_core.WebError { kind: .PermissionDenied, detail: "path contains a backslash" }
+        }
+        k += 1
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let start: u64 = 1
+    let i: u64 = 1
+    while i <= n {
+        let b: u8 = if i == n { 47 } else { raw.byte(i) }
+        if b == 47 {
+            let seg_len = i - start
+            if seg_len == 2 && raw.byte(start) == 46 && raw.byte(start + 1) == 46 {
+                fail web_core.WebError { kind: .PermissionDenied, detail: "path traversal segment rejected" }
+            }
+            if seg_len > 0 && !(seg_len == 1 && raw.byte(start) == 46) {
+                out.push_byte(47)
+                out.push_str_range(raw, start, seg_len)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if out.len() == 0 {
+        return "/"
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn path_in_root(canonical: str, root: str) -> bool {
+    if root.len() == 0 || root.byte(0) != 47 {
+        return false
+    }
+    if root == "/" {
+        return canonical.len() > 0 && canonical.byte(0) == 47
+    }
+    if canonical == root {
+        return true
+    }
+    let rl = root.len()
+    canonical.len() > rl && canonical.starts_with(root) && canonical.byte(rl) == 47
+}
+
+pub fn ScopedFsPolicy.contains(policy: ScopedFsPolicy, canonical: str) -> bool {
+    for root in policy.allowed_roots {
+        if path_in_root(canonical, root) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn resolve_scoped_path(policy: ScopedFsPolicy, raw: str) -> str fails { web_core.WebError } {
+    let canonical = canonicalize_path(raw)?
+    if !ScopedFsPolicy.contains(policy, canonical) {
+        fail web_core.WebError { kind: .PermissionDenied, detail: "path is outside allowed roots" }
+    }
+    canonical
+}
+
+pub fn check_read_size(policy: ScopedFsPolicy, size: u64) -> () fails { web_core.WebError } {
+    if size > policy.max_read_bytes {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "file exceeds max read size" }
+    }
+}
+
+priv fn normalize_root(raw: str) -> Option<str> {
+    let n = raw.len()
+    if n == 0 || raw.byte(0) != 47 {
+        return .None
+    }
+    let k: u64 = 0
+    while k < n {
+        let b = raw.byte(k)
+        if b == 0 || b == 92 {
+            return .None
+        }
+        k += 1
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let start: u64 = 1
+    let i: u64 = 1
+    while i <= n {
+        let b: u8 = if i == n { 47 } else { raw.byte(i) }
+        if b == 47 {
+            let seg_len = i - start
+            if seg_len == 2 && raw.byte(start) == 46 && raw.byte(start + 1) == 46 {
+                return .None
+            }
+            if seg_len > 0 && !(seg_len == 1 && raw.byte(start) == 46) {
+                out.push_byte(47)
+                out.push_str_range(raw, start, seg_len)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if out.len() == 0 {
+        return .Some("/")
+    }
+    .Some(std.bytes.Bytes.into_str_lossy(move out))
+}

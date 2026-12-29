@@ -1,0 +1,137 @@
+// ScopedFs service contract and live stdlib-backed layer with escape checks.
+namespace web_fs
+
+pub service ScopedFs {
+    fn read(path: str) -> Vec<u8> fails { web_core.WebError }
+    fn read_text(path: str) -> str fails { web_core.WebError }
+    fn write(path: str, bytes: [u8]) fails { web_core.WebError }
+    fn exists(path: str) -> bool fails { web_core.WebError }
+    fn list(path: str) -> Vec<str> fails { web_core.WebError }
+    fn remove(path: str) fails { web_core.WebError }
+}
+
+pub layer ScopedFsLive(move policy: ScopedFsPolicy): ScopedFs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { web_core.WebError } {
+        live_read(policy, path)?
+    }
+
+    fn read_text(path: str) -> str fails { web_core.WebError } {
+        live_read_text(policy, path)?
+    }
+
+    fn write(path: str, bytes: [u8]) fails { web_core.WebError } {
+        live_write(policy, path, bytes)?
+    }
+
+    fn exists(path: str) -> bool fails { web_core.WebError } {
+        live_exists(policy, path)?
+    }
+
+    fn list(path: str) -> Vec<str> fails { web_core.WebError } {
+        live_list(policy, path)?
+    }
+
+    fn remove(path: str) fails { web_core.WebError } {
+        live_remove(policy, path)?
+    }
+}
+
+priv fn map_io_error(e: std.sys.IoError) -> web_core.WebError {
+    match e.kind {
+        .NotFound => web_core.WebError { kind: .InvalidPayload, detail: "file not found" }
+        .Denied => web_core.WebError { kind: .PermissionDenied, detail: "filesystem permission denied" }
+        .NotPermitted => web_core.WebError { kind: .PermissionDenied, detail: "filesystem operation not permitted" }
+        .Invalid => web_core.WebError { kind: .InvalidPayload, detail: "invalid or oversized file" }
+        .IsDir => web_core.WebError { kind: .InvalidPayload, detail: "path is a directory" }
+        .NotDir => web_core.WebError { kind: .InvalidPayload, detail: "path component is not a directory" }
+        _ => web_core.WebError { kind: .Unknown, detail: "filesystem operation failed" }
+    }
+}
+
+priv fn resolve_live_path(policy: ScopedFsPolicy, raw: str) -> str needs { std.sys.Fs } fails { web_core.WebError } {
+    let canonical = resolve_scoped_path(policy, raw)?
+    let resolved: str = try {
+        std.path.resolve(canonical)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+    if ScopedFsPolicy.contains(policy, resolved) {
+        return resolved
+    }
+    for root in policy.allowed_roots {
+        if path_in_root(resolved, root) {
+            return resolved
+        }
+        let resolved_root: str = try {
+            std.path.resolve(root)?
+        } catch {
+            e => fail map_io_error(e)
+        }
+        if path_in_root(resolved, resolved_root) {
+            return resolved
+        }
+    }
+    fail web_core.WebError { kind: .PermissionDenied, detail: "resolved path escapes allowed roots" }
+}
+
+priv fn live_read(policy: ScopedFsPolicy, path: str) -> Vec<u8> needs { std.sys.Fs } fails { web_core.WebError } {
+    let resolved = resolve_live_path(policy, path)?
+    let data = try {
+        std.sys.Fs.read_regular_bounded(resolved, policy.max_read_bytes)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+    std.bytes.Bytes.into_vec(move data)
+}
+
+priv fn live_read_text(policy: ScopedFsPolicy, path: str) -> str needs { std.sys.Fs } fails { web_core.WebError } {
+    let bytes = live_read(policy, path)?
+    try {
+        std.bytes.to_str(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => fail web_core.WebError { kind: .InvalidPayload, detail: "file is not valid UTF-8" }
+    }
+}
+
+priv fn live_write(policy: ScopedFsPolicy, path: str, bytes: [u8]) -> () needs { std.sys.Fs } fails { web_core.WebError } {
+    let resolved = resolve_live_path(policy, path)?
+    let data = Vec.with_capacity<u8>(bytes.len())
+    data.push_bytes(bytes)
+    try {
+        std.sys.Fs.write(resolved, data)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+}
+
+priv fn live_exists(policy: ScopedFsPolicy, path: str) -> bool needs { std.sys.Fs } fails { web_core.WebError } {
+    let resolved = resolve_live_path(policy, path)?
+    try {
+        std.sys.Fs.exists(resolved)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+}
+
+priv fn live_list(policy: ScopedFsPolicy, path: str) -> Vec<str> needs { std.sys.Fs } fails { web_core.WebError } {
+    let resolved = resolve_live_path(policy, path)?
+    let entries = try {
+        std.sys.Fs.list(resolved)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+    let names = Vec.new<str>()
+    for entry in entries {
+        names.push(entry.name.clone())
+    }
+    names
+}
+
+priv fn live_remove(policy: ScopedFsPolicy, path: str) -> () needs { std.sys.Fs } fails { web_core.WebError } {
+    let resolved = resolve_live_path(policy, path)?
+    try {
+        std.sys.Fs.remove(resolved)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+}

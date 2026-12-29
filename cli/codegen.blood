@@ -1,0 +1,352 @@
+// Pure Blood command declaration parser and deterministic TypeScript code generator.
+namespace cli
+
+@derive(Copy, Eq, Show)
+pub enum CodegenErrorKind {
+    EmptyCommands
+    MalformedDeclaration
+    InvalidIdentifier
+    DuplicateCommand
+    DuplicateParam
+    UnsupportedType
+}
+
+@derive(Eq, Show)
+pub struct CodegenError {
+    pub kind: CodegenErrorKind
+    pub detail: str
+}
+
+@derive(Eq, Show)
+pub struct ParamSpec {
+    pub name: str
+    pub ty: str
+}
+
+@derive(Eq, Show)
+pub struct CommandSpec {
+    pub name: str
+    pub params: Vec<ParamSpec>
+    pub returns: str
+}
+
+@derive(Eq, Show)
+pub struct GeneratedModule {
+    pub dts: str
+    pub source: str
+}
+
+priv fn is_reserved_word(name: str) -> bool {
+    name == "break" || name == "case" || name == "catch" || name == "class"
+        || name == "const" || name == "continue" || name == "debugger" || name == "default"
+        || name == "delete" || name == "do" || name == "else" || name == "enum"
+        || name == "export" || name == "extends" || name == "false" || name == "finally"
+        || name == "for" || name == "function" || name == "if" || name == "import"
+        || name == "in" || name == "instanceof" || name == "new" || name == "null"
+        || name == "return" || name == "super" || name == "switch" || name == "this"
+        || name == "throw" || name == "true" || name == "try" || name == "typeof"
+        || name == "var" || name == "void" || name == "while" || name == "with"
+        || name == "yield" || name == "let" || name == "static" || name == "implements"
+        || name == "interface" || name == "package" || name == "private" || name == "protected"
+        || name == "public" || name == "await"
+}
+
+pub fn is_safe_identifier(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > 64 {
+        return false
+    }
+    if is_reserved_word(name) {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let c = name.byte(i)
+        let alpha = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+        let digit = c >= 48 && c <= 57
+        if i == 0 {
+            if !alpha {
+                return false
+            }
+        } else {
+            if !alpha && !digit {
+                return false
+            }
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn is_safe_type_chars(ty: str) -> bool {
+    let n = ty.len()
+    let i: u64 = 0
+    while i < n {
+        let c = ty.byte(i)
+        let alpha = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        let digit = c >= 48 && c <= 57
+        let symbol = c == 95 || c == 60 || c == 62 || c == 91 || c == 93 || c == 32
+        if !alpha && !digit && !symbol {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+pub fn map_blood_type(ty: str) -> str fails { CodegenError } {
+    let t = ty.trim()
+    if t.len() == 0 {
+        fail CodegenError { kind: .UnsupportedType, detail: "type must not be empty" }
+    }
+    if t == "()" {
+        return "void"
+    }
+    if !is_safe_type_chars(t) {
+        fail CodegenError { kind: .UnsupportedType, detail: "type contains unsafe characters" }
+    }
+    if t == "str" {
+        return "string"
+    }
+    if t == "bool" {
+        return "boolean"
+    }
+    if t == "i8" || t == "i16" || t == "i32" || t == "i64" {
+        return "number"
+    }
+    if t == "u8" || t == "u16" || t == "u32" || t == "u64" {
+        return "number"
+    }
+    if t == "f32" || t == "f64" {
+        return "number"
+    }
+    if t == "[u8]" || t == "Vec<u8>" {
+        return "Uint8Array"
+    }
+    if t.starts_with("Option<") && t.ends_with(">") {
+        let inner = t[7..(t.len() - 1)].trim()
+        if inner.len() == 0 {
+            fail CodegenError { kind: .UnsupportedType, detail: "Option inner type must not be empty" }
+        }
+        let mapped = map_blood_type(inner)?
+        return "${mapped} | null"
+    }
+    if t.starts_with("Vec<") && t.ends_with(">") {
+        let inner = t[4..(t.len() - 1)].trim()
+        if inner.len() == 0 {
+            fail CodegenError { kind: .UnsupportedType, detail: "Vec inner type must not be empty" }
+        }
+        let mapped = map_blood_type(inner)?
+        return "Array<${mapped}>"
+    }
+    fail CodegenError { kind: .UnsupportedType, detail: "unsupported Blood type" }
+}
+
+priv fn check_type(ty: str) fails { CodegenError } {
+    let mapped = map_blood_type(ty)?
+    if mapped.len() == 0 {
+        fail CodegenError { kind: .UnsupportedType, detail: "mapped type must not be empty" }
+    }
+}
+
+priv fn find_byte(s: str, target: u8, start: u64) -> Option<u64> {
+    let n = s.len()
+    let i = start
+    while i < n {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn vec_contains_str(items: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == needle {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+priv fn validate_command(spec: CommandSpec) fails { CodegenError } {
+    if !is_safe_identifier(spec.name) {
+        fail CodegenError { kind: .InvalidIdentifier, detail: "command name is not a safe identifier" }
+    }
+    let seen = Vec.new<str>()
+    for p in spec.params {
+        if !is_safe_identifier(p.name) {
+            fail CodegenError { kind: .InvalidIdentifier, detail: "parameter name is not a safe identifier" }
+        }
+        if vec_contains_str(seen, p.name) {
+            fail CodegenError { kind: .DuplicateParam, detail: "duplicate parameter name" }
+        }
+        seen.push(p.name.clone())
+        check_type(p.ty)?
+    }
+    check_type(spec.returns)?
+}
+
+priv fn command_body(line: str) -> str fails { CodegenError } {
+    if line.starts_with("command ") {
+        return line[8..line.len()].trim()
+    }
+    if line.starts_with("@command ") {
+        return line[9..line.len()].trim()
+    }
+    fail CodegenError { kind: .MalformedDeclaration, detail: "expected a command declaration" }
+}
+
+priv fn parse_params(text: str) -> Vec<ParamSpec> fails { CodegenError } {
+    let params = Vec.new<ParamSpec>()
+    if text.len() == 0 {
+        return params
+    }
+    let seen = Vec.new<str>()
+    let pieces = text.split(",")
+    for piece in pieces {
+        let item = piece.trim()
+        if item.len() == 0 {
+            fail CodegenError { kind: .MalformedDeclaration, detail: "empty parameter" }
+        }
+        let colon_idx = match find_byte(item, 58, 0) {
+            .Some(i) => i
+            .None => fail CodegenError { kind: .MalformedDeclaration, detail: "parameter is missing a type" }
+        }
+        let pname = item[0..colon_idx].trim()
+        let pty = item[colon_idx + 1..item.len()].trim()
+        if !is_safe_identifier(pname) {
+            fail CodegenError { kind: .InvalidIdentifier, detail: "parameter name is not a safe identifier" }
+        }
+        if vec_contains_str(seen, pname) {
+            fail CodegenError { kind: .DuplicateParam, detail: "duplicate parameter name" }
+        }
+        if pty.len() == 0 {
+            fail CodegenError { kind: .MalformedDeclaration, detail: "parameter is missing a type" }
+        }
+        check_type(pty)?
+        seen.push(pname.clone())
+        params.push(ParamSpec { name: pname.clone(), ty: pty.clone() })
+    }
+    params
+}
+
+priv fn parse_command_line(body: str) -> CommandSpec fails { CodegenError } {
+    let open_idx = match find_byte(body, 40, 0) {
+        .Some(i) => i
+        .None => fail CodegenError { kind: .MalformedDeclaration, detail: "missing opening parenthesis" }
+    }
+    let name = body[0..open_idx].trim()
+    if !is_safe_identifier(name) {
+        fail CodegenError { kind: .InvalidIdentifier, detail: "command name is not a safe identifier" }
+    }
+    let close_idx = match find_byte(body, 41, open_idx + 1) {
+        .Some(i) => i
+        .None => fail CodegenError { kind: .MalformedDeclaration, detail: "missing closing parenthesis" }
+    }
+    let params_text = body[open_idx + 1..close_idx].trim()
+    let params = parse_params(params_text)?
+    let tail = body[close_idx + 1..body.len()].trim()
+    if !tail.starts_with("->") {
+        fail CodegenError { kind: .MalformedDeclaration, detail: "missing return type arrow" }
+    }
+    let ret_text = tail[2..tail.len()].trim()
+    if ret_text.len() == 0 {
+        fail CodegenError { kind: .MalformedDeclaration, detail: "missing return type" }
+    }
+    check_type(ret_text)?
+    CommandSpec { name: name.clone(), params: params, returns: ret_text.clone() }
+}
+
+pub fn parse_command_declarations(source: str) -> Vec<CommandSpec> fails { CodegenError } {
+    let commands = Vec.new<CommandSpec>()
+    let lines = source.lines()
+    for raw in lines {
+        let line = raw.trim()
+        if line.len() == 0 {
+            continue
+        }
+        if line.byte(0) == 35 {
+            continue
+        }
+        let body = command_body(line)?
+        let spec = parse_command_line(body)?
+        commands.push(spec)
+    }
+    if commands.len() == 0 {
+        fail CodegenError { kind: .EmptyCommands, detail: "source contained no command declarations" }
+    }
+    commands
+}
+
+pub fn emit_command_interface(spec: CommandSpec) -> str fails { CodegenError } {
+    validate_command(spec)?
+    let out = ""
+    let name = spec.name
+    out.push("export interface ${name}Args {\n")
+    for p in spec.params {
+        let mapped = map_blood_type(p.ty)?
+        out.push("  ${p.name}: ${mapped};\n")
+    }
+    out.push("}\n\n")
+    let ret = map_blood_type(spec.returns)?
+    out.push("export type ${name}Result = ${ret};\n\n")
+    out
+}
+
+pub fn emit_command_wrapper(spec: CommandSpec) -> str fails { CodegenError } {
+    validate_command(spec)?
+    let out = ""
+    let name = spec.name
+    if spec.params.len() == 0 {
+        out.push("export function invoke_${name}(): Promise<${name}Result> {\n")
+        out.push("  return invoke<${name}Result>(\"${name}\", {});\n")
+        out.push("}\n\n")
+    } else {
+        out.push("export function invoke_${name}(args: ${name}Args): Promise<${name}Result> {\n")
+        out.push("  return invoke<${name}Result>(\"${name}\", args);\n")
+        out.push("}\n\n")
+    }
+    out
+}
+
+priv fn emit_declaration(spec: CommandSpec) -> str fails { CodegenError } {
+    validate_command(spec)?
+    let name = spec.name
+    if spec.params.len() == 0 {
+        return "export declare function invoke_${name}(): Promise<${name}Result>;\n\n"
+    }
+    "export declare function invoke_${name}(args: ${name}Args): Promise<${name}Result>;\n\n"
+}
+
+pub fn emit_typescript(commands: Vec<CommandSpec>) -> GeneratedModule fails { CodegenError } {
+    if commands.len() == 0 {
+        fail CodegenError { kind: .EmptyCommands, detail: "at least one command is required" }
+    }
+    let names = Vec.new<str>()
+    let dts = ""
+    let source = "import { invoke } from \"@bloody-web/api\";\n\n"
+    for spec in commands {
+        if !is_safe_identifier(spec.name) {
+            fail CodegenError { kind: .InvalidIdentifier, detail: "command name is not a safe identifier" }
+        }
+        if vec_contains_str(names, spec.name) {
+            fail CodegenError { kind: .DuplicateCommand, detail: "duplicate command name" }
+        }
+        names.push(spec.name.clone())
+        let iface = emit_command_interface(spec)?
+        dts.push(iface)
+        source.push(iface)
+        dts.push(emit_declaration(spec)?)
+        source.push(emit_command_wrapper(spec)?)
+    }
+    GeneratedModule { dts: dts, source: source }
+}
+
+pub fn emit_from_source(source: str) -> GeneratedModule fails { CodegenError } {
+    let commands = parse_command_declarations(source)?
+    emit_typescript(commands)?
+}

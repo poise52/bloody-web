@@ -1,0 +1,631 @@
+// Command-line argument parser, init/dev/build subcommand dispatch, and headless tests.
+namespace cli
+
+@derive(Copy, Eq, Show)
+pub enum Subcommand {
+    Init
+    Dev
+    Build
+    Codegen
+    Help
+    Version
+}
+
+@derive(Copy, Eq, Show)
+pub enum CliErrorKind {
+    UnknownCommand
+    UnknownFlag
+    UnknownArgument
+    MissingValue
+    InvalidPort
+    InvalidOpt
+    InvalidLto
+    InvalidName
+    InvalidDir
+    AlreadyExists
+    IoFailed
+}
+
+@derive(Eq, Show)
+pub struct CliError {
+    pub kind: CliErrorKind
+    pub detail: str
+}
+
+priv fn cli_err(kind: CliErrorKind, detail: str) -> CliError {
+    CliError { kind: kind, detail: detail.clone() }
+}
+
+@derive(Copy, Eq, Show)
+pub enum InitErrorKind {
+    InvalidName
+    InvalidDir
+    AlreadyExists
+    IoFailed
+}
+
+@derive(Eq, Show)
+pub struct InitError {
+    pub kind: InitErrorKind
+    pub detail: str
+}
+
+@derive(Eq, Show)
+pub struct CliOutput {
+    pub exit_code: u8
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub struct InitResult {
+    pub dir: str
+    pub config_path: str
+    pub config_text: str
+}
+
+pub struct CliArgs {
+    pub command: Subcommand
+    pub target: str
+    pub name: str
+    pub url: str
+    pub port: u16
+    pub allow_remote: bool
+    pub force: bool
+    pub entry: str
+    pub output: str
+    pub assets_dir: str
+    pub release: bool
+    pub opt: OptLevel
+    pub lto: LtoMode
+}
+
+priv fn default_args(command: Subcommand) -> CliArgs {
+    CliArgs {
+        command: command
+        target: "bloody-app"
+        name: "bloody_app"
+        url: "http://localhost:5173"
+        port: 1420
+        allow_remote: false
+        force: false
+        entry: "app.main"
+        output: "build/app"
+        assets_dir: "dist"
+        release: true
+        opt: .Oz
+        lto: .Thin
+    }
+}
+
+pub fn usage_text() -> str {
+    let out = ""
+    out.push("bloody-web <command> [options]\n")
+    out.push("\nCommands:\n")
+    out.push("  init [dir] [--name NAME] [--dir DIR] [--force]\n")
+    out.push("  dev [url] [--url URL] [--port PORT] [--allow-remote]\n")
+    out.push("  build [entry] [--entry ENTRY] [--out OUT] [--assets DIR] [--opt z] [--lto thin] [--dev]\n")
+    out.push("  codegen <source.blood>\n")
+    out.push("  help | --help | --version\n")
+    out
+}
+
+priv fn parse_port_text(text: str) -> u16 fails { CliError } {
+    if text.len() == 0 {
+        fail cli_err(.InvalidPort, "port value must not be empty")
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            fail cli_err(.InvalidPort, "port value must be numeric")
+        }
+        value = value * 10 + (b - '0').to_u64()
+        if value > 65535 {
+            fail cli_err(.InvalidPort, "port value must be between 1 and 65535")
+        }
+        i += 1
+    }
+    if value == 0 {
+        fail cli_err(.InvalidPort, "port value must be between 1 and 65535")
+    }
+    value.to_u16()
+}
+
+pub fn parse_args(args: Vec<str>) -> CliArgs fails { CliError } {
+    if args.len() == 0 {
+        return default_args(.Help)
+    }
+    let first = args[0].clone()
+    if first == "--help" || first == "-h" || first == "help" {
+        return default_args(.Help)
+    }
+    if first == "--version" || first == "-V" || first == "version" {
+        return default_args(.Version)
+    }
+    let command: Subcommand = if first == "init" {
+        .Init
+    } else if first == "dev" {
+        .Dev
+    } else if first == "build" {
+        .Build
+    } else if first == "codegen" {
+        .Codegen
+    } else {
+        fail cli_err(.UnknownCommand, "unknown command; expected init, dev, build, or codegen")
+    }
+    let out = default_args(command)
+    let positionals: u64 = 0
+    let opt_set = false
+    let lto_set = false
+    loop (i: u64 = 1) {
+        if i >= args.len() {
+            break
+        }
+        let token = args[i].clone()
+        if token == "--help" || token == "-h" {
+            out.command = .Help
+            break
+        }
+        if token.starts_with("-") {
+            if token == "--name" {
+                if command != .Init {
+                    fail cli_err(.UnknownFlag, "--name is only valid for init")
+                }
+                if i + 1 >= args.len() {
+                    fail cli_err(.MissingValue, "--name requires a value")
+                }
+                out.name = args[i + 1].clone()
+                continue(i + 2)
+            }
+            if token == "--dir" {
+                if command != .Init {
+                    fail cli_err(.UnknownFlag, "--dir is only valid for init")
+                }
+                if i + 1 >= args.len() {
+                    fail cli_err(.MissingValue, "--dir requires a value")
+                }
+                out.target = args[i + 1].clone()
+                continue(i + 2)
+            }
+            if token == "--force" {
+                if command != .Init {
+                    fail cli_err(.UnknownFlag, "--force is only valid for init")
+                }
+                out.force = true
+                continue(i + 1)
+            }
+            if token == "--url" {
+                if command != .Dev {
+                    fail cli_err(.UnknownFlag, "--url is only valid for dev")
+                }
+                if i + 1 >= args.len() {
+                    fail cli_err(.MissingValue, "--url requires a value")
+                }
+                out.url = args[i + 1].clone()
+                continue(i + 2)
+            }
+            if token == "--port" {
+                if command != .Dev {
+                    fail cli_err(.UnknownFlag, "--port is only valid for dev")
+                }
+                if i + 1 >= args.len() {
+                    fail cli_err(.MissingValue, "--port requires a value")
+                }
+                out.port = parse_port_text(args[i + 1].clone())?
+                continue(i + 2)
+            }
+            if token == "--allow-remote" {
+                if command != .Dev {
+                    fail cli_err(.UnknownFlag, "--allow-remote is only valid for dev")
+                }
+                out.allow_remote = true
+                continue(i + 1)
+            }
+            if token == "--entry" {
+                if command != .Build {
+                    fail cli_err(.UnknownFlag, "--entry is only valid for build")
+                }
+                if i + 1 >= args.len() {
+                    fail cli_err(.MissingValue, "--entry requires a value")
+                }
+                out.entry = args[i + 1].clone()
+                continue(i + 2)
+            }
+            if token == "--out" || token == "-o" || token == "--output" {
+                if command != .Build {
+                    fail cli_err(.UnknownFlag, "--out is only valid for build")
+                }
+                if i + 1 >= args.len() {
+                    fail cli_err(.MissingValue, "--out requires a value")
+                }
+                out.output = args[i + 1].clone()
+                continue(i + 2)
+            }
+            if token == "--assets" {
+                if command != .Build {
+                    fail cli_err(.UnknownFlag, "--assets is only valid for build")
+                }
+                if i + 1 >= args.len() {
+                    fail cli_err(.MissingValue, "--assets requires a value")
+                }
+                out.assets_dir = args[i + 1].clone()
+                continue(i + 2)
+            }
+            if token == "--opt" {
+                if command != .Build {
+                    fail cli_err(.UnknownFlag, "--opt is only valid for build")
+                }
+                if i + 1 >= args.len() {
+                    fail cli_err(.MissingValue, "--opt requires a value")
+                }
+                let raw = args[i + 1].clone()
+                if parse_opt_level(raw) is .Some(level) {
+                    out.opt = level
+                    opt_set = true
+                } else {
+                    fail cli_err(.InvalidOpt, "--opt must be one of 0, 1, 2, 3, s, or z")
+                }
+                continue(i + 2)
+            }
+            if token == "--lto" {
+                if command != .Build {
+                    fail cli_err(.UnknownFlag, "--lto is only valid for build")
+                }
+                if i + 1 >= args.len() {
+                    fail cli_err(.MissingValue, "--lto requires a value")
+                }
+                let raw = args[i + 1].clone()
+                if parse_lto_mode(raw) is .Some(mode) {
+                    out.lto = mode
+                    lto_set = true
+                } else {
+                    fail cli_err(.InvalidLto, "--lto must be one of none, thin, or full")
+                }
+                continue(i + 2)
+            }
+            if token == "--dev" {
+                if command != .Build {
+                    fail cli_err(.UnknownFlag, "--dev is only valid for build")
+                }
+                out.release = false
+                continue(i + 1)
+            }
+            if token == "--release" {
+                if command != .Build {
+                    fail cli_err(.UnknownFlag, "--release is only valid for build")
+                }
+                out.release = true
+                continue(i + 1)
+            }
+            fail cli_err(.UnknownFlag, "unknown flag; run bloody-web --help for usage")
+        }
+        if command == .Init {
+            if positionals == 0 {
+                out.target = token
+                positionals = 1
+            } else {
+                fail cli_err(.UnknownArgument, "init accepts at most one target directory")
+            }
+        } else if command == .Dev {
+            if positionals == 0 {
+                out.url = token
+                positionals = 1
+            } else {
+                fail cli_err(.UnknownArgument, "dev accepts at most one dev server URL")
+            }
+        } else if command == .Codegen {
+            if positionals == 0 {
+                out.target = token
+                positionals = 1
+            } else {
+                fail cli_err(.UnknownArgument, "codegen accepts at most one source file path")
+            }
+        } else {
+            if positionals == 0 {
+                out.entry = token
+                positionals = 1
+            } else {
+                fail cli_err(.UnknownArgument, "build accepts at most one entry symbol")
+            }
+        }
+        continue(i + 1)
+    }
+    if command == .Build && !out.release {
+        if !opt_set {
+            out.opt = .O0
+        }
+        if !lto_set {
+            out.lto = .Disabled
+        }
+    }
+    out
+}
+
+pub fn app_name_valid(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > 64 {
+        return false
+    }
+    let first = name.byte(0)
+    if !std.text.is_ascii_alpha(first) && first != '_' {
+        return false
+    }
+    let i: u64 = 1
+    while i < n {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn dir_is_safe(dir: str) -> bool {
+    let n = dir.len()
+    if n == 0 || n > 512 {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = dir.byte(i)
+        if b < 32 || b == 127 || b == '\\' {
+            return false
+        }
+        i += 1
+    }
+    for segment in dir.split("/") {
+        if segment == ".." {
+            return false
+        }
+    }
+    true
+}
+
+pub fn init_config_text(name: str) -> str {
+    let out = "{\n"
+    out.push("  \"name\": \"${name}\",\n")
+    out.push("  \"entry\": \"app.main\",\n")
+    out.push("  \"dev\": {\n")
+    out.push("    \"url\": \"http://localhost:5173\",\n")
+    out.push("    \"allowed_origins\": [\"bloody://localhost\", \"https://bloody.localhost\", \"http://localhost:5173\"]\n")
+    out.push("  }\n")
+    out.push("}\n")
+    out
+}
+
+pub fn init_app(dir: str, name: str, force: bool) -> InitResult needs { std.sys.Fs } fails { InitError } {
+    if !app_name_valid(name) {
+        fail InitError { kind: .InvalidName, detail: "app name must start with a letter or underscore and use only letters, digits, underscores, or hyphens" }
+    }
+    if !dir_is_safe(dir) {
+        fail InitError { kind: .InvalidDir, detail: "target directory must be non-empty and must not contain parent segments or control characters" }
+    }
+    let config_path = std.path.join(dir, "bloody-web.json")
+    let exists = match try std.sys.Fs.exists(config_path) {
+        .Ok(value) => value
+        .Err(_) => fail InitError { kind: .IoFailed, detail: "failed to inspect target config path" }
+    }
+    if exists && !force {
+        fail InitError { kind: .AlreadyExists, detail: "bloody-web.json already exists; pass --force to overwrite it" }
+    }
+    match try std.sys.Fs.make_dir_all(dir) {
+        .Ok(_) => {}
+        .Err(_) => fail InitError { kind: .IoFailed, detail: "failed to create target directory" }
+    }
+    let text = init_config_text(name)
+    match try std.sys.Fs.write(config_path, std.bytes.of_str(text)) {
+        .Ok(_) => {}
+        .Err(_) => fail InitError { kind: .IoFailed, detail: "failed to write bloody-web.json" }
+    }
+    InitResult {
+        dir: dir.clone()
+        config_path: config_path
+        config_text: text
+    }
+}
+
+pub fn run_init_command(args: CliArgs) -> CliOutput needs { std.sys.Fs } {
+    match try init_app(args.target, args.name, args.force) {
+        .Ok(result) => CliOutput {
+            exit_code: 0
+            text: "created ${result.config_path}\n"
+        }
+        .Err(err) => CliOutput {
+            exit_code: 1
+            text: "error: ${err.detail}\n"
+        }
+    }
+}
+
+pub fn run_dev_command(args: CliArgs) -> CliOutput {
+    match try configure_dev_proxy(args.url, args.port, args.allow_remote) {
+        .Ok(config) => CliOutput {
+            exit_code: 0
+            text: render_dev_config(config)
+        }
+        .Err(err) => CliOutput {
+            exit_code: 1
+            text: "error: ${err.detail}\n"
+        }
+    }
+}
+
+pub fn run_build_command(args: CliArgs) -> CliOutput needs { std.sys.Fs } {
+    let plan = if args.release && args.opt == .Oz && args.lto == .Thin {
+        release_plan(args.entry, args.output, args.assets_dir)
+    } else {
+        build_plan_with(args.entry, args.output, args.assets_dir, args.release, args.opt, args.lto)
+    }
+    let exists = match try std.sys.Fs.exists(args.assets_dir) {
+        .Ok(value) => value
+        .Err(_) => return CliOutput { exit_code: 1, text: "error: failed to inspect assets directory\n" }
+    }
+    let assets: Vec<AssetEntry> = if exists {
+        match try collect_assets(args.assets_dir) {
+            .Ok(value) => value
+            .Err(_) => return CliOutput { exit_code: 1, text: "error: failed to collect assets\n" }
+        }
+    } else {
+        Vec.new()
+    }
+    let manifest = render_asset_manifest(assets)
+    let out = render_build_plan(plan)
+    out.push("assets_count=${assets.len()}\n")
+    out.push("manifest:\n")
+    out.push(manifest)
+    CliOutput {
+        exit_code: 0
+        text: out
+    }
+}
+
+pub fn run_codegen_command(args: CliArgs) -> CliOutput needs { std.sys.Fs } {
+    if !dir_is_safe(args.target) {
+        return CliOutput { exit_code: 1, text: "error: unsafe source path\n" }
+    }
+    let src_opt: Option<str> = try std.sys.Fs.read_text(args.target)
+    let src = match src_opt {
+        .Some(value) => value
+        .None => return CliOutput { exit_code: 1, text: "error: failed to read source file\n" }
+    }
+    match try emit_from_source(src) {
+        .Ok(generated) => CliOutput {
+            exit_code: 0
+            text: generated.source
+        }
+        .Err(err) => CliOutput {
+            exit_code: 1
+            text: "error: ${err.detail}\n"
+        }
+    }
+}
+
+pub fn dispatch(args: Vec<str>) -> CliOutput needs { std.sys.Fs } {
+    let parsed = match try parse_args(args) {
+        .Ok(value) => value
+        .Err(err) => return CliOutput {
+            exit_code: 2
+            text: "error: ${err.detail}\n"
+        }
+    }
+    match parsed.command {
+        .Help => CliOutput { exit_code: 0, text: usage_text() }
+        .Version => CliOutput { exit_code: 0, text: "bloody-web 0.1.0\n" }
+        .Init => run_init_command(parsed)
+        .Dev => run_dev_command(parsed)
+        .Build => run_build_command(parsed)
+        .Codegen => run_codegen_command(parsed)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs } {
+    let outcome = dispatch(Vec.new())
+    outcome.exit_code
+}
+
+test "parse_args extracts init flags and rejects bad values" {
+    let parsed = parse_args(["init", "demo-app", "--name", "demo_app", "--force"])?
+    assert parsed.command == .Init
+    assert parsed.target == "demo-app"
+    assert parsed.name == "demo_app"
+    assert parsed.force
+    let bad_flag = try parse_args(["init", "--port", "8080"])
+    match bad_flag {
+        .Ok(_) => assert false
+        .Err(err) => assert err.kind == .UnknownFlag
+    }
+    let bad_name_args = try parse_args(["dev", "--name", "x"])
+    match bad_name_args {
+        .Ok(_) => assert false
+        .Err(err) => assert err.kind == .UnknownFlag
+    }
+    let bad_port = try parse_args(["dev", "--port", "70000"])
+    match bad_port {
+        .Ok(_) => assert false
+        .Err(err) => assert err.kind == .InvalidPort
+    }
+    let unknown = try parse_args(["nope"])
+    match unknown {
+        .Ok(_) => assert false
+        .Err(err) => assert err.kind == .UnknownCommand
+    }
+}
+
+test "parse_args defaults build to release opt z lto thin" {
+    let parsed = parse_args(["build", "app.main", "--out", "build/demo", "--assets", "web/dist"])?
+    assert parsed.command == .Build
+    assert parsed.entry == "app.main"
+    assert parsed.output == "build/demo"
+    assert parsed.assets_dir == "web/dist"
+    assert parsed.release
+    assert parsed.opt == .Oz
+    assert parsed.lto == .Thin
+    let custom = parse_args(["build", "--opt", "s", "--lto", "full"])?
+    assert custom.opt == .Os
+    assert custom.lto == .Full
+    let dev = parse_args(["build", "--dev"])?
+    assert !dev.release
+    assert dev.opt == .O0
+    assert dev.lto == .Disabled
+    let bad_opt = try parse_args(["build", "--opt", "fast"])
+    match bad_opt {
+        .Ok(_) => assert false
+        .Err(err) => assert err.kind == .InvalidOpt
+    }
+    let bad_lto = try parse_args(["build", "--lto", "turbo"])
+    match bad_lto {
+        .Ok(_) => assert false
+        .Err(err) => assert err.kind == .InvalidLto
+    }
+}
+
+test "init command scaffolds config through dispatch" {
+    provide { std.sys.MemFs } {
+        let created = dispatch(["init", "demo-app", "--name", "demo_app"])
+        assert created.exit_code == 0
+        assert created.text.contains("demo-app/bloody-web.json")
+        let config = std.sys.Fs.read_text("demo-app/bloody-web.json")?
+        assert config.contains("\"name\": \"demo_app\"")
+        assert config.contains("\"allowed_origins\"")
+        let duplicate = dispatch(["init", "demo-app", "--name", "demo_app"])
+        assert duplicate.exit_code == 1
+        assert duplicate.text.contains("already exists")
+        let forced = dispatch(["init", "demo-app", "--name", "demo_app", "--force"])
+        assert forced.exit_code == 0
+        let invalid = dispatch(["init", "demo-app", "--name", "1bad"])
+        assert invalid.exit_code == 1
+    }
+}
+
+test "dev command rejects non-localhost and accepts localhost" {
+    provide { std.sys.MemFs } {
+        let rejected = dispatch(["dev", "http://192.168.1.20:5173"])
+        assert rejected.exit_code == 1
+        assert rejected.text.contains("localhost")
+        let accepted = dispatch(["dev", "http://localhost:5173", "--port", "1420"])
+        assert accepted.exit_code == 0
+        assert accepted.text.contains("dev_proxy_target=http://localhost:5173")
+        assert accepted.text.contains("  http://localhost:5173\n")
+        let remote = dispatch(["dev", "http://192.168.1.20:5173", "--allow-remote"])
+        assert remote.exit_code == 0
+        assert remote.text.contains("dev_proxy_target=http://192.168.1.20:5173")
+    }
+}
+
+test "build command emits release plan and asset manifest" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("dist/assets")?
+        std.sys.Fs.write("dist/index.html", std.bytes.of_str("<html>"))?
+        std.sys.Fs.write("dist/assets/app.js", std.bytes.of_str("x"))?
+        let built = dispatch(["build", "app.main", "--opt", "z", "--lto", "thin"])
+        assert built.exit_code == 0
+        assert built.text.contains("profile=release")
+        assert built.text.contains("opt=z")
+        assert built.text.contains("lto=thin")
+        assert built.text.contains("assets_count=2")
+        assert built.text.contains("assets/app.js\t1\ttext/javascript; charset=utf-8\n")
+        assert built.text.contains("index.html\t6\ttext/html; charset=utf-8\n")
+    }
+}

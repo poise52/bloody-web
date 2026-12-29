@@ -1,0 +1,10 @@
+// Manifest for the bloody-web CLI package with explicit capability and dependency declarations.
+Package {
+    name: "cli"
+    version: "0.1.0"
+    caps: [.Fs, .Net, .Process]
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "web_core" }
+    ]
+}

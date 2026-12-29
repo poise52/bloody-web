@@ -1,0 +1,359 @@
+// Signed update manifest validation, strict semver ordering, and Ed25519 release verification.
+namespace cli
+
+pub const UPDATE_MANIFEST_MAX_BYTES: u64 = 65_536
+pub const SHA256_HEX_LEN: u64 = 64
+pub const SIGNATURE_HEX_LEN: u64 = 128
+pub const ED25519_PUBLIC_KEY_LEN: u64 = 32
+pub const ED25519_SIGNATURE_LEN: u64 = 64
+pub const PUB_KEY_ID_MAX_LEN: u64 = 128
+
+@derive(Copy, Eq, Show)
+pub struct Semver {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum UpdateErrorKind {
+    InvalidSemver
+    InvalidManifest
+    InsecureUrl
+    InvalidHashFormat
+    InvalidSignatureFormat
+    InvalidKeyId
+    UntrustedKey
+    Downgrade
+    NotNewer
+    SignatureInvalid
+}
+
+@derive(Eq, Show)
+pub struct UpdateError {
+    pub kind: UpdateErrorKind
+    pub detail: str
+}
+
+@derive(Eq, Show)
+pub struct UpdateManifest {
+    pub version: Semver
+    pub url: str
+    pub sha256_hex: str
+    pub signature_hex: str
+    pub pub_key_id: str
+}
+
+pub service SignatureVerifier {
+    fn verify_ed25519(public_key: [u8; 32], message: [u8], signature: [u8]) -> bool
+}
+
+pub layer SignatureVerifierStub: SignatureVerifier {
+    fn verify_ed25519(public_key: [u8; 32], message: [u8], signature: [u8]) -> bool {
+        if signature.len() != ED25519_SIGNATURE_LEN {
+            return false
+        }
+        match std.crypto.ed25519_verify_bytes(public_key, message, signature) {
+            .Valid => true,
+            .Invalid => false,
+        }
+    }
+}
+
+priv fn update_error(kind: UpdateErrorKind, detail: str) -> UpdateError {
+    UpdateError { kind: kind, detail: detail.clone() }
+}
+
+priv fn parse_semver_part(part: str) -> u64 fails { UpdateError } {
+    if part.len() == 0 {
+        fail update_error(.InvalidSemver, "semver component must not be empty")
+    }
+    if part.len() > 1 && part.byte(0) == '0' {
+        fail update_error(.InvalidSemver, "semver component must not have leading zeros")
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < part.len() {
+        let b = part.byte(i)
+        if b < '0' || b > '9' {
+            fail update_error(.InvalidSemver, "semver component must contain only digits")
+        }
+        let digit: u64 = (b - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10 {
+            fail update_error(.InvalidSemver, "semver component overflows u64")
+        }
+        value = value * 10 + digit
+        i += 1
+    }
+    value
+}
+
+priv fn parse_semver(text: str) -> Semver fails { UpdateError } {
+    let parts = text.split(".")
+    if parts.len() != 3 {
+        fail update_error(.InvalidSemver, "semver must have major.minor.patch form")
+    }
+    let major = parse_semver_part(parts[0])?
+    let minor = parse_semver_part(parts[1])?
+    let patch = parse_semver_part(parts[2])?
+    Semver { major: major, minor: minor, patch: patch }
+}
+
+priv fn compare_semver(a: Semver, b: Semver) -> Ordering {
+    if a.major < b.major {
+        return .Less
+    }
+    if a.major > b.major {
+        return .Greater
+    }
+    if a.minor < b.minor {
+        return .Less
+    }
+    if a.minor > b.minor {
+        return .Greater
+    }
+    if a.patch < b.patch {
+        return .Less
+    }
+    if a.patch > b.patch {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn format_semver(v: Semver) -> str {
+    let out = ""
+    out.push_u64(v.major)
+    out.push(".")
+    out.push_u64(v.minor)
+    out.push(".")
+    out.push_u64(v.patch)
+    out
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_strict_hex(text: str, expected_len: u64) -> bool {
+    if text.len() != expected_len {
+        return false
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        if !is_hex_byte(text.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn validate_release_url(url: str) -> () fails { UpdateError } {
+    if !url.starts_with("https://") {
+        fail update_error(.InsecureUrl, "release URL must use the https scheme")
+    }
+    if url.len() <= 8 {
+        fail update_error(.InsecureUrl, "release URL must include a host")
+    }
+    let scan: u64 = 0
+    while scan < url.len() {
+        let sb = url.byte(scan)
+        if sb <= 32 || sb >= 127 || sb == 92 {
+            fail update_error(.InsecureUrl, "release URL contains invalid characters")
+        }
+        scan += 1
+    }
+    let authority_end = url.len()
+    let i: u64 = 8
+    while i < url.len() {
+        let b = url.byte(i)
+        if b == 47 || b == 63 || b == 35 {
+            authority_end = i
+            break
+        }
+        i += 1
+    }
+    if authority_end <= 8 {
+        fail update_error(.InsecureUrl, "release URL must include a host")
+    }
+    let host_len: u64 = 0
+    let j: u64 = 8
+    while j < authority_end {
+        let b = url.byte(j)
+        if b == 64 {
+            fail update_error(.InsecureUrl, "release URL must not contain user info")
+        }
+        if b == 58 {
+            break
+        }
+        if !(std.text.is_ascii_alnum(b) || b == 46 || b == 45 || b == 95) {
+            fail update_error(.InsecureUrl, "release URL host contains invalid characters")
+        }
+        host_len += 1
+        j += 1
+    }
+    if host_len == 0 {
+        fail update_error(.InsecureUrl, "release URL must include a host")
+    }
+    if j < authority_end {
+        let port_start = j + 1
+        if port_start >= authority_end {
+            fail update_error(.InsecureUrl, "release URL port must not be empty")
+        }
+        let p = port_start
+        while p < authority_end {
+            let pb = url.byte(p)
+            if pb < '0' || pb > '9' {
+                fail update_error(.InsecureUrl, "release URL port must be numeric")
+            }
+            p += 1
+        }
+    }
+}
+
+priv fn validate_pub_key_id(key_id: str) -> () fails { UpdateError } {
+    if key_id.len() == 0 || key_id.len() > PUB_KEY_ID_MAX_LEN {
+        fail update_error(.InvalidKeyId, "pub_key_id length is invalid")
+    }
+    let i: u64 = 0
+    while i < key_id.len() {
+        let b = key_id.byte(i)
+        if b <= 32 || b >= 127 {
+            fail update_error(.InvalidKeyId, "pub_key_id contains invalid characters")
+        }
+        i += 1
+    }
+}
+
+priv fn require_manifest_str(root: std.json.Cursor, key: str) -> str fails { UpdateError } {
+    let maybe = try {
+        root.get_field(key)?
+    } catch {
+        std.json.Bad { .. } => fail update_error(.InvalidManifest, "malformed update manifest JSON"),
+    }
+    let .Some(field) = maybe else {
+        fail update_error(.InvalidManifest, "update manifest is missing a required field")
+    }
+    try {
+        field.as_str()?
+    } catch {
+        std.json.Bad { .. } => fail update_error(.InvalidManifest, "update manifest field must be a string"),
+    }
+}
+
+priv fn parse_update_manifest(manifest_json: str) -> UpdateManifest fails { UpdateError } {
+    if manifest_json.len() == 0 {
+        fail update_error(.InvalidManifest, "update manifest is empty")
+    }
+    if manifest_json.len() > UPDATE_MANIFEST_MAX_BYTES {
+        fail update_error(.InvalidManifest, "update manifest exceeds the size limit")
+    }
+    let stream = std.json.Cursor.new(manifest_json)
+    let root_doc = try {
+        stream.next_doc()?
+    } catch {
+        std.json.Bad { .. } => fail update_error(.InvalidManifest, "malformed update manifest JSON"),
+    }
+    let .Some(root) = root_doc else {
+        fail update_error(.InvalidManifest, "update manifest is empty")
+    }
+    let trailing = try {
+        stream.next_doc()?
+    } catch {
+        std.json.Bad { .. } => fail update_error(.InvalidManifest, "malformed update manifest JSON"),
+    }
+    if trailing is .Some(_) {
+        fail update_error(.InvalidManifest, "update manifest has trailing data")
+    }
+    let kind = try {
+        root.kind()?
+    } catch {
+        std.json.Bad { .. } => fail update_error(.InvalidManifest, "malformed update manifest JSON"),
+    }
+    match kind {
+        .Object => {}
+        _ => fail update_error(.InvalidManifest, "update manifest must be a JSON object"),
+    }
+    let version_text = require_manifest_str(root, "version")?
+    let url = require_manifest_str(root, "url")?
+    let sha256_hex = require_manifest_str(root, "sha256_hex")?
+    let signature_hex = require_manifest_str(root, "signature_hex")?
+    let pub_key_id = require_manifest_str(root, "pub_key_id")?
+    let version = parse_semver(version_text)?
+    validate_release_url(url)?
+    if !is_strict_hex(sha256_hex, SHA256_HEX_LEN) {
+        fail update_error(.InvalidHashFormat, "sha256_hex must be exactly 64 hex characters")
+    }
+    if !is_strict_hex(signature_hex, SIGNATURE_HEX_LEN) {
+        fail update_error(.InvalidSignatureFormat, "signature_hex must be exactly 128 hex characters")
+    }
+    validate_pub_key_id(pub_key_id)?
+    UpdateManifest {
+        version: version
+        url: url
+        sha256_hex: sha256_hex
+        signature_hex: signature_hex
+        pub_key_id: pub_key_id
+    }
+}
+
+priv fn update_signing_payload(manifest: UpdateManifest) -> str {
+    let version_text = format_semver(manifest.version)
+    let out = ""
+    out.push("bloody-web-update-v1\n")
+    out.push(version_text)
+    out.push("\n")
+    out.push(manifest.url)
+    out.push("\n")
+    out.push(manifest.sha256_hex)
+    out
+}
+
+priv fn decode_public_key(key_hex: str) -> [u8; 32] fails { UpdateError } {
+    let key: [u8; 32] = [0; 32]
+    try {
+        let _ = std.enc.hex_decode(key_hex, mut key)?
+    } catch {
+        std.Malformed { .. } => fail update_error(.InvalidKeyId, "trusted key id is not valid hex"),
+    }
+    key
+}
+
+priv fn decode_signature(signature_hex: str) -> [u8; 64] fails { UpdateError } {
+    let signature: [u8; 64] = [0; 64]
+    try {
+        let _ = std.enc.hex_decode(signature_hex, mut signature)?
+    } catch {
+        std.Malformed { .. } => fail update_error(.InvalidSignatureFormat, "signature_hex is not valid hex"),
+    }
+    signature
+}
+
+priv fn evaluate_update(
+    current_version: str,
+    manifest_json: str,
+    trusted_key_id: str,
+) -> UpdateManifest needs { SignatureVerifier } fails { UpdateError } {
+    let current = parse_semver(current_version)?
+    let manifest = parse_update_manifest(manifest_json)?
+    match compare_semver(manifest.version, current) {
+        .Less => fail update_error(.Downgrade, "update version is older than the current version"),
+        .Equal => fail update_error(.NotNewer, "update version is not newer than the current version"),
+        .Greater => {}
+    }
+    if manifest.pub_key_id != trusted_key_id {
+        fail update_error(.UntrustedKey, "manifest signer does not match the trusted key id")
+    }
+    if !is_strict_hex(trusted_key_id, SHA256_HEX_LEN) {
+        fail update_error(.InvalidKeyId, "trusted key id must be a 64-char hex Ed25519 public key")
+    }
+    let public_key = decode_public_key(trusted_key_id)?
+    let signature = decode_signature(manifest.signature_hex)?
+    let payload = update_signing_payload(manifest)
+    let payload_bytes = std.bytes.of_str(payload)
+    if !SignatureVerifier.verify_ed25519(public_key, payload_bytes.view_of(), signature) {
+        fail update_error(.SignatureInvalid, "update manifest signature verification failed")
+    }
+    manifest
+}

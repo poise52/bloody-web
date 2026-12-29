@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Fast pre-commit check: comment policy, staged C/Obj-C syntax, Blood check/lint, and optional gitleaks.
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+export PATH="$HOME/.blood/bin:$PATH"
+
+staged_code=()
+staged_objc=()
+while IFS= read -r -d '' file; do
+  if [[ -L "$file" ]]; then
+    printf 'error: refusing to commit symlinked source file: %s\n' "$file" >&2
+    exit 1
+  fi
+  if ! git diff --quiet -- "$file"; then
+    printf 'error: staged file also has unstaged edits: %s\n' "$file" >&2
+    exit 1
+  fi
+  case "$file" in
+    docs/OPENCODE_PROMPTS.md|docs/WORKER_SPECS.md)
+      printf 'error: refusing to commit local prompt sheet: %s\n' "$file" >&2
+      exit 1
+      ;;
+  esac
+  if [[ "$file" != ".githooks/pre-commit" ]] && git show ":$file" | grep -Iq .; then
+    if git show ":$file" | grep -Eq '(/Users/|/home/|C:\\Users\\)[A-Za-z0-9._-]+/'; then
+      printf 'error: refusing to commit hardcoded personal home path in: %s\n' "$file" >&2
+      exit 1
+    fi
+  fi
+  case "$file" in
+    *.blood|*.h|*.c|*.m) staged_code+=("$file") ;;
+  esac
+  case "$file" in
+    web_host/native/*.m) staged_objc+=("$file") ;;
+  esac
+done < <(git diff --cached --name-only --diff-filter=ACMR -z)
+
+if (( ${#staged_code[@]} > 0 )); then
+  ./scripts/check-comments.sh "${staged_code[@]}"
+fi
+
+if [[ "$(uname -s)" == "Darwin" ]] && (( ${#staged_objc[@]} > 0 )); then
+  clang -fsyntax-only -std=c23 -fobjc-arc -O3 -Wall -Wextra -Iweb_host/native "${staged_objc[@]}"
+fi
+
+if command -v gitleaks >/dev/null 2>&1; then
+  gitleaks git --staged --no-banner
+fi
+
+if (( ${#staged_code[@]} > 0 )) && command -v blood >/dev/null 2>&1; then
+  blood check
+  blood lint
+fi

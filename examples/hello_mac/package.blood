@@ -1,0 +1,11 @@
+// Example macOS application serving embedded HTML, JS, and CSS over bloody://.
+Package {
+    name: "example_hello_mac"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "web_core" }
+        Dep { name: "web_host", allow_ffi: true }
+    ]
+}

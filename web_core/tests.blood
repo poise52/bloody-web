@@ -1,0 +1,33 @@
+// Pure headless tests for web_core types, zero-alloc path guards, and WebViewStub.
+namespace web_core
+
+@budget(max_heap_allocs: 0)
+priv fn check_paths_zero_alloc(good: [u8], bad_dotdot: [u8], bad_rel: [u8]) -> bool {
+    is_safe_asset_path(good) && !is_safe_asset_path(bad_dotdot) && !is_safe_asset_path(bad_rel)
+}
+
+test "asset path validator blocks traversal with zero heap allocations" {
+    let good = std.bytes.of_str("/assets/app.js")
+    let bad_dotdot = std.bytes.of_str("/assets/../etc/passwd")
+    let bad_rel = std.bytes.of_str("assets/app.js")
+    assert check_paths_zero_alloc(good.view_of(), bad_dotdot.view_of(), bad_rel.view_of())
+}
+
+test "WebViewStub runs pure without native WebView or FFI" {
+    provide { WebViewStub } {
+        assert WebView.backend_name() == "stub"
+        assert WebView.abi_version() == 1
+        let cfg = WindowConfig.default_window("bloody-web", "bloody://localhost/")
+        let id = WebView.open_window(cfg)?
+        assert id == 1
+        WebView.eval_js(id, "window.__BLOODY__ = 1")?
+        WebView.close_window(id)?
+        let rejected = try {
+            WebView.eval_js(0, "1")?
+            false
+        } catch {
+            err => err.kind == .InvalidHandle
+        }
+        assert rejected
+    }
+}

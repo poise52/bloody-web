@@ -1,0 +1,154 @@
+// Embedded hello-world macOS example serving HTML, JS, and CSS through web_host.
+namespace example_hello_mac
+
+priv const INDEX_HTML: str = """
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>bloody-web hello</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<main>
+<h1>bloody-web</h1>
+<p id="status">Starting</p>
+<button id="ping" type="button">Ping Blood</button>
+<p>Reply: <strong id="reply">-</strong></p>
+<p>Round-trip: <strong id="latency">-</strong></p>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>
+"""
+
+priv const APP_JS: str = """
+(function () {
+    var nextId = 1;
+    var button = document.getElementById("ping");
+    var status = document.getElementById("status");
+    var reply = document.getElementById("reply");
+    var latency = document.getElementById("latency");
+
+    function ping() {
+        var requestId = nextId;
+        nextId = nextId + 1;
+        var started = performance.now();
+        status.textContent = "Calling ping";
+        window.__BLOODY_POST__({ id: requestId, cmd: "ping" })
+            .then(function (raw) {
+                var elapsedUs = Math.round((performance.now() - started) * 1000);
+                var text = typeof raw === "string" ? raw : JSON.stringify(raw);
+                var parsed = JSON.parse(text);
+                var value = parsed.result !== undefined ? parsed.result : parsed.error.message;
+                reply.textContent = String(value);
+                latency.textContent = elapsedUs + " us";
+                status.textContent = "Ready";
+            })
+            .catch(function (error) {
+                status.textContent = "Failed: " + String(error);
+            });
+    }
+
+    if (button) {
+        button.addEventListener("click", ping);
+    }
+    ping();
+})();
+"""
+
+priv const STYLE_CSS: str = """
+:root {
+    color-scheme: dark;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+body {
+    margin: 0;
+    min-height: 100vh;
+    display: grid;
+    place-items: center;
+    background: #0f172a;
+    color: #e2e8f0;
+}
+main {
+    width: min(32rem, 90vw);
+    padding: 2rem;
+    border-radius: 1rem;
+    background: #1e293b;
+    box-shadow: 0 1rem 3rem rgba(0, 0, 0, 0.35);
+}
+h1 {
+    margin: 0 0 0.5rem;
+    font-size: 1.5rem;
+}
+button {
+    margin: 0.75rem 0 1rem;
+    padding: 0.6rem 1rem;
+    border: 0;
+    border-radius: 0.5rem;
+    background: #38bdf8;
+    color: #082f49;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+}
+button:hover {
+    background: #7dd3fc;
+}
+p {
+    margin: 0.35rem 0;
+    line-height: 1.4;
+}
+strong {
+    color: #7dd3fc;
+}
+"""
+
+priv fn ping_handler(call: web_core.IpcCall) -> web_core.HandlerOutcome {
+    let _ = call
+    web_core.HandlerOutcome.Ok { body: "\"pong\"" }
+}
+
+priv fn run() -> u8 needs { web_host.WebHostSys } {
+    let assets = web_core.AssetRegistry.new()
+    let html_bytes = std.bytes.of_str(INDEX_HTML)
+    let js_bytes = std.bytes.of_str(APP_JS)
+    let css_bytes = std.bytes.of_str(STYLE_CSS)
+    if !assets.register_typed("/index.html", html_bytes) {
+        return 1
+    }
+    if !assets.register_typed("/app.js", js_bytes) {
+        return 1
+    }
+    if !assets.register_typed("/style.css", css_bytes) {
+        return 1
+    }
+    let commands = web_core.CommandRegistry.new()
+    if !commands.register_public("ping", .None, ping_handler) {
+        return 1
+    }
+    let config = web_core.WindowConfig.default_window("bloody-web hello", "bloody://localhost/")
+    let win = try {
+        web_host.WebWindow.open(config)?
+    } catch {
+        web_core.WebError { .. } => return 1,
+    }
+    defer win.close()
+    let policy = web_core.OriginPolicy.default()
+    let acl = web_core.CommandAcl.new(win.raw())
+    acl.set_main_frame_only(true)
+    if !acl.allow("ping") {
+        return 1
+    }
+    let grants: [str] = []
+    while win.pump_with_security(assets, commands, policy, acl, grants) {}
+    0
+}
+
+pub fn main() -> u8 {
+    provide { web_host.WebHostSys } {
+        run()
+    }
+}

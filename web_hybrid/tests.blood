@@ -1,0 +1,117 @@
+// Headless tests for hybrid overlay lifecycle, viewport sync, and zero-alloc hit routing.
+namespace web_hybrid
+
+priv fn overlay_config(parent: u64) -> HybridOverlayConfig {
+    HybridOverlayConfig {
+        parent_native_view: parent
+        viewport: OverlayRect { x: 0, y: 0, width: 320, height: 180 }
+        transparent: true
+        url: "bloody://localhost/overlay"
+    }
+}
+
+test "HybridOverlayStub attaches syncs viewport and detaches cleanly" {
+    provide { HybridOverlayStub } {
+        let config = overlay_config(42)
+        let first = HybridOverlay.attach_to_native_view(config)?
+        defer first.detach()
+        assert OverlayHandle.raw(first) != 0
+        let second = HybridOverlay.attach_to_native_view(config)?
+        defer second.detach()
+        assert OverlayHandle.raw(second) != OverlayHandle.raw(first)
+
+        HybridOverlay.sync_viewport(first, OverlayRect { x: 12, y: 24, width: 640, height: 360 })?
+        HybridOverlay.set_pass_through(first, true)?
+        HybridOverlay.set_pass_through(first, false)?
+
+        let bad_viewport = try {
+            HybridOverlay.sync_viewport(first, OverlayRect { x: 0, y: 0, width: 0, height: 10 })?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidPayload
+        }
+        assert bad_viewport
+
+        let bogus = OverlayHandle { raw: 999 }
+        defer bogus.detach()
+        let unknown = try {
+            HybridOverlay.set_pass_through(bogus, true)?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle
+        }
+        assert unknown
+    }
+}
+
+test "HybridOverlayStub rejects zero parent native view" {
+    provide { HybridOverlayStub } {
+        let config = overlay_config(0)
+        let rejected = try {
+            let handle = HybridOverlay.attach_to_native_view(config)?
+            handle.detach()
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle
+        }
+        assert rejected
+    }
+}
+
+test "HybridOverlayLive rejects zero parent before native attachment" {
+    provide { web_host.WebHostSys, HybridOverlayLive } {
+        let config = overlay_config(0)
+        let rejected = try {
+            let handle = HybridOverlay.attach_to_native_view(config)?
+            handle.detach()
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle
+        }
+        assert rejected
+    }
+}
+
+test "transparent pass-through hit routing sends only interactive hits to webview" {
+    let regions: [HitRegion; 3] = [
+        HitRegion {
+            rect: OverlayRect { x: 10, y: 20, width: 100, height: 50 }
+            pass_through: true
+        },
+        HitRegion {
+            rect: OverlayRect { x: 200, y: 20, width: 60, height: 60 }
+            pass_through: false
+        },
+        HitRegion {
+            rect: OverlayRect { x: 200, y: 20, width: 60, height: 60 }
+            pass_through: true
+        },
+    ]
+    assert !should_forward_to_webview(regions, 10, 20)
+    assert !should_forward_to_webview(regions, 109, 69)
+    assert !should_forward_to_webview(regions, 150, 30)
+    assert should_forward_to_webview(regions, 200, 20)
+    assert should_forward_to_webview(regions, 259, 79)
+    assert !should_forward_to_webview(regions, 260, 80)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_hit_test_zero_alloc() -> bool {
+    let regions: [HitRegion; 2] = [
+        HitRegion {
+            rect: OverlayRect { x: 0, y: 0, width: 100, height: 100 }
+            pass_through: true
+        },
+        HitRegion {
+            rect: OverlayRect { x: 50, y: 50, width: 100, height: 100 }
+            pass_through: false
+        },
+    ]
+    !should_forward_to_webview(regions, 10, 10)
+        && should_forward_to_webview(regions, 120, 120)
+        && !should_forward_to_webview(regions, 300, 300)
+}
+
+test "hit routing runs with zero heap allocations" {
+    assert check_hit_test_zero_alloc()
+}

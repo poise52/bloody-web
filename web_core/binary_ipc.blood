@@ -1,0 +1,155 @@
+// Zero-alloc binary IPC frame header codec with little-endian validation over byte slices.
+namespace web_core
+
+pub const BINARY_FRAME_HEADER_LEN: u64 = 16
+pub const BINARY_FRAME_MAGIC: u32 = 1178752834
+pub const BINARY_FRAME_VERSION: u16 = 1
+pub const BINARY_FRAME_MAX_PAYLOAD: u32 = 16777216
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct BinaryFrameHeader {
+    pub magic: u32
+    pub version: u16
+    pub flags: u16
+    pub req_id: u32
+    pub payload_len: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum BinaryFrameError {
+    TruncatedHeader
+    BadMagic
+    UnsupportedVersion
+    PayloadTooLarge
+    PayloadMismatch
+    BufferTooSmall
+}
+
+pub fn BinaryFrameHeader.new(flags: u16, req_id: u32, payload_len: u32) -> BinaryFrameHeader {
+    BinaryFrameHeader {
+        magic: BINARY_FRAME_MAGIC
+        version: BINARY_FRAME_VERSION
+        flags: flags
+        req_id: req_id
+        payload_len: payload_len
+    }
+}
+
+pub fn BinaryFrameHeader.is_valid(h: BinaryFrameHeader) -> bool {
+    h.magic == BINARY_FRAME_MAGIC && h.version == BINARY_FRAME_VERSION && h.payload_len <= BINARY_FRAME_MAX_PAYLOAD
+}
+
+priv fn read_u16_le(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8)
+}
+
+priv fn read_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1].to_u32() << 8)
+        | (bytes[at + 2].to_u32() << 16)
+        | (bytes[at + 3].to_u32() << 24)
+}
+
+priv fn parse_fields(bytes: [u8]) -> BinaryFrameHeader fails { BinaryFrameError } {
+    if bytes.len() < BINARY_FRAME_HEADER_LEN {
+        fail .TruncatedHeader
+    }
+    let magic = read_u32_le(bytes, 0)
+    if magic != BINARY_FRAME_MAGIC {
+        fail .BadMagic
+    }
+    let version = read_u16_le(bytes, 4)
+    if version != BINARY_FRAME_VERSION {
+        fail .UnsupportedVersion
+    }
+    let payload_len = read_u32_le(bytes, 12)
+    if payload_len > BINARY_FRAME_MAX_PAYLOAD {
+        fail .PayloadTooLarge
+    }
+    BinaryFrameHeader {
+        magic: magic
+        version: version
+        flags: read_u16_le(bytes, 6)
+        req_id: read_u32_le(bytes, 8)
+        payload_len: payload_len
+    }
+}
+
+pub fn BinaryFrameHeader.parse_header(bytes: [u8]) -> BinaryFrameHeader fails { BinaryFrameError } {
+    parse_fields(bytes)?
+}
+
+pub fn BinaryFrameHeader.decode(bytes: [u8]) -> BinaryFrameHeader fails { BinaryFrameError } {
+    let header = parse_fields(bytes)?
+    if bytes.len() - BINARY_FRAME_HEADER_LEN != header.payload_len.to_u64() {
+        fail .PayloadMismatch
+    }
+    header
+}
+
+pub fn BinaryFrameHeader.validate(bytes: [u8]) -> bool {
+    let header = BinaryFrameHeader.decode(bytes) ?? BinaryFrameHeader { magic: 0, version: 0, flags: 0, req_id: 0, payload_len: 0 }
+    header.is_valid()
+}
+
+pub fn BinaryFrameHeader.to_fixed(h: BinaryFrameHeader) -> [u8; 16] {
+    let out: [u8; 16] = [
+        h.magic.to_u8(),
+        (h.magic >> 8).to_u8(),
+        (h.magic >> 16).to_u8(),
+        (h.magic >> 24).to_u8(),
+        h.version.to_u8(),
+        (h.version >> 8).to_u8(),
+        h.flags.to_u8(),
+        (h.flags >> 8).to_u8(),
+        h.req_id.to_u8(),
+        (h.req_id >> 8).to_u8(),
+        (h.req_id >> 16).to_u8(),
+        (h.req_id >> 24).to_u8(),
+        h.payload_len.to_u8(),
+        (h.payload_len >> 8).to_u8(),
+        (h.payload_len >> 16).to_u8(),
+        (h.payload_len >> 24).to_u8(),
+    ]
+    out
+}
+
+pub fn BinaryFrameHeader.write_to(h: BinaryFrameHeader, mut out: [u8]) -> u64 fails { BinaryFrameError } {
+    if out.len() < BINARY_FRAME_HEADER_LEN {
+        fail .BufferTooSmall
+    }
+    let raw = h.to_fixed()
+    let i: u64 = 0
+    while i < BINARY_FRAME_HEADER_LEN {
+        out[i] = raw[i]
+        i = i + 1
+    }
+    BINARY_FRAME_HEADER_LEN
+}
+
+pub fn BinaryFrameHeader.to_vec(h: BinaryFrameHeader) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(BINARY_FRAME_HEADER_LEN)
+    h.push_to(mut out)
+    out
+}
+
+pub fn BinaryFrameHeader.push_to(h: BinaryFrameHeader, mut out: Vec<u8>) {
+    out.push_u32_le(h.magic)
+    out.push_u16_le(h.version)
+    out.push_u16_le(h.flags)
+    out.push_u32_le(h.req_id)
+    out.push_u32_le(h.payload_len)
+}
+
+pub fn encode_binary_frame(flags: u16, req_id: u32, payload: [u8]) -> Vec<u8> fails { BinaryFrameError } {
+    let n = payload.len()
+    if n > BINARY_FRAME_MAX_PAYLOAD.to_u64() {
+        fail .PayloadTooLarge
+    }
+    let header = BinaryFrameHeader.new(flags, req_id, n.to_u32())
+    let out = Vec.with_capacity<u8>(BINARY_FRAME_HEADER_LEN + n)
+    header.push_to(mut out)
+    out.push_bytes(payload)
+    out
+}

@@ -1,0 +1,1137 @@
+// Scoped process execution, external URL opening, and allowlisted safe HTTP policy.
+namespace web_shell
+
+pub const DEFAULT_MAX_ARGS: u64 = 32
+pub const DEFAULT_MAX_ARG_LEN: u64 = 4096
+pub const DEFAULT_MAX_URL_LEN: u64 = 2048
+pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 1048576
+pub const DEFAULT_MAX_REQUEST_BYTES: u64 = 1048576
+pub const DEFAULT_TIMEOUT_NS: u64 = 30000000000
+pub const MAX_PROGRAM_LEN: u64 = 4096
+pub const MAX_HEADERS: u64 = 32
+pub const MAX_RESPONSE_HEADERS: u64 = 128
+
+@derive(Copy, Eq, Show)
+pub enum TlsMode {
+    RejectUnaudited
+    OsTlsDelegation
+}
+
+@derive(Eq, Show)
+pub struct ShellPolicy {
+    pub allowed_commands: Vec<str>
+    pub max_args: u64
+    pub max_arg_len: u64
+    pub max_url_len: u64
+    pub timeout_ns: u64
+    pub url_opener: str
+}
+
+@derive(Eq, Show)
+pub struct ExecResult {
+    pub exit_code: i32
+    pub stdout: str
+    pub stderr: str
+    pub timed_out: bool
+    pub simulated: bool
+}
+
+@derive(Eq, Show)
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+pub struct HttpRequest {
+    pub method: str
+    pub url: str
+    pub headers: Vec<HttpHeader>
+    pub body: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u16
+    pub headers: Vec<HttpHeader>
+    pub body: Vec<u8>
+    pub simulated: bool
+}
+
+@derive(Eq, Show)
+pub struct HttpPolicy {
+    pub allowed_origins: Vec<str>
+    pub max_response_bytes: u64
+    pub max_request_bytes: u64
+    pub max_url_len: u64
+    pub max_headers: u64
+    pub timeout_ns: u64
+    pub tls_mode: TlsMode
+}
+
+@derive(Copy)
+priv struct ParsedUrl {
+    priv https: bool
+    priv host_start: u64
+    priv host_end: u64
+    priv authority_end: u64
+    priv path_start: u64
+    priv path_end: u64
+    priv port: u16
+}
+
+pub service ShellBridge {
+    fn exec_allowed(program: str, args: Vec<str>) -> ExecResult fails { web_core.WebError }
+    fn open_external_url(url: str) -> bool fails { web_core.WebError }
+}
+
+pub service SafeHttp {
+    fn fetch_allowed(request: HttpRequest) -> HttpResponse fails { web_core.WebError }
+}
+
+priv fn default_url_opener() -> str {
+    match std.os.target() {
+        .MacOs => "open"
+        .Windows => "rundll32.exe"
+        _ => "xdg-open"
+    }
+}
+
+pub fn ShellPolicy.new(
+    allowed_commands: Vec<str>,
+    max_args: u64,
+    max_arg_len: u64,
+) -> ShellPolicy {
+    let commands = Vec.new<str>()
+    for command in allowed_commands {
+        if is_valid_program(command) && !contains_str(commands, command) {
+            commands.push(command.clone())
+        }
+    }
+    ShellPolicy {
+        allowed_commands: commands
+        max_args: if max_args == 0 { DEFAULT_MAX_ARGS } else { max_args }
+        max_arg_len: if max_arg_len == 0 { DEFAULT_MAX_ARG_LEN } else { max_arg_len }
+        max_url_len: DEFAULT_MAX_URL_LEN
+        timeout_ns: DEFAULT_TIMEOUT_NS
+        url_opener: default_url_opener()
+    }
+}
+
+pub fn ShellPolicy.allows_program(policy: ShellPolicy, program: str) -> bool {
+    if !is_valid_program(program) {
+        return false
+    }
+    contains_str(policy.allowed_commands, program)
+}
+
+pub fn HttpPolicy.new(allowed_origins: Vec<str>, max_response_bytes: u64) -> HttpPolicy {
+    let origins = Vec.new<str>()
+    for raw in allowed_origins {
+        match normalize_origin(raw) {
+            .Some(origin) => {
+                if !contains_str(origins, origin) {
+                    origins.push(origin)
+                }
+            }
+            .None => ()
+        }
+    }
+    HttpPolicy {
+        allowed_origins: origins
+        max_response_bytes: max_response_bytes
+        max_request_bytes: DEFAULT_MAX_REQUEST_BYTES
+        max_url_len: DEFAULT_MAX_URL_LEN
+        max_headers: MAX_HEADERS
+        timeout_ns: DEFAULT_TIMEOUT_NS
+        tls_mode: .RejectUnaudited
+    }
+}
+
+pub fn HttpPolicy.with_os_tls_delegation(policy: HttpPolicy) -> HttpPolicy {
+    HttpPolicy {
+        allowed_origins: policy.allowed_origins.clone()
+        max_response_bytes: policy.max_response_bytes
+        max_request_bytes: policy.max_request_bytes
+        max_url_len: policy.max_url_len
+        max_headers: policy.max_headers
+        timeout_ns: policy.timeout_ns
+        tls_mode: .OsTlsDelegation
+    }
+}
+
+pub fn HttpPolicy.allows_origin(policy: HttpPolicy, origin: str) -> bool {
+    match normalize_origin(origin) {
+        .Some(canonical) => contains_str(policy.allowed_origins, canonical)
+        .None => false
+    }
+}
+
+pub fn HttpRequest.get(url: str) -> HttpRequest {
+    HttpRequest {
+        method: "GET"
+        url: url.clone()
+        headers: Vec.new<HttpHeader>()
+        body: Vec.new<u8>()
+    }
+}
+
+priv fn contains_str(items: Vec<str>, value: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == value {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        b + 32
+    } else {
+        b
+    }
+}
+
+priv fn starts_with_ci(s: str, prefix: str) -> bool {
+    let n = prefix.len()
+    if s.len() < n {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        if ascii_lower_byte(s.byte(i)) != ascii_lower_byte(prefix.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_program_char(b: u8) -> bool {
+    (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || (b >= 48 && b <= 57)
+        || b == 46
+        || b == 95
+        || b == 45
+        || b == 43
+        || b == 47
+}
+
+pub fn is_valid_program(program: str) -> bool {
+    let n = program.len()
+    if n == 0 || n > MAX_PROGRAM_LEN {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        if !is_program_char(program.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    let seg_start: u64 = if program.byte(0) == 47 { 1 } else { 0 }
+    if seg_start >= n {
+        return false
+    }
+    i = seg_start
+    while i <= n {
+        let at_end = i == n
+        let slash = !at_end && program.byte(i) == 47
+        if at_end || slash {
+            let seg_len = i - seg_start
+            if seg_len == 0 {
+                return false
+            }
+            if seg_len == 1 && program.byte(seg_start) == 46 {
+                return false
+            }
+            if seg_len == 2 && program.byte(seg_start) == 46 && program.byte(seg_start + 1) == 46 {
+                return false
+            }
+            if slash {
+                seg_start = i + 1
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_shell_metachar(b: u8) -> bool {
+    b == 59
+        || b == 38
+        || b == 124
+        || b == 36
+        || b == 96
+        || b == 40
+        || b == 41
+        || b == 123
+        || b == 125
+        || b == 91
+        || b == 93
+        || b == 60
+        || b == 62
+        || b == 92
+        || b == 39
+        || b == 34
+        || b == 42
+        || b == 63
+        || b == 33
+        || b == 126
+        || b == 94
+        || b == 37
+        || b == 35
+}
+
+pub fn is_safe_argument(arg: str, max_len: u64) -> bool {
+    let n = arg.len()
+    if n > max_len {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = arg.byte(i)
+        if b < 32 || b == 127 || is_shell_metachar(b) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn validate_exec(
+    policy: ShellPolicy,
+    program: str,
+    args: Vec<str>,
+) -> () fails { web_core.WebError } {
+    if program.len() == 0 {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "program must not be empty" }
+    }
+    if !is_valid_program(program) {
+        fail web_core.WebError { kind: .ProtocolRejected, detail: "program name is unsafe" }
+    }
+    if !ShellPolicy.allows_program(policy, program) {
+        fail web_core.WebError { kind: .PermissionDenied, detail: "program is not allowlisted" }
+    }
+    if args.len() > policy.max_args {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "too many arguments" }
+    }
+    for arg in args {
+        if !is_safe_argument(arg, policy.max_arg_len) {
+            fail web_core.WebError { kind: .ProtocolRejected, detail: "unsafe argument or argument too long" }
+        }
+    }
+}
+
+priv fn validate_external_url(policy: ShellPolicy, url: str) -> () fails { web_core.WebError } {
+    match parse_http_url(url, policy.max_url_len) {
+        .Some(_) => ()
+        .None => fail web_core.WebError { kind: .ProtocolRejected, detail: "invalid external URL" }
+    }
+}
+
+priv fn is_valid_host_slice(url: str, start: u64, end: u64) -> bool {
+    if end <= start {
+        return false
+    }
+    let len = end - start
+    if len > 253 {
+        return false
+    }
+    if url.byte(start) == 91 {
+        if len < 4 || url.byte(end - 1) != 93 {
+            return false
+        }
+        let i = start + 1
+        let has_colon = false
+        while i < end - 1 {
+            let b = url.byte(i)
+            let hex = (b >= 48 && b <= 57)
+                || (b >= 97 && b <= 102)
+                || (b >= 65 && b <= 70)
+            if b == 58 {
+                has_colon = true
+            } else if b != 46 && !hex {
+                return false
+            }
+            i += 1
+        }
+        return has_colon
+    }
+    if url.byte(start) == 46 || url.byte(end - 1) == 46 {
+        return false
+    }
+    let label_len: u64 = 0
+    let i = start
+    while i < end {
+        let b = url.byte(i)
+        if b == 46 {
+            if label_len == 0 || label_len > 63 {
+                return false
+            }
+            label_len = 0
+        } else {
+            let alnum = (b >= 65 && b <= 90)
+                || (b >= 97 && b <= 122)
+                || (b >= 48 && b <= 57)
+            if !alnum && b != 45 {
+                return false
+            }
+            if label_len == 0 && b == 45 {
+                return false
+            }
+            label_len += 1
+            if label_len > 63 {
+                return false
+            }
+        }
+        i += 1
+    }
+    label_len > 0
+}
+
+priv fn find_byte_range(url: str, start: u64, end: u64, target: u8) -> u64 {
+    let i = start
+    while i < end {
+        if url.byte(i) == target {
+            return i
+        }
+        i += 1
+    }
+    end
+}
+
+priv fn parse_port(url: str, start: u64, end: u64) -> Option<u16> {
+    if start >= end {
+        return .None
+    }
+    if url.byte(start) == 48 {
+        return .None
+    }
+    let value: u32 = 0
+    let i = start
+    while i < end {
+        let b = url.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+        value = value * 10 + (b - 48).to_u32()
+        if value > 65535 {
+            return .None
+        }
+        i += 1
+    }
+    .Some(value.to_u16())
+}
+
+priv fn parse_http_url(url: str, max_len: u64) -> Option<ParsedUrl> {
+    let n = url.len()
+    if n == 0 || n > max_len {
+        return .None
+    }
+    let i0: u64 = 0
+    while i0 < n {
+        let b = url.byte(i0)
+        if b <= 32 || b == 127 || b == 92 {
+            return .None
+        }
+        i0 += 1
+    }
+    let https = if starts_with_ci(url, "https://") {
+        true
+    } else if starts_with_ci(url, "http://") {
+        false
+    } else {
+        return .None
+    }
+    let auth_start: u64 = if https { 8 } else { 7 }
+    if auth_start >= n {
+        return .None
+    }
+    let slash = find_byte_range(url, auth_start, n, 47)
+    let query = find_byte_range(url, auth_start, n, 63)
+    let hash = find_byte_range(url, auth_start, n, 35)
+    let authority_end = slash
+    if query < authority_end {
+        authority_end = query
+    }
+    if hash < authority_end {
+        authority_end = hash
+    }
+    if authority_end <= auth_start {
+        return .None
+    }
+    let at = find_byte_range(url, auth_start, authority_end, 64)
+    if at < authority_end {
+        return .None
+    }
+    let host_start = auth_start
+    let host_end: u64 = 0
+    let port: u16 = 0
+    if url.byte(auth_start) == 91 {
+        let close = find_byte_range(url, auth_start + 1, authority_end, 93)
+        if close >= authority_end || close == auth_start + 1 {
+            return .None
+        }
+        host_end = close + 1
+        if host_end == authority_end {
+            port = if https { 443 } else { 80 }
+        } else {
+            if url.byte(host_end) != 58 {
+                return .None
+            }
+            port = match parse_port(url, host_end + 1, authority_end) {
+                .Some(p) => p
+                .None => return .None
+            }
+        }
+    } else {
+        let colon = find_byte_range(url, auth_start, authority_end, 58)
+        if colon < authority_end {
+            host_end = colon
+            if host_end <= host_start {
+                return .None
+            }
+            port = match parse_port(url, colon + 1, authority_end) {
+                .Some(p) => p
+                .None => return .None
+            }
+        } else {
+            host_end = authority_end
+            port = if https { 443 } else { 80 }
+        }
+    }
+    if !is_valid_host_slice(url, host_start, host_end) {
+        return .None
+    }
+    let hash = find_byte_range(url, authority_end, n, 35)
+    let path_end = if hash < n { hash } else { n }
+    .Some(ParsedUrl {
+        https: https
+        host_start: host_start
+        host_end: host_end
+        authority_end: authority_end
+        path_start: authority_end
+        path_end: path_end
+        port: port
+    })
+}
+
+priv fn canonical_origin(url: str, parsed: ParsedUrl) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    if parsed.https {
+        out.push_str("https://")
+    } else {
+        out.push_str("http://")
+    }
+    let i = parsed.host_start
+    while i < parsed.host_end {
+        out.push_byte(ascii_lower_byte(url.byte(i)))
+        i += 1
+    }
+    let default_port: u16 = if parsed.https { 443 } else { 80 }
+    if parsed.port != default_port {
+        out.push_byte(58)
+        out.push_u64(parsed.port.to_u64())
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn normalize_origin(raw: str) -> Option<str> {
+    let parsed = match parse_http_url(raw, DEFAULT_MAX_URL_LEN) {
+        .Some(p) => p
+        .None => return .None
+    }
+    if parsed.authority_end != raw.len() {
+        return .None
+    }
+    .Some(canonical_origin(raw, parsed))
+}
+
+priv fn host_is_localhost(url: str, parsed: ParsedUrl) -> bool {
+    let len = parsed.host_end - parsed.host_start
+    if len == 9 && slice_equals_ci(url, parsed.host_start, "localhost") {
+        return true
+    }
+    if len == 9 && slice_equals_ci(url, parsed.host_start, "127.0.0.1") {
+        return true
+    }
+    if len == 5 && slice_equals_ci(url, parsed.host_start, "[::1]") {
+        return true
+    }
+    false
+}
+
+priv fn slice_equals_ci(url: str, start: u64, literal: str) -> bool {
+    if start + literal.len() > url.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < literal.len() {
+        if ascii_lower_byte(url.byte(start + i)) != ascii_lower_byte(literal.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn HttpPolicy.validate_url(policy: HttpPolicy, url: str) -> () fails { web_core.WebError } {
+    let parsed = match parse_http_url(url, policy.max_url_len) {
+        .Some(p) => p
+        .None => fail web_core.WebError { kind: .InvalidPayload, detail: "invalid HTTP URL" }
+    }
+    let canonical = canonical_origin(url, parsed)
+    if !contains_str(policy.allowed_origins, canonical) {
+        fail web_core.WebError { kind: .PermissionDenied, detail: "origin is not allowlisted" }
+    }
+    if parsed.https && policy.tls_mode == .RejectUnaudited && !host_is_localhost(url, parsed) {
+        fail web_core.WebError {
+            kind: .PermissionDenied
+            detail: "non-localhost https requires OS-TLS delegation; Blood TLS is unaudited"
+        }
+    }
+}
+
+pub fn is_valid_http_method(method: str) -> bool {
+    method == "GET"
+        || method == "HEAD"
+        || method == "POST"
+        || method == "PUT"
+        || method == "PATCH"
+        || method == "DELETE"
+        || method == "OPTIONS"
+}
+
+pub fn is_valid_header_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > 256 {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = name.byte(i)
+        let alnum = (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57)
+        let punct = b == 33
+            || b == 35
+            || b == 36
+            || b == 37
+            || b == 38
+            || b == 39
+            || b == 42
+            || b == 43
+            || b == 45
+            || b == 46
+            || b == 94
+            || b == 95
+            || b == 96
+            || b == 124
+            || b == 126
+        if !alnum && !punct {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn is_valid_header_value(value: str) -> bool {
+    let n = value.len()
+    if n > 4096 {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = value.byte(i)
+        if b < 32 || b == 127 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_reserved_header_name(name: str) -> bool {
+    eq_ignore_case(name, "host")
+        || eq_ignore_case(name, "content-length")
+        || eq_ignore_case(name, "transfer-encoding")
+        || eq_ignore_case(name, "connection")
+        || eq_ignore_case(name, "upgrade")
+        || eq_ignore_case(name, "proxy-connection")
+        || eq_ignore_case(name, "te")
+        || eq_ignore_case(name, "trailer")
+}
+
+priv fn validate_headers(
+    policy: HttpPolicy,
+    headers: Vec<HttpHeader>,
+) -> () fails { web_core.WebError } {
+    if headers.len() > policy.max_headers {
+        fail web_core.WebError { kind: .ProtocolRejected, detail: "too many request headers" }
+    }
+    for header in headers {
+        if !is_valid_header_name(header.name) {
+            fail web_core.WebError { kind: .ProtocolRejected, detail: "invalid header name" }
+        }
+        if is_reserved_header_name(header.name) {
+            fail web_core.WebError { kind: .ProtocolRejected, detail: "reserved header name is managed by the client" }
+        }
+        if !is_valid_header_value(header.value) {
+            fail web_core.WebError { kind: .ProtocolRejected, detail: "invalid header value or CRLF injection" }
+        }
+    }
+}
+
+pub fn HttpPolicy.validate_request(
+    policy: HttpPolicy,
+    request: HttpRequest,
+) -> () fails { web_core.WebError } {
+    if !is_valid_http_method(request.method) {
+        fail web_core.WebError { kind: .ProtocolRejected, detail: "invalid HTTP method" }
+    }
+    HttpPolicy.validate_url(policy, request.url)?
+    if request.body.len() > policy.max_request_bytes {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "request body exceeds max size" }
+    }
+    validate_headers(policy, request.headers)?
+}
+
+pub fn HttpPolicy.check_response_size(
+    policy: HttpPolicy,
+    size: u64,
+) -> () fails { web_core.WebError } {
+    if size > policy.max_response_bytes {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "response exceeds max size" }
+    }
+}
+
+pub layer ShellBridgeStub(move policy: ShellPolicy): ShellBridge {
+    fn exec_allowed(program: str, args: Vec<str>) -> ExecResult fails { web_core.WebError } {
+        validate_exec(policy, program, args)?
+        ExecResult {
+            exit_code: 0
+            stdout: ""
+            stderr: ""
+            timed_out: false
+            simulated: true
+        }
+    }
+
+    fn open_external_url(url: str) -> bool fails { web_core.WebError } {
+        validate_external_url(policy, url)?
+        true
+    }
+}
+
+pub layer SafeHttpStub(move policy: HttpPolicy): SafeHttp {
+    fn fetch_allowed(request: HttpRequest) -> HttpResponse fails { web_core.WebError } {
+        HttpPolicy.validate_request(policy, request)?
+        HttpResponse {
+            status: 200
+            headers: Vec.new<HttpHeader>()
+            body: Vec.new<u8>()
+            simulated: true
+        }
+    }
+}
+
+pub layer ShellBridgeLive(move policy: ShellPolicy): ShellBridge needs { std.sys.Process } {
+    fn exec_allowed(program: str, args: Vec<str>) -> ExecResult fails { web_core.WebError } {
+        validate_exec(policy, program, args)?
+        let cmd = std.sys.command(program)
+        for arg in args {
+            std.sys.arg(mut cmd, arg)
+        }
+        if policy.timeout_ns > 0 {
+            std.sys.timeout(mut cmd, policy.timeout_ns)
+        }
+        let out = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            e => fail map_process_error(e)
+        }
+        ExecResult {
+            exit_code: exit_code_of(out.status)
+            stdout: out.stdout
+            stderr: out.stderr
+            timed_out: out.timed_out
+            simulated: false
+        }
+    }
+
+    fn open_external_url(url: str) -> bool fails { web_core.WebError } {
+        validate_external_url(policy, url)?
+        let opener = policy.url_opener.clone()
+        if !is_valid_program(opener) {
+            fail web_core.WebError { kind: .ProtocolRejected, detail: "configured URL opener is unsafe" }
+        }
+        let cmd = std.sys.command(opener)
+        if std.os.target() == .Windows && opener == "rundll32.exe" {
+            std.sys.arg(mut cmd, "url.dll,FileProtocolHandler")
+        }
+        std.sys.arg(mut cmd, url)
+        if policy.timeout_ns > 0 {
+            std.sys.timeout(mut cmd, policy.timeout_ns)
+        }
+        let out = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            e => fail map_process_error(e)
+        }
+        if out.timed_out {
+            fail web_core.WebError { kind: .WindowFailed, detail: "external URL opener timed out" }
+        }
+        match out.status {
+            .Code { code } => code == 0
+            .Signal { .. } => false
+            .Unknown => false
+        }
+    }
+}
+
+pub layer SafeHttpLive(move policy: HttpPolicy): SafeHttp needs { std.sys.Net, std.sys.Dns } {
+    fn fetch_allowed(request: HttpRequest) -> HttpResponse fails { web_core.WebError } {
+        HttpPolicy.validate_request(policy, request)?
+        let parsed = match parse_http_url(request.url, policy.max_url_len) {
+            .Some(p) => p
+            .None => fail web_core.WebError { kind: .InvalidPayload, detail: "invalid HTTP URL" }
+        }
+        if parsed.https {
+            fail web_core.WebError { kind: .NotImplemented, detail: "https fetch requires an OS-TLS delegation layer" }
+        }
+        let host = host_text(request.url, parsed)
+        let addr = resolve_host(host, parsed.port)?
+        let fd = connect_addr(addr, policy.timeout_ns)?
+        defer std.sys.Net.close_quiet(move fd)
+        let wire = build_request_wire(request, parsed)
+        send_all(fd, wire.view_of())?
+        let raw = read_response_raw(fd, policy.max_response_bytes)?
+        parse_response(move raw, policy.max_response_bytes)?
+    }
+}
+
+priv fn map_process_error(e: std.sys.IoError) -> web_core.WebError {
+    match e.kind {
+        .NotFound => web_core.WebError { kind: .HostUnavailable, detail: "program not found" }
+        .Denied => web_core.WebError { kind: .PermissionDenied, detail: "process permission denied" }
+        .NotPermitted => web_core.WebError { kind: .PermissionDenied, detail: "process operation not permitted" }
+        .TimedOut => web_core.WebError { kind: .WindowFailed, detail: "process timed out" }
+        .Invalid => web_core.WebError { kind: .InvalidPayload, detail: "invalid process arguments" }
+        _ => web_core.WebError { kind: .Unknown, detail: "process operation failed" }
+    }
+}
+
+priv fn exit_code_of(status: std.sys.Exit) -> i32 {
+    match status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => 0 - number.to_i32()
+        .Unknown => -1
+    }
+}
+
+priv fn host_text(url: str, parsed: ParsedUrl) -> str {
+    let start = parsed.host_start
+    let end = parsed.host_end
+    if url.byte(start) == 91 {
+        start = parsed.host_start + 1
+        end = parsed.host_end - 1
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let i = start
+    while i < end {
+        out.push_byte(ascii_lower_byte(url.byte(i)))
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn resolve_host(
+    host: str,
+    port: u16,
+) -> std.sys.SocketAddr needs { std.sys.Dns } fails { web_core.WebError } {
+    if host == "localhost" {
+        return std.sys.SocketAddr.localhost(port)
+    }
+    let addrs = try {
+        std.sys.Dns.resolve(host)?
+    } catch {
+        e => fail web_core.WebError { kind: .HostUnavailable, detail: "host resolution failed" }
+    }
+    if addrs.len() == 0 {
+        fail web_core.WebError { kind: .HostUnavailable, detail: "host resolved to no addresses" }
+    }
+    try {
+        std.sys.SocketAddr.parse_ip(addrs[0], port)?
+    } catch {
+        std.Malformed { .. } => fail web_core.WebError { kind: .InvalidPayload, detail: "resolved address is malformed" }
+    }
+}
+
+priv fn connect_addr(
+    addr: std.sys.SocketAddr,
+    timeout_ns: u64,
+) -> std.os.Fd needs { std.sys.Net } fails { web_core.WebError } {
+    let timeout: Option<std.os.Timespec> = if timeout_ns > 0 {
+        .Some(std.os.Timespec {
+            sec: (timeout_ns / 1000000000).to_i64()
+            nsec: (timeout_ns % 1000000000).to_i64()
+        })
+    } else {
+        .None
+    }
+    try {
+        std.sys.Net.connect(addr, timeout)?
+    } catch {
+        e => fail map_net_error(e)
+    }
+}
+
+priv fn send_all(
+    fd: std.os.Fd,
+    bytes: [u8],
+) -> () needs { std.sys.Net } fails { web_core.WebError } {
+    try {
+        std.sys.Net.send(fd, bytes)?
+    } catch {
+        e => fail map_net_error(e)
+    }
+}
+
+priv fn read_response_raw(
+    fd: std.os.Fd,
+    max_bytes: u64,
+) -> std.bytes.Bytes needs { std.sys.Net } fails { web_core.WebError } {
+    let raw = std.bytes.Bytes.new()
+    let limit = if max_bytes == std.u64.MAX { max_bytes } else { max_bytes + 1 }
+    while true {
+        let remaining = limit - raw.len()
+        if remaining == 0 {
+            fail web_core.WebError { kind: .InvalidPayload, detail: "response exceeds max size" }
+        }
+        let got = try {
+            std.sys.Net.recv_upto(fd, mut raw, remaining)?
+        } catch {
+            e => fail map_net_error(e)
+        }
+        if got == 0 {
+            break
+        }
+        if raw.len() > max_bytes {
+            fail web_core.WebError { kind: .InvalidPayload, detail: "response exceeds max size" }
+        }
+    }
+    raw
+}
+
+priv fn map_net_error(e: std.sys.IoError) -> web_core.WebError {
+    match e.kind {
+        .Denied => web_core.WebError { kind: .PermissionDenied, detail: "network permission denied" }
+        .NotPermitted => web_core.WebError { kind: .PermissionDenied, detail: "network operation not permitted" }
+        .TimedOut => web_core.WebError { kind: .HostUnavailable, detail: "network operation timed out" }
+        .Invalid => web_core.WebError { kind: .InvalidPayload, detail: "invalid network request" }
+        .BrokenPipe => web_core.WebError { kind: .ProtocolRejected, detail: "connection closed by peer" }
+        .NotFound => web_core.WebError { kind: .HostUnavailable, detail: "network host not found" }
+        _ => web_core.WebError { kind: .HostUnavailable, detail: "network operation failed" }
+    }
+}
+
+priv fn push_url_range(mut out: std.bytes.Bytes, url: str, start: u64, end: u64) {
+    let i = start
+    while i < end {
+        out.push_byte(url.byte(i))
+        i += 1
+    }
+}
+
+priv fn build_request_wire(request: HttpRequest, parsed: ParsedUrl) -> std.bytes.Bytes {
+    let wire = std.bytes.Bytes.with_capacity(256 + request.body.len())
+    wire.push_str(request.method)
+    wire.push_byte(32)
+    let path_start = parsed.path_start
+    let path_end = parsed.path_end
+    if path_start >= path_end || request.url.byte(path_start) == 63 {
+        wire.push_byte(47)
+        if path_start < path_end {
+            push_url_range(mut wire, request.url, path_start, path_end)
+        }
+    } else {
+        push_url_range(mut wire, request.url, path_start, path_end)
+    }
+    wire.push_str(" HTTP/1.1\r\nHost: ")
+    let i = parsed.host_start
+    while i < parsed.host_end {
+        wire.push_byte(ascii_lower_byte(request.url.byte(i)))
+        i += 1
+    }
+    let default_port: u16 = if parsed.https { 443 } else { 80 }
+    if parsed.port != default_port {
+        wire.push_byte(58)
+        wire.push_u64(parsed.port.to_u64())
+    }
+    wire.push_str("\r\n")
+    for header in request.headers {
+        wire.push_str(header.name)
+        wire.push_str(": ")
+        wire.push_str(header.value)
+        wire.push_str("\r\n")
+    }
+    wire.push_str("Connection: close\r\n")
+    if request.body.len() > 0 {
+        wire.push_str("Content-Length: ")
+        wire.push_u64(request.body.len())
+        wire.push_str("\r\n")
+    }
+    wire.push_str("\r\n")
+    if request.body.len() > 0 {
+        wire.push_bytes(request.body.view_of())
+    }
+    wire
+}
+
+priv fn find_crlf(data: Vec<u8>, start: u64, end: u64) -> u64 {
+    let i = start
+    while i + 1 < end {
+        if data[i] == 13 && data[i + 1] == 10 {
+            return i
+        }
+        i += 1
+    }
+    end
+}
+
+priv fn find_header_end(data: Vec<u8>) -> u64 {
+    let n = data.len()
+    let i: u64 = 0
+    while i + 3 < n {
+        if data[i] == 13 && data[i + 1] == 10 && data[i + 2] == 13 && data[i + 3] == 10 {
+            return i
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn copied_str(data: Vec<u8>, start: u64, end: u64) -> str {
+    let tmp = Vec.with_capacity<u8>(end - start)
+    let i = start
+    while i < end {
+        tmp.push(data[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(tmp.view_of())
+}
+
+priv fn parse_response(
+    move raw: std.bytes.Bytes,
+    max_bytes: u64,
+) -> HttpResponse fails { web_core.WebError } {
+    let data = std.bytes.Bytes.into_vec(move raw)
+    if data.len() > max_bytes {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "response exceeds max size" }
+    }
+    let n = data.len()
+    let header_end = find_header_end(data)
+    if header_end >= n {
+        fail web_core.WebError { kind: .ProtocolRejected, detail: "response is missing a header terminator" }
+    }
+    let line_end = find_crlf(data, 0, header_end)
+    if line_end == header_end || line_end < 12 {
+        fail web_core.WebError { kind: .ProtocolRejected, detail: "response status line is malformed" }
+    }
+    if data[0] != 72 || data[1] != 84 || data[2] != 84 || data[3] != 80 || data[4] != 47 || data[5] != 49 || data[6] != 46 {
+        fail web_core.WebError { kind: .ProtocolRejected, detail: "response is not HTTP/1.x" }
+    }
+    let space = find_byte_vec(data, 7, line_end, 32)
+    if space >= line_end || space + 4 > line_end {
+        fail web_core.WebError { kind: .ProtocolRejected, detail: "response status code is malformed" }
+    }
+    let code_start = space + 1
+    let status: u32 = 0
+    let si: u64 = 0
+    while si < 3 {
+        let b = data[code_start + si]
+        if b < 48 || b > 57 {
+            fail web_core.WebError { kind: .ProtocolRejected, detail: "response status code is malformed" }
+        }
+        status = status * 10 + (b - 48).to_u32()
+        si += 1
+    }
+    if status < 100 || status > 599 {
+        fail web_core.WebError { kind: .ProtocolRejected, detail: "response status code is out of range" }
+    }
+    let headers = Vec.new<HttpHeader>()
+    let pos = line_end + 2
+    while pos < header_end {
+        let next = find_crlf(data, pos, header_end)
+        if next >= header_end {
+            fail web_core.WebError { kind: .ProtocolRejected, detail: "response header line is malformed" }
+        }
+        if headers.len() >= MAX_RESPONSE_HEADERS {
+            fail web_core.WebError { kind: .ProtocolRejected, detail: "too many response headers" }
+        }
+        let colon = find_byte_vec(data, pos, next, 58)
+        if colon <= pos || colon >= next {
+            fail web_core.WebError { kind: .ProtocolRejected, detail: "response header line is malformed" }
+        }
+        let name = copied_str(data, pos, colon)
+        if !is_valid_header_name(name) {
+            fail web_core.WebError { kind: .ProtocolRejected, detail: "response header name is invalid" }
+        }
+        let vstart: u64 = colon + 1
+        let vend: u64 = next
+        while vstart < vend && (data[vstart] == 32 || data[vstart] == 9) {
+            vstart += 1
+        }
+        while vend > vstart && (data[vend - 1] == 32 || data[vend - 1] == 9) {
+            vend -= 1
+        }
+        let value = copied_str(data, vstart, vend)
+        if !is_valid_header_value(value) {
+            fail web_core.WebError { kind: .ProtocolRejected, detail: "response header value is invalid" }
+        }
+        headers.push(HttpHeader { name: name, value: value })
+        pos = next + 2
+    }
+    let body = Vec.with_capacity<u8>(n - (header_end + 4))
+    let bi = header_end + 4
+    while bi < n {
+        body.push(data[bi])
+        bi += 1
+    }
+    HttpResponse {
+        status: status.to_u16()
+        headers: headers
+        body: body
+        simulated: false
+    }
+}
+
+priv fn find_byte_vec(data: Vec<u8>, start: u64, end: u64, target: u8) -> u64 {
+    let i = start
+    while i < end {
+        if data[i] == target {
+            return i
+        }
+        i += 1
+    }
+    end
+}

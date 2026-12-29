@@ -1,0 +1,414 @@
+// Headless tests for Linux .deb/AppImage and Windows WiX/NSIS bundle generation.
+namespace cli
+
+test "linux bundle validation accepts Debian names and versions" {
+    assert is_valid_debian_package_name("bloody-demo")
+    assert is_valid_debian_package_name("a1")
+    assert is_valid_debian_package_name("demo+lib.1-2")
+    assert !is_valid_debian_package_name("")
+    assert !is_valid_debian_package_name("a")
+    assert !is_valid_debian_package_name("Demo")
+    assert !is_valid_debian_package_name("-demo")
+    assert !is_valid_debian_package_name("demo_app")
+    assert !is_valid_debian_package_name("demo name")
+    assert !is_valid_debian_package_name("demo\nnext")
+    assert is_valid_debian_version("1.0.0")
+    assert is_valid_debian_version("1:2.3.4-1")
+    assert is_valid_debian_version("0.1.0+git1-1")
+    assert is_valid_debian_version("1.0~rc1")
+    assert !is_valid_debian_version("")
+    assert !is_valid_debian_version("v1.0.0")
+    assert !is_valid_debian_version("1.0.0\n")
+    assert !is_valid_debian_version("1:abc")
+    assert !is_valid_debian_version("1.0.0-")
+    assert !is_valid_debian_version("1.0 0")
+}
+
+test "linux bundle config validation reports invalid fields" {
+    let base = linux_bundle_config(LinuxBundleInput {
+        package_name: "demo-app"
+        app_name: "Demo App"
+        version: "1.2.3"
+        arch: "amd64"
+        maintainer: "Demo Team <team@example.com>"
+        description: "Demo web runtime"
+        binary_path: "build/demo"
+    })
+    validate_linux_bundle_config(base)?
+    let bad_name = linux_bundle_config(LinuxBundleInput {
+        package_name: "Bad_App"
+        app_name: "Demo App"
+        version: "1.2.3"
+        arch: "amd64"
+        maintainer: "Team"
+        description: "Demo"
+        binary_path: "build/demo"
+    })
+    let name_rejected = try {
+        validate_linux_bundle_config(bad_name)?
+        false
+    } catch {
+        err => err.kind == .InvalidPackageName
+    }
+    assert name_rejected
+    let bad_version = linux_bundle_config(LinuxBundleInput {
+        package_name: "demo-app"
+        app_name: "Demo App"
+        version: "v1.2.3"
+        arch: "amd64"
+        maintainer: "Team"
+        description: "Demo"
+        binary_path: "build/demo"
+    })
+    let version_rejected = try {
+        validate_linux_bundle_config(bad_version)?
+        false
+    } catch {
+        err => err.kind == .InvalidVersion
+    }
+    assert version_rejected
+    let bad_arch = linux_bundle_config(LinuxBundleInput {
+        package_name: "demo-app"
+        app_name: "Demo App"
+        version: "1.2.3"
+        arch: "AMD64"
+        maintainer: "Team"
+        description: "Demo"
+        binary_path: "build/demo"
+    })
+    let arch_rejected = try {
+        validate_linux_bundle_config(bad_arch)?
+        false
+    } catch {
+        err => err.kind == .InvalidArchitecture
+    }
+    assert arch_rejected
+    let bad_path = linux_bundle_config(LinuxBundleInput {
+        package_name: "demo-app"
+        app_name: "Demo App"
+        version: "1.2.3"
+        arch: "amd64"
+        maintainer: "Team"
+        description: "Demo"
+        binary_path: "../bin/demo"
+    })
+    let path_rejected = try {
+        validate_linux_bundle_config(bad_path)?
+        false
+    } catch {
+        err => err.kind == .InvalidPath
+    }
+    assert path_rejected
+    let bad_app = linux_bundle_config(LinuxBundleInput {
+        package_name: "demo-app"
+        app_name: "Bad\nApp"
+        version: "1.2.3"
+        arch: "amd64"
+        maintainer: "Team"
+        description: "Demo"
+        binary_path: "build/demo"
+    })
+    let app_rejected = try {
+        validate_linux_bundle_config(bad_app)?
+        false
+    } catch {
+        err => err.kind == .InvalidAppName
+    }
+    assert app_rejected
+}
+
+test "debian control and desktop entry generators render validated metadata" {
+    let config = linux_bundle_config(LinuxBundleInput {
+        package_name: "bloody-demo"
+        app_name: "Bloody Demo"
+        version: "1.2.3"
+        arch: "amd64"
+        maintainer: "Bloody Team <team@example.com>"
+        description: "Cross-platform webview runtime"
+        binary_path: "build/demo"
+    })
+    config.homepage = "https://example.com"
+    let control = render_debian_control(config)?
+    assert control.contains("Package: bloody-demo\n")
+    assert control.contains("Version: 1.2.3\n")
+    assert control.contains("Section: web\n")
+    assert control.contains("Priority: optional\n")
+    assert control.contains("Architecture: amd64\n")
+    assert control.contains("Maintainer: Bloody Team <team@example.com>\n")
+    assert control.contains("Homepage: https://example.com\n")
+    assert control.contains("Depends: libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-0, libgtk-3-0\n")
+    assert control.contains("Description: Cross-platform webview runtime\n")
+    let desktop = render_desktop_entry(config)?
+    assert desktop.starts_with("[Desktop Entry]\n")
+    assert desktop.contains("Type=Application\n")
+    assert desktop.contains("Name=Bloody Demo\n")
+    assert desktop.contains("Comment=Cross-platform webview runtime\n")
+    assert desktop.contains("Exec=demo\n")
+    assert desktop.contains("Icon=bloody-demo\n")
+    assert desktop.contains("Terminal=false\n")
+    assert desktop.contains("Categories=Network;WebBrowser;\n")
+    let escaped = linux_bundle_config(LinuxBundleInput {
+        package_name: "bloody-demo"
+        app_name: "Demo\\App"
+        version: "1.2.3"
+        arch: "amd64"
+        maintainer: "Team"
+        description: "Demo"
+        binary_path: "build/demo"
+    })
+    let escaped_desktop = render_desktop_entry(escaped)?
+    assert escaped_desktop.contains("Name=Demo\\\\App\n")
+}
+
+test "debian and appimage layouts stage files through MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("build")?
+        std.sys.Fs.write("build/demo", std.bytes.of_str("BIN"))?
+        std.sys.Fs.make_dir_all("art")?
+        std.sys.Fs.write("art/icon.png", std.bytes.of_str("PNG"))?
+        let config = linux_bundle_config(LinuxBundleInput {
+            package_name: "bloody-demo"
+            app_name: "Bloody Demo"
+            version: "1.2.3"
+            arch: "amd64"
+            maintainer: "Bloody Team"
+            description: "Web runtime"
+            binary_path: "build/demo"
+        })
+        config.icon_path = "art/icon.png"
+        let deb = stage_debian_package(config, "out/deb")?
+        assert deb.root == "out/deb"
+        assert deb.control_path == "out/deb/DEBIAN/control"
+        assert deb.binary_path == "out/deb/usr/bin/demo"
+        assert deb.desktop_path == "out/deb/usr/share/applications/bloody-demo.desktop"
+        assert deb.icon_path == "out/deb/usr/share/icons/hicolor/256x256/apps/bloody-demo.png"
+        let control_text = std.sys.Fs.read_text(deb.control_path)?
+        assert control_text.contains("Package: bloody-demo\n")
+        let deb_binary = std.sys.Fs.read_text(deb.binary_path)?
+        assert deb_binary == "BIN"
+        let deb_desktop = std.sys.Fs.read_text(deb.desktop_path)?
+        assert deb_desktop.contains("Exec=demo\n")
+        let deb_icon = std.sys.Fs.read_text(deb.icon_path)?
+        assert deb_icon == "PNG"
+        let appdir = build_appimage_appdir(config, "out/AppDir")?
+        assert appdir.root == "out/AppDir"
+        assert appdir.apprun_path == "out/AppDir/AppRun"
+        assert appdir.binary_path == "out/AppDir/usr/bin/demo"
+        assert appdir.desktop_path == "out/AppDir/bloody-demo.desktop"
+        assert appdir.share_desktop_path == "out/AppDir/usr/share/applications/bloody-demo.desktop"
+        assert appdir.icon_path == "out/AppDir/bloody-demo.png"
+        let apprun = std.sys.Fs.read_text(appdir.apprun_path)?
+        assert apprun == "#!/bin/sh\nHERE=\"$$(dirname \"$$(readlink -f \"$$0\")\")\"\nexec \"$$HERE/usr/bin/demo\" \"$$@\"\n"
+        let root_desktop = std.sys.Fs.read_text(appdir.desktop_path)?
+        let share_desktop = std.sys.Fs.read_text(appdir.share_desktop_path)?
+        assert root_desktop == share_desktop
+        assert root_desktop.contains("Name=Bloody Demo\n")
+        let appdir_binary = std.sys.Fs.read_text(appdir.binary_path)?
+        assert appdir_binary == "BIN"
+        let appdir_icon = std.sys.Fs.read_text(appdir.icon_path)?
+        assert appdir_icon == "PNG"
+        assert std.sys.Fs.exists("out/deb/DEBIAN/control")?
+        assert std.sys.Fs.exists("out/AppDir/usr/share/applications/bloody-demo.desktop")?
+    }
+}
+
+test "linux command plans build deterministic argv arrays" {
+    let deb = dpkg_deb_plan("out/deb", "dist/bloody-demo.deb")
+    assert deb.program == "dpkg-deb"
+    assert deb.args.len() == 4
+    assert deb.args[0] == "--build"
+    assert deb.args[1] == "--root-owner-group"
+    assert deb.args[2] == "out/deb"
+    assert deb.args[3] == "dist/bloody-demo.deb"
+    let appimage = appimagetool_plan("out/AppDir", "dist/bloody-demo.AppImage")
+    assert appimage.program == "appimagetool"
+    assert appimage.args.len() == 3
+    assert appimage.args[0] == "--no-appstream"
+    assert appimage.args[1] == "out/AppDir"
+    assert appimage.args[2] == "dist/bloody-demo.AppImage"
+}
+
+test "windows bundle validation accepts products versions and GUIDs" {
+    assert is_valid_windows_product_name("Bloody Demo")
+    assert is_valid_windows_product_name("A & B")
+    assert !is_valid_windows_product_name("")
+    assert !is_valid_windows_product_name("   ")
+    assert !is_valid_windows_product_name("Bad\nName")
+    assert is_valid_windows_version("1.2.3")
+    assert is_valid_windows_version("1.2.3.4")
+    assert is_valid_windows_version("0.0.0")
+    assert !is_valid_windows_version("")
+    assert !is_valid_windows_version("1.2")
+    assert !is_valid_windows_version("1.2.3.4.5")
+    assert !is_valid_windows_version("1.2.x")
+    assert !is_valid_windows_version("65536.1.1")
+    assert is_valid_windows_guid("12345678-1234-1234-1234-1234567890ab")
+    assert is_valid_windows_guid("{12345678-1234-1234-1234-1234567890AB}")
+    assert !is_valid_windows_guid("00000000-0000-0000-0000-000000000000")
+    assert !is_valid_windows_guid("12345678-1234-1234-1234-1234567890ag")
+    assert !is_valid_windows_guid("123456781234123412341234567890ab")
+    assert !is_valid_windows_guid("{12345678-1234-1234-1234-1234567890ab")
+    let base = windows_bundle_config(WindowsBundleInput {
+        product_name: "Bloody Demo"
+        manufacturer: "Bloody Inc"
+        version: "1.2.3"
+        upgrade_code: "{12345678-1234-1234-1234-1234567890ab}"
+        binary_path: "build/demo.exe"
+    })
+    validate_windows_bundle_config(base)?
+    assert base.binary_name == "demo.exe"
+    assert base.install_dir == "Bloody Demo"
+}
+
+test "windows bundle validation reports invalid fields" {
+    let bad_version = windows_bundle_config(WindowsBundleInput {
+        product_name: "Bloody Demo"
+        manufacturer: "Bloody Inc"
+        version: "1.2"
+        upgrade_code: "{12345678-1234-1234-1234-1234567890ab}"
+        binary_path: "build/demo.exe"
+    })
+    let version_rejected = try {
+        validate_windows_bundle_config(bad_version)?
+        false
+    } catch {
+        err => err.kind == .InvalidVersion
+    }
+    assert version_rejected
+    let bad_guid = windows_bundle_config(WindowsBundleInput {
+        product_name: "Bloody Demo"
+        manufacturer: "Bloody Inc"
+        version: "1.2.3"
+        upgrade_code: "00000000-0000-0000-0000-000000000000"
+        binary_path: "build/demo.exe"
+    })
+    let guid_rejected = try {
+        validate_windows_bundle_config(bad_guid)?
+        false
+    } catch {
+        err => err.kind == .InvalidGuid
+    }
+    assert guid_rejected
+    let bad_product = windows_bundle_config(WindowsBundleInput {
+        product_name: "Bad\nProduct"
+        manufacturer: "Bloody Inc"
+        version: "1.2.3"
+        upgrade_code: "{12345678-1234-1234-1234-1234567890ab}"
+        binary_path: "build/demo.exe"
+    })
+    let product_rejected = try {
+        validate_windows_bundle_config(bad_product)?
+        false
+    } catch {
+        err => err.kind == .InvalidProductName
+    }
+    assert product_rejected
+    let base = windows_bundle_config(WindowsBundleInput {
+        product_name: "Bloody Demo"
+        manufacturer: "Bloody Inc"
+        version: "1.2.3"
+        upgrade_code: "{12345678-1234-1234-1234-1234567890ab}"
+        binary_path: "build/demo.exe"
+    })
+    base.install_dir = "Bad/Dir"
+    let dir_rejected = try {
+        validate_windows_bundle_config(base)?
+        false
+    } catch {
+        err => err.kind == .InvalidInstallDir
+    }
+    assert dir_rejected
+    let bad_path = windows_bundle_config(WindowsBundleInput {
+        product_name: "Bloody Demo"
+        manufacturer: "Bloody Inc"
+        version: "1.2.3"
+        upgrade_code: "{12345678-1234-1234-1234-1234567890ab}"
+        binary_path: "../demo.exe"
+    })
+    let path_rejected = try {
+        validate_windows_bundle_config(bad_path)?
+        false
+    } catch {
+        err => err.kind == .InvalidPath
+    }
+    assert path_rejected
+}
+
+test "windows escaping protects XML entities and NSIS language syntax" {
+    assert xml_escape("A & B <x> \"q\" 's'") == "A &amp; B &lt;x&gt; &quot;q&quot; &apos;s&apos;"
+    assert xml_escape("plain") == "plain"
+    assert nsis_escape("$$INSTDIR") == "$$$$INSTDIR"
+    assert nsis_escape("a\"b") == r#"a$\"b"#
+    assert nsis_escape("line\nnext\tend") == r#"line$\nnext$\tend"#
+    assert nsis_escape("$$ \" \r\n\t") == r#"$$ $\" $\r$\n$\t"#
+}
+
+test "wix and nsis manifests escape product metadata and paths" {
+    let config = windows_bundle_config(WindowsBundleInput {
+        product_name: "Bloody & <Web>"
+        manufacturer: "Acme & Co"
+        version: "1.2.3"
+        upgrade_code: "12345678-1234-1234-1234-1234567890ab"
+        binary_path: "build/app.exe"
+    })
+    config.description = "Fast & safe \"runtime\""
+    let wix = render_wix_manifest(config)?
+    assert wix.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    assert wix.contains("<Wix xmlns=\"http://schemas.microsoft.com/wix/2006/wi\">")
+    assert wix.contains("Name=\"Bloody &amp; &lt;Web&gt;\"")
+    assert wix.contains("Manufacturer=\"Acme &amp; Co\"")
+    assert wix.contains("Version=\"1.2.3\"")
+    assert wix.contains("UpgradeCode=\"{12345678-1234-1234-1234-1234567890ab}\"")
+    assert wix.contains("Description=\"Fast &amp; safe &quot;runtime&quot;\"")
+    assert wix.contains("Source=\"build/app.exe\"")
+    assert !wix.contains("<Web>")
+    let nsis = render_nsis_installer(config)?
+    assert nsis.starts_with("Unicode true\n")
+    assert nsis.contains("Name \"Bloody & <Web>\"\n")
+    assert nsis.contains("InstallDir \"$$PROGRAMFILES64\\Bloody & _Web_\"\n")
+    assert nsis.contains("VIProductVersion \"1.2.3.0\"\n")
+    assert nsis.contains("VIAddVersionKey \"CompanyName\" \"Acme & Co\"\n")
+    assert nsis.contains("File \"build\\app.exe\"\n")
+    let special = windows_bundle_config(WindowsBundleInput {
+        product_name: "App $$Name \"Quoted\""
+        manufacturer: "Maker $$Inc"
+        version: "2.3.4"
+        upgrade_code: "{87654321-4321-4321-4321-ba0987654321}"
+        binary_path: "dist/app.exe"
+    })
+    special.description = "Costs $$5"
+    let special_nsis = render_nsis_installer(special)?
+    assert special_nsis.contains("Name \"App $$$$Name ")
+    assert special_nsis.contains("VIAddVersionKey \"CompanyName\" \"Maker $$$$Inc\"\n")
+    assert special_nsis.contains("VIAddVersionKey \"FileDescription\" \"Costs $$$$5\"\n")
+}
+
+test "windows bundle layout writes payload manifest and installer script through MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("build")?
+        std.sys.Fs.write("build/demo.exe", std.bytes.of_str("EXE"))?
+        let config = windows_bundle_config(WindowsBundleInput {
+            product_name: "Bloody Demo"
+            manufacturer: "Bloody Inc"
+            version: "2.3.4"
+            upgrade_code: "{12345678-1234-1234-1234-1234567890ab}"
+            binary_path: "build/demo.exe"
+        })
+        let layout = build_windows_bundle_layout(config, "out/win")?
+        assert layout.root == "out/win"
+        assert layout.wix_path == "out/win/installer.wxs"
+        assert layout.nsis_path == "out/win/installer.nsi"
+        assert layout.payload_path == "out/win/payload/demo.exe"
+        let payload = std.sys.Fs.read_text(layout.payload_path)?
+        assert payload == "EXE"
+        let wix = std.sys.Fs.read_text(layout.wix_path)?
+        assert wix.contains("Name=\"Bloody Demo\"")
+        assert wix.contains("Version=\"2.3.4\"")
+        assert wix.contains("Source=\"payload/demo.exe\"")
+        let nsis = std.sys.Fs.read_text(layout.nsis_path)?
+        assert nsis.contains("File \"payload\\demo.exe\"\n")
+        assert nsis.contains("InstallDir \"$$PROGRAMFILES64\\Bloody Demo\"\n")
+        assert std.sys.Fs.exists("out/win/installer.wxs")?
+        assert std.sys.Fs.exists("out/win/installer.nsi")?
+    }
+}

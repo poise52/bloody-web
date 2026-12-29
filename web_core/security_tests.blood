@@ -1,0 +1,264 @@
+// Headless tests for origin policy, command ACL, path scope globs, and zero-alloc hot checks.
+namespace web_core
+
+@budget(max_heap_allocs: 0)
+priv fn origin_hot(
+    policy: OriginPolicy,
+    prod_a: str,
+    prod_b: str,
+    dev_a: str,
+    dev_b: str,
+    bad_prod: str,
+    bad_dev: str,
+) -> bool {
+    policy.allows(prod_a)
+        && policy.allows(prod_b)
+        && !policy.allows(bad_prod)
+        && policy.allows(dev_a)
+        && policy.allows(dev_b)
+        && !policy.allows(bad_dev)
+        && !policy.allows("http://127.0.0.1:05173")
+        && !policy.allows("http://127.0.0.1:5173/")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn acl_hot(
+    acl: CommandAcl,
+    policy: OriginPolicy,
+    allowed_cmd: str,
+    denied_cmd: str,
+    good_origin: str,
+    bad_origin: str,
+) -> bool {
+    acl.allows(1, allowed_cmd, true)
+        && !acl.allows(1, denied_cmd, true)
+        && !acl.allows(2, allowed_cmd, true)
+        && !acl.allows(1, allowed_cmd, false)
+        && acl.authorize(policy, 1, good_origin, allowed_cmd, true)
+        && !acl.authorize(policy, 1, bad_origin, allowed_cmd, true)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn path_hot(
+    scope: PathScope,
+    good_path: str,
+    wrong_ext: str,
+    traversal: str,
+    nested: str,
+    deep_good: str,
+    deep_bad: str,
+) -> bool {
+    scope.allows(good_path)
+        && !scope.allows(wrong_ext)
+        && !scope.allows(traversal)
+        && !scope.allows(nested)
+        && path_matches_scope("/tmp/**", deep_good)
+        && !path_matches_scope("/tmp/**", deep_bad)
+        && is_safe_scope_path(good_path)
+        && !is_safe_scope_path(traversal)
+        && is_valid_scope_glob("/assets/*.js")
+        && !is_valid_scope_glob("/assets/**b")
+}
+
+test "OriginPolicy default allowlist is exact" {
+    let policy = OriginPolicy.default()
+    assert policy.allows("bloody://localhost")
+    assert policy.allows("https://bloody.localhost")
+    assert !policy.allows("")
+    assert !policy.allows("bloody://localhost.evil")
+    assert !policy.allows("https://bloody.localhost.evil")
+    assert !policy.allows("bloody://localhost/")
+    assert !policy.allows("http://bloody.localhost")
+    assert !policy.allows("https://bloody.localhost:443")
+    assert !policy.allows("bloody://localhost:80")
+    assert !policy.allows("https://evil.example")
+    assert !policy.allows("http://127.0.0.1:5173")
+}
+
+test "OriginPolicy dev origin requires configured port and loopback host" {
+    let base = OriginPolicy.default()
+    let dev = base.with_dev_port(5173)
+    assert dev.allows("bloody://localhost")
+    assert dev.allows("https://bloody.localhost")
+    assert dev.allows("http://127.0.0.1:5173")
+    assert dev.allows("http://localhost:5173")
+    assert !dev.allows("http://127.0.0.1:5174")
+    assert !dev.allows("http://localhost:5174")
+    assert !dev.allows("http://127.0.0.1:05173")
+    assert !dev.allows("http://127.0.0.1:51730")
+    assert !dev.allows("http://127.0.0.1:5173/")
+    assert !dev.allows("http://127.0.0.1.evil:5173")
+    assert !dev.allows("http://localhost.evil:5173")
+    assert !dev.allows("https://127.0.0.1:5173")
+    assert !dev.allows("http://127.0.0.1")
+    assert !dev.allows("http://127.0.0.1:")
+    assert !dev.allows("http://127.0.0.1:+5173")
+    assert !dev.allows("http://127.0.0.1:65536")
+    assert !base.allows("http://127.0.0.1:5173")
+    let disabled = dev.with_dev_port(0)
+    assert !disabled.allows("http://127.0.0.1:5173")
+    assert disabled.allows("bloody://localhost")
+}
+
+test "CommandAcl enforces window command and main-frame restrictions" {
+    let acl = CommandAcl.new(1)
+    assert acl.window_id() == 1
+    assert acl.is_main_frame_only()
+    assert acl.allow("fs.read")
+    assert !acl.allow("fs.read")
+    assert !acl.allow("")
+    assert !acl.allow("bad command")
+    assert !acl.allow("wild*card")
+    assert acl.allow("sys.ping")
+    assert acl.allows_command("fs.read")
+    assert acl.allows_command("sys.ping")
+    assert !acl.allows_command("fs.write")
+    assert acl.allows(1, "fs.read", true)
+    assert acl.allows(1, "sys.ping", true)
+    assert !acl.allows(1, "fs.write", true)
+    assert !acl.allows(2, "fs.read", true)
+    assert !acl.allows(0, "fs.read", true)
+    assert !acl.allows(1, "fs.read", false)
+    acl.set_main_frame_only(false)
+    assert !acl.is_main_frame_only()
+    assert acl.allows(1, "fs.read", false)
+    assert !acl.allows(1, "fs.write", false)
+    let zero = CommandAcl.new(0)
+    assert zero.allow("ping")
+    assert !zero.allows(0, "ping", true)
+    assert !zero.allows(1, "ping", true)
+}
+
+test "CommandAcl authorize combines origin window command and frame guards" {
+    let policy = OriginPolicy.default()
+    let acl = CommandAcl.new(7)
+    assert acl.allow("fs.read")
+    assert acl.authorize(policy, 7, "bloody://localhost", "fs.read", true)
+    assert acl.authorize(policy, 7, "https://bloody.localhost", "fs.read", true)
+    assert !acl.authorize(policy, 7, "https://evil.example", "fs.read", true)
+    assert !acl.authorize(policy, 7, "https://bloody.localhost.evil", "fs.read", true)
+    assert !acl.authorize(policy, 8, "bloody://localhost", "fs.read", true)
+    assert !acl.authorize(policy, 7, "bloody://localhost", "fs.write", true)
+    assert !acl.authorize(policy, 7, "bloody://localhost", "fs.read", false)
+}
+
+test "PathScope rejects traversal and invalid glob patterns" {
+    let rejected_a = try {
+        let _ = PathScope.new("../assets/*")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert rejected_a
+    let rejected_b = try {
+        let _ = PathScope.new("/assets/../*")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert rejected_b
+    let rejected_c = try {
+        let _ = PathScope.new("/assets/**b")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert rejected_c
+    let rejected_d = try {
+        let _ = PathScope.new("/assets//*.js")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert rejected_d
+}
+
+test "PathScope validates safe paths and glob semantics" {
+    assert is_safe_scope_path("/")
+    assert is_safe_scope_path("/assets/app.js")
+    assert !is_safe_scope_path("")
+    assert !is_safe_scope_path("assets/app.js")
+    assert !is_safe_scope_path("/assets/../etc/passwd")
+    assert !is_safe_scope_path("/assets/./app.js")
+    assert !is_safe_scope_path("/assets//app.js")
+    assert !is_safe_scope_path("/assets/")
+    assert !is_safe_scope_path("/assets\\app.js")
+    assert is_valid_scope_glob("/")
+    assert is_valid_scope_glob("/assets/*.js")
+    assert is_valid_scope_glob("/tmp/**")
+    assert is_valid_scope_glob("/**/*.js")
+    assert !is_valid_scope_glob("assets/*.js")
+    assert !is_valid_scope_glob("/assets/../*")
+    assert !is_valid_scope_glob("/assets/***")
+    assert !is_valid_scope_glob("/assets/**a")
+    let assets = PathScope.new("/assets/*.js")?
+    assert assets.allows("/assets/app.js")
+    assert assets.allows("/assets/x.y.js")
+    assert !assets.allows("/assets/app.css")
+    assert !assets.allows("/assets/sub/app.js")
+    assert !assets.allows("/assets/../app.js")
+    assert !assets.allows("/assets/./app.js")
+    assert !assets.allows("/assets/app.js/")
+    let tmp = PathScope.new("/tmp/**")?
+    assert tmp.allows("/tmp")
+    assert tmp.allows("/tmp/a")
+    assert tmp.allows("/tmp/a/b.txt")
+    assert !tmp.allows("/tmp/../etc/passwd")
+    assert !tmp.allows("/other/a")
+    let scripts = PathScope.new("/**/*.js")?
+    assert scripts.allows("/app.js")
+    assert scripts.allows("/deep/path/app.js")
+    assert !scripts.allows("/deep/path/app.css")
+    assert !scripts.allows("/")
+    let root = PathScope.new("/")?
+    assert root.allows("/")
+    assert !root.allows("/a")
+    let multi = PathScope.new("/**/a/**/b")?
+    assert multi.allows("/a/b")
+    assert multi.allows("/x/a/b")
+    assert multi.allows("/x/a/y/z/b")
+    assert !multi.allows("/x/a/y/z/c")
+    assert !multi.allows("/x/y/z/b")
+    let starzero = PathScope.new("/assets/prefix*")?
+    assert starzero.allows("/assets/prefix")
+    assert starzero.allows("/assets/prefix.min.js")
+    assert !starzero.allows("/assets/pre")
+    assert path_matches_scope("/*", "/a")
+    assert !path_matches_scope("/*", "/")
+    assert !path_matches_scope("/*", "/a/b")
+    assert !path_matches_scope("/../*", "/a")
+    assert !path_matches_scope("/*", "/a/../b")
+}
+
+test "Security hot paths allocate zero heap memory" {
+    let policy = OriginPolicy.default().with_dev_port(5173)
+    assert origin_hot(
+        policy,
+        "bloody://localhost",
+        "https://bloody.localhost",
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+        "https://bloody.localhost.evil.example.org",
+        "http://127.0.0.1:5174.evil.example.org",
+    )
+    let acl = CommandAcl.new(1)
+    assert acl.allow("plugin.filesystem.read.document")
+    assert acl_hot(
+        acl,
+        policy,
+        "plugin.filesystem.read.document",
+        "plugin.filesystem.write.document",
+        "bloody://localhost",
+        "https://evil.example/path/with/extra/segments",
+    )
+    let scope = PathScope.new("/assets/*.js")?
+    assert path_hot(
+        scope,
+        "/assets/app.bundle.js",
+        "/assets/app.bundle.css",
+        "/assets/../secret.bundle.js",
+        "/assets/deep/nested/app.bundle.js",
+        "/tmp/deep/nested/data.bin",
+        "/tmp/../etc/passwd",
+    )
+}

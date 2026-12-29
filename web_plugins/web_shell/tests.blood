@@ -1,0 +1,357 @@
+// Headless tests for shell and HTTP allowlists, injection guards, TLS policy, and stubs.
+namespace web_shell
+
+priv fn one_arg(value: str) -> Vec<str> {
+    let args = Vec.new<str>()
+    args.push(value.clone())
+    args
+}
+
+priv fn two_args(a: str, b: str) -> Vec<str> {
+    let args = Vec.new<str>()
+    args.push(a.clone())
+    args.push(b.clone())
+    args
+}
+
+test "ShellPolicy validates programs and argument bounds" {
+    let allowed: Vec<str> = ["git", "/usr/bin/printf", "echo"]
+    let policy = ShellPolicy.new(allowed, 2, 8)
+    assert policy.allows_program("git")
+    assert policy.allows_program("/usr/bin/printf")
+    assert policy.allows_program("echo")
+    assert !policy.allows_program("rm")
+    assert !policy.allows_program("")
+    assert !policy.allows_program("../bin/sh")
+    assert !policy.allows_program("/usr/bin/../bin/sh")
+    assert !policy.allows_program("./git")
+    assert !policy.allows_program("git;rm")
+    assert !policy.allows_program("git\x00")
+    assert is_valid_program("git")
+    assert is_valid_program("/usr/bin/printf")
+    assert !is_valid_program("/")
+    assert !is_valid_program("a/../b")
+    assert !is_valid_program("a//b")
+    assert !is_valid_program("a\\b")
+    assert is_safe_argument("--flag=value", 32)
+    assert is_safe_argument("/tmp/a.txt", 32)
+    assert !is_safe_argument("hello;rm", 32)
+    assert !is_safe_argument("$(id)", 32)
+    assert !is_safe_argument("bad\x00arg", 32)
+    assert !is_safe_argument("line\nbreak", 32)
+    assert !is_safe_argument("ok", 1)
+}
+
+test "ShellBridgeStub enforces allowlist and rejects command injection" {
+    let allowed: Vec<str> = ["echo", "git"]
+    let policy = ShellPolicy.new(allowed, 2, 16)
+    provide { ShellBridgeStub(policy) } {
+        let ok_args = one_arg("hello")
+        let ok = ShellBridge.exec_allowed("echo", ok_args)?
+        assert ok.simulated
+        assert ok.exit_code == 0
+        assert !ok.timed_out
+        assert ok.stdout == ""
+        let denied = try {
+            let args = two_args("-rf", "/")
+            let _ = ShellBridge.exec_allowed("rm", args)?
+            false
+        } catch {
+            err => err.kind == .PermissionDenied
+        }
+        assert denied
+        let injection_arg = try {
+            let args = one_arg("hi;rm")
+            let _ = ShellBridge.exec_allowed("echo", args)?
+            false
+        } catch {
+            err => err.kind == .ProtocolRejected
+        }
+        assert injection_arg
+        let injection_program = try {
+            let args = Vec.new<str>()
+            let _ = ShellBridge.exec_allowed("echo;id", args)?
+            false
+        } catch {
+            err => err.kind == .ProtocolRejected
+        }
+        assert injection_program
+        let empty_program = try {
+            let args = Vec.new<str>()
+            let _ = ShellBridge.exec_allowed("", args)?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert empty_program
+        let traversal = try {
+            let args = Vec.new<str>()
+            let _ = ShellBridge.exec_allowed("../bin/sh", args)?
+            false
+        } catch {
+            err => err.kind == .ProtocolRejected
+        }
+        assert traversal
+        let too_many = try {
+            let args = Vec.new<str>()
+            args.push("a")
+            args.push("b")
+            args.push("c")
+            let _ = ShellBridge.exec_allowed("echo", args)?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert too_many
+        let too_long = try {
+            let args = one_arg("01234567890123456")
+            let _ = ShellBridge.exec_allowed("echo", args)?
+            false
+        } catch {
+            err => err.kind == .ProtocolRejected
+        }
+        assert too_long
+        let nul_arg = try {
+            let args = one_arg("bad\x00arg")
+            let _ = ShellBridge.exec_allowed("echo", args)?
+            false
+        } catch {
+            err => err.kind == .ProtocolRejected
+        }
+        assert nul_arg
+    }
+}
+
+test "ShellBridgeStub validates external URLs" {
+    let allowed: Vec<str> = ["echo"]
+    let policy = ShellPolicy.new(allowed, 2, 16)
+    provide { ShellBridgeStub(policy) } {
+        assert ShellBridge.open_external_url("https://example.com/docs")?
+        assert ShellBridge.open_external_url("http://localhost:8080/path?q=1")?
+        let js = try {
+            let _ = ShellBridge.open_external_url("javascript:alert(1)")?
+            false
+        } catch {
+            err => err.kind == .ProtocolRejected
+        }
+        assert js
+        let file = try {
+            let _ = ShellBridge.open_external_url("file:///etc/passwd")?
+            false
+        } catch {
+            err => err.kind == .ProtocolRejected
+        }
+        assert file
+        let crlf = try {
+            let _ = ShellBridge.open_external_url("https://example.com/\r\nHost: evil")?
+            false
+        } catch {
+            err => err.kind == .ProtocolRejected
+        }
+        assert crlf
+        let userinfo = try {
+            let _ = ShellBridge.open_external_url("https://user@example.com/")?
+            false
+        } catch {
+            err => err.kind == .ProtocolRejected
+        }
+        assert userinfo
+    }
+}
+
+test "HttpPolicy enforces allowlisted origins and TLS guard" {
+    let origins: Vec<str> = ["https://api.example.com", "http://127.0.0.1:8080", "https://localhost:8443"]
+    let policy = HttpPolicy.new(origins, 64)
+    assert HttpPolicy.allows_origin(policy, "https://api.example.com")
+    assert HttpPolicy.allows_origin(policy, "HTTPS://API.EXAMPLE.COM")
+    assert HttpPolicy.allows_origin(policy, "http://127.0.0.1:8080")
+    assert !HttpPolicy.allows_origin(policy, "https://api.example.com/")
+    assert !HttpPolicy.allows_origin(policy, "https://evil.example.com")
+    assert !HttpPolicy.allows_origin(policy, "https://api.example.com.evil.com")
+    assert !HttpPolicy.allows_origin(policy, "https://user@api.example.com")
+    assert policy.allowed_origins.len() == 3
+    let plain_req = HttpRequest.get("http://127.0.0.1:8080/health")
+    HttpPolicy.validate_request(policy, plain_req)?
+    let tls_req = HttpRequest.get("https://api.example.com/v1")
+    let blocked = try {
+        HttpPolicy.validate_request(policy, tls_req)?
+        false
+    } catch {
+        err => err.kind == .PermissionDenied
+    }
+    assert blocked
+    HttpPolicy.validate_url(policy, "https://localhost:8443/x")?
+    let delegated = HttpPolicy.with_os_tls_delegation(policy)
+    assert delegated.tls_mode == .OsTlsDelegation
+    HttpPolicy.validate_request(delegated, tls_req)?
+    let missing = try {
+        HttpPolicy.validate_url(delegated, "https://evil.example.com/")?
+        false
+    } catch {
+        err => err.kind == .PermissionDenied
+    }
+    assert missing
+    let default_port_origin: Vec<str> = ["https://api.example.com:443"]
+    let normalized = HttpPolicy.new(default_port_origin, 64)
+    assert HttpPolicy.allows_origin(normalized, "https://api.example.com")
+    let too_big = try {
+        HttpPolicy.check_response_size(policy, 65)?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert too_big
+    HttpPolicy.check_response_size(policy, 64)?
+}
+
+test "HttpPolicy rejects CRLF and reserved header injection" {
+    let origins: Vec<str> = ["https://api.example.com", "http://127.0.0.1:8080"]
+    let policy = HttpPolicy.new(origins, 64)
+    let bad_headers = Vec.new<HttpHeader>()
+    bad_headers.push(HttpHeader { name: "X-Test", value: "ok\r\nInjected: yes" })
+    let crlf_value = HttpRequest {
+        method: "GET"
+        url: "http://127.0.0.1:8080/"
+        headers: bad_headers
+        body: Vec.new<u8>()
+    }
+    let rejected_value = try {
+        HttpPolicy.validate_request(policy, crlf_value)?
+        false
+    } catch {
+        err => err.kind == .ProtocolRejected
+    }
+    assert rejected_value
+    let bad_names = Vec.new<HttpHeader>()
+    bad_names.push(HttpHeader { name: "X-Test\r\nEvil", value: "1" })
+    let crlf_name = HttpRequest {
+        method: "GET"
+        url: "http://127.0.0.1:8080/"
+        headers: bad_names
+        body: Vec.new<u8>()
+    }
+    let rejected_name = try {
+        HttpPolicy.validate_request(policy, crlf_name)?
+        false
+    } catch {
+        err => err.kind == .ProtocolRejected
+    }
+    assert rejected_name
+    let reserved_headers = Vec.new<HttpHeader>()
+    reserved_headers.push(HttpHeader { name: "Host", value: "evil.example" })
+    let reserved = HttpRequest {
+        method: "GET"
+        url: "http://127.0.0.1:8080/"
+        headers: reserved_headers
+        body: Vec.new<u8>()
+    }
+    let rejected_reserved = try {
+        HttpPolicy.validate_request(policy, reserved)?
+        false
+    } catch {
+        err => err.kind == .ProtocolRejected
+    }
+    assert rejected_reserved
+    let empty_headers = Vec.new<HttpHeader>()
+    let bad_method = HttpRequest {
+        method: "GET\r\nX: y"
+        url: "http://127.0.0.1:8080/"
+        headers: empty_headers
+        body: Vec.new<u8>()
+    }
+    let rejected_method = try {
+        HttpPolicy.validate_request(policy, bad_method)?
+        false
+    } catch {
+        err => err.kind == .ProtocolRejected
+    }
+    assert rejected_method
+    let h2 = Vec.new<HttpHeader>()
+    let bad_url = HttpRequest {
+        method: "GET"
+        url: "http://127.0.0.1:8080/\r\nHost: evil"
+        headers: h2
+        body: Vec.new<u8>()
+    }
+    let rejected_url = try {
+        HttpPolicy.validate_request(policy, bad_url)?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert rejected_url
+    assert is_valid_header_name("X-Trace-Id")
+    assert !is_valid_header_name("Bad Header")
+    assert !is_valid_header_name("X-Test\r\nEvil")
+    assert is_valid_header_value("plain value")
+    assert !is_valid_header_value("a\rb")
+    assert !is_valid_header_value("a\nb")
+    assert !is_valid_header_value("a\x00b")
+    assert is_valid_http_method("POST")
+    assert !is_valid_http_method("post")
+    assert !is_valid_http_method("GET\r\nX: y")
+}
+
+test "SafeHttpStub enforces request policy headlessly" {
+    let origins: Vec<str> = ["http://127.0.0.1:8080"]
+    let policy = HttpPolicy.new(origins, 16)
+    policy.max_request_bytes = 4
+    provide { SafeHttpStub(policy) } {
+        let headers = Vec.new<HttpHeader>()
+        headers.push(HttpHeader { name: "X-Test", value: "ok" })
+        let req = HttpRequest {
+            method: "GET"
+            url: "http://127.0.0.1:8080/health"
+            headers: headers
+            body: Vec.new<u8>()
+        }
+        let resp = SafeHttp.fetch_allowed(req)?
+        assert resp.simulated
+        assert resp.status == 200
+        assert resp.body.len() == 0
+        let denied = try {
+            let req2 = HttpRequest.get("https://evil.example.com/")
+            let _ = SafeHttp.fetch_allowed(req2)?
+            false
+        } catch {
+            err => err.kind == .PermissionDenied
+        }
+        assert denied
+        let oversized = try {
+            let body = Vec.new<u8>()
+            body.push_bytes(b"12345")
+            let hdrs = Vec.new<HttpHeader>()
+            let req3 = HttpRequest {
+                method: "POST"
+                url: "http://127.0.0.1:8080/upload"
+                headers: hdrs
+                body: body
+            }
+            let _ = SafeHttp.fetch_allowed(req3)?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert oversized
+    }
+}
+
+test "ShellBridgeLive delegates allowlisted command to Process" {
+    let allowed: Vec<str> = ["echo"]
+    let policy = ShellPolicy.new(allowed, 2, 32)
+    provide { std.sys.Process.Test, ShellBridgeLive(policy) } {
+        let args = one_arg("hello")
+        let out = ShellBridge.exec_allowed("echo", args)?
+        assert !out.simulated
+        assert out.exit_code == 0
+        assert !out.timed_out
+        let denied = try {
+            let args2 = one_arg("hello")
+            let _ = ShellBridge.exec_allowed("sh", args2)?
+            false
+        } catch {
+            err => err.kind == .PermissionDenied
+        }
+        assert denied
+    }
+}

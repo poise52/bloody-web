@@ -1,0 +1,122 @@
+// Headless tests for ScopedFs policy, pure stub, live layer, and escape guards.
+namespace web_fs
+
+@budget(max_heap_allocs: 0)
+priv fn check_root_boundaries() -> bool {
+    path_in_root("/sandbox/file", "/sandbox") && path_in_root("/sandbox", "/sandbox") && !path_in_root("/sandbox2/file", "/sandbox") && !path_in_root("/etc/passwd", "/sandbox")
+}
+
+test "path_in_root matches segment boundaries with zero heap allocations" {
+    assert check_root_boundaries()
+}
+
+test "canonicalize_path normalizes segments and rejects unsafe paths" {
+    assert canonicalize_path("/sandbox/a/./b//c")? == "/sandbox/a/b/c"
+    assert canonicalize_path("/")? == "/"
+    assert canonicalize_path("/sandbox/")? == "/sandbox"
+    let dotdot = try { let _ = canonicalize_path("/sandbox/../secret")?; false } catch { err => err.kind == .PermissionDenied }
+    assert dotdot
+    let nested = try { let _ = canonicalize_path("/sandbox/a/../b")?; false } catch { err => err.kind == .PermissionDenied }
+    assert nested
+    let nul = try { let _ = canonicalize_path("/sandbox/a\x00b")?; false } catch { err => err.kind == .PermissionDenied }
+    assert nul
+    let backslash = try { let _ = canonicalize_path("/sandbox\\secret")?; false } catch { err => err.kind == .PermissionDenied }
+    assert backslash
+    let relative = try { let _ = canonicalize_path("sandbox/file")?; false } catch { err => err.kind == .InvalidPayload }
+    assert relative
+}
+
+test "policy roots enforce segment-aware prefix matching" {
+    let policy = ScopedFsPolicy.single("/sandbox", 32)
+    assert ScopedFsPolicy.contains(policy, "/sandbox/file")
+    assert ScopedFsPolicy.contains(policy, "/sandbox")
+    assert !ScopedFsPolicy.contains(policy, "/sandbox2/file")
+    assert !ScopedFsPolicy.contains(policy, "/etc/passwd")
+    assert !ScopedFsPolicy.contains(policy, "/")
+    let roots: Vec<str> = ["/sandbox", "/data/"]
+    let multi = ScopedFsPolicy.new(roots, 8)
+    assert multi.allowed_roots.len() == 2
+    assert ScopedFsPolicy.contains(multi, "/data/file.txt")
+}
+
+test "ScopedFsStub reads writes lists and removes inside root" {
+    let policy = ScopedFsPolicy.single("/sandbox", 64)
+    provide { ScopedFsStub(policy) } {
+        assert !ScopedFs.exists("/sandbox/note.txt")?
+        ScopedFs.write("/sandbox/note.txt", b"hello")?
+        assert ScopedFs.exists("/sandbox/note.txt")?
+        assert ScopedFs.read_text("/sandbox/note.txt")? == "hello"
+        let data = ScopedFs.read("/sandbox/note.txt")?
+        assert data.len() == 5 && data[0] == 'h'
+        ScopedFs.write("/sandbox/./note.txt", b"bye")?
+        assert ScopedFs.read_text("/sandbox/note.txt")? == "bye"
+        ScopedFs.write("/sandbox/sub/item.txt", b"x")?
+        let entries = ScopedFs.list("/sandbox")?
+        assert entries.len() == 2
+        ScopedFs.remove("/sandbox/note.txt")?
+        assert !ScopedFs.exists("/sandbox/note.txt")?
+        let missing = try { ScopedFs.read("/sandbox/note.txt")?; false } catch { err => err.kind == .InvalidPayload }
+        assert missing
+    }
+}
+
+test "ScopedFsStub rejects traversal and escape paths" {
+    let policy = ScopedFsPolicy.single("/sandbox", 64)
+    provide { ScopedFsStub(policy) } {
+        ScopedFs.write("/sandbox/ok.txt", b"ok")?
+        let dotdot = try { ScopedFs.read("/sandbox/../secret")?; false } catch { err => err.kind == .PermissionDenied }
+        assert dotdot
+        let outside = try { ScopedFs.write("/etc/passwd", b"bad")?; false } catch { err => err.kind == .PermissionDenied }
+        assert outside
+        let prefix = try { ScopedFs.read("/sandbox2/ok.txt")?; false } catch { err => err.kind == .PermissionDenied }
+        assert prefix
+        let backslash = try { ScopedFs.read("/sandbox\\ok.txt")?; false } catch { err => err.kind == .PermissionDenied }
+        assert backslash
+        let nul = try { ScopedFs.read("/sandbox/ok\x00.txt")?; false } catch { err => err.kind == .PermissionDenied }
+        assert nul
+        assert ScopedFs.read_text("/sandbox/ok.txt")? == "ok"
+    }
+}
+
+test "ScopedFsStub rejects reads above max size" {
+    let policy = ScopedFsPolicy.single("/sandbox", 4)
+    provide { ScopedFsStub(policy) } {
+        ScopedFs.write("/sandbox/big.bin", b"12345")?
+        let rejected = try { ScopedFs.read("/sandbox/big.bin")?; false } catch { err => err.kind == .InvalidPayload }
+        assert rejected
+        let text_rejected = try { ScopedFs.read_text("/sandbox/big.bin")?; false } catch { err => err.kind == .InvalidPayload }
+        assert text_rejected
+        ScopedFs.write("/sandbox/small.bin", b"1234")?
+        assert ScopedFs.read("/sandbox/small.bin")?.len() == 4
+        assert ScopedFs.read_text("/sandbox/small.bin")? == "1234"
+    }
+}
+
+test "ScopedFsLive enforces scope and size with MemFs" {
+    let policy = ScopedFsPolicy.single("/sandbox", 8)
+    provide { std.sys.MemFs, ScopedFsLive(policy) } {
+        std.sys.Fs.make_dir_all("/sandbox")?
+        ScopedFs.write("/sandbox/a.txt", b"live")?
+        assert ScopedFs.exists("/sandbox/a.txt")?
+        assert ScopedFs.read_text("/sandbox/a.txt")? == "live"
+        let rejected = try { ScopedFs.read("/sandbox/../secret")?; false } catch { err => err.kind == .PermissionDenied }
+        assert rejected
+        let outside = try { ScopedFs.write("/outside.txt", b"nope")?; false } catch { err => err.kind == .PermissionDenied }
+        assert outside
+        ScopedFs.write("/sandbox/big.txt", b"0123456789")?
+        let oversize = try { ScopedFs.read("/sandbox/big.txt")?; false } catch { err => err.kind == .InvalidPayload }
+        assert oversize
+    }
+}
+
+test "ScopedFsLive rejects symlink escapes with MemFs" {
+    let policy = ScopedFsPolicy.single("/inside", 16)
+    provide { std.sys.MemFs, ScopedFsLive(policy) } {
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.write("/outside/secret.txt", b"secret")?
+        std.sys.Fs.make_dir_all("/inside")?
+        std.sys.Fs.symlink("/outside/secret.txt", "/inside/link.txt")?
+        let escaped = try { ScopedFs.read("/inside/link.txt")?; false } catch { err => err.kind == .PermissionDenied }
+        assert escaped
+    }
+}

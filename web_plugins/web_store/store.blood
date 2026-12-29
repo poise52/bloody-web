@@ -1,0 +1,475 @@
+// Key-value store contract, validation rules, and pure stub plus scoped Fs live layers.
+namespace web_store
+
+pub const MAX_KEY_BYTES: u64 = 256
+pub const MAX_VALUE_BYTES: u64 = 1048576
+
+@derive(Copy, Eq, Show)
+pub enum StoreErrorKind {
+    InvalidKey
+    KeyTooLarge
+    ValueTooLarge
+    InvalidRoot
+    NotFound
+    IoFailed
+}
+
+@derive(Eq, Show)
+pub struct StoreError {
+    pub kind: StoreErrorKind
+    pub detail: str
+}
+
+pub fn validate_key(key: str) -> () fails { StoreError } {
+    let n = key.len()
+    if n == 0 {
+        fail StoreError { kind: .InvalidKey, detail: "key must not be empty" }
+    }
+    if n > MAX_KEY_BYTES {
+        fail StoreError { kind: .KeyTooLarge, detail: "key exceeds maximum size" }
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = key.byte(i)
+        if b == 0 {
+            fail StoreError { kind: .InvalidKey, detail: "key contains a NUL byte" }
+        }
+        if b == 47 || b == 92 {
+            fail StoreError { kind: .InvalidKey, detail: "key contains a path separator" }
+        }
+        i += 1
+    }
+}
+
+pub fn validate_value(value: [u8]) -> () fails { StoreError } {
+    if value.len() > MAX_VALUE_BYTES {
+        fail StoreError { kind: .ValueTooLarge, detail: "value exceeds maximum size" }
+    }
+}
+
+pub service KeyValueStore {
+    fn get(key: str) -> Vec<u8> fails { StoreError }
+    fn set(key: str, value: [u8]) fails { StoreError }
+    fn delete(key: str) fails { StoreError }
+    fn list_keys() -> Vec<str> fails { StoreError }
+    fn clear() fails { StoreError }
+}
+
+pub layer KeyValueStoreLive(move root: str): KeyValueStore needs { std.sys.Fs } {
+    fn get(key: str) -> Vec<u8> fails { StoreError } {
+        live_get(root, key)?
+    }
+
+    fn set(key: str, value: [u8]) fails { StoreError } {
+        live_set(root, key, value)?
+    }
+
+    fn delete(key: str) fails { StoreError } {
+        live_delete(root, key)?
+    }
+
+    fn list_keys() -> Vec<str> fails { StoreError } {
+        live_list_keys(root)?
+    }
+
+    fn clear() fails { StoreError } {
+        live_clear(root)?
+    }
+}
+
+priv struct StubEntry {
+    priv key: str
+    priv value: Vec<u8>
+}
+
+priv struct StubStore {
+    priv entries: Vec<StubEntry>
+}
+
+pub layer KeyValueStoreStub: KeyValueStore {
+    let entries: std.sync.Shared<std.sync.Mutex<StubStore>> =
+        std.sync.Shared.new_mutex<StubStore>(StubStore { entries: Vec.new<StubEntry>() })
+
+    fn get(key: str) -> Vec<u8> fails { StoreError } {
+        stub_get(entries, key)?
+    }
+
+    fn set(key: str, value: [u8]) fails { StoreError } {
+        stub_set(entries, key, value)?
+    }
+
+    fn delete(key: str) fails { StoreError } {
+        stub_delete(entries, key)?
+    }
+
+    fn list_keys() -> Vec<str> {
+        stub_list_keys(entries)
+    }
+
+    fn clear() {
+        stub_clear(entries)
+    }
+}
+
+priv fn map_io_error(e: std.sys.IoError) -> StoreError {
+    match e.kind {
+        .NotFound => StoreError { kind: .NotFound, detail: "key not found" }
+        .Denied => StoreError { kind: .IoFailed, detail: "filesystem permission denied" }
+        .NotPermitted => StoreError { kind: .IoFailed, detail: "filesystem operation not permitted" }
+        .Invalid => StoreError { kind: .IoFailed, detail: "invalid store path" }
+        .IsDir => StoreError { kind: .IoFailed, detail: "key path is a directory" }
+        .NotDir => StoreError { kind: .IoFailed, detail: "store path component is not a directory" }
+        _ => StoreError { kind: .IoFailed, detail: "store operation failed" }
+    }
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10 {
+        48 + n
+    } else {
+        87 + n
+    }
+}
+
+priv fn hex_nibble(c: u8) -> Option<u8> {
+    if c >= 48 && c <= 57 {
+        return .Some(c - 48)
+    }
+    if c >= 97 && c <= 102 {
+        return .Some(c - 87)
+    }
+    if c >= 65 && c <= 70 {
+        return .Some(c - 55)
+    }
+    .None
+}
+
+priv fn hex_encode_text(text: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n * 2)
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        out.push_byte(hex_digit(b >> 4))
+        out.push_byte(hex_digit(b & 15))
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn hex_decode_text(hex: str) -> Option<str> {
+    let n = hex.len()
+    if n == 0 || (n & 1) != 0 {
+        return .None
+    }
+    let out = Vec.with_capacity<u8>(n / 2)
+    let i: u64 = 0
+    while i < n {
+        let hi: u8 = match hex_nibble(hex.byte(i)) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let lo: u8 = match hex_nibble(hex.byte(i + 1)) {
+            .Some(v) => v
+            .None => return .None
+        }
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    let decoded: Result<str, std.Malformed> = try std.bytes.to_str(out.view_of())
+    match decoded {
+        .Ok(text) => .Some(text)
+        .Err(_) => .None
+    }
+}
+
+priv fn normalize_root(raw: str) -> str fails { StoreError } {
+    let n = raw.len()
+    if n == 0 || raw.byte(0) != 47 {
+        fail StoreError { kind: .InvalidRoot, detail: "store root must be an absolute path" }
+    }
+    let k: u64 = 0
+    while k < n {
+        let b = raw.byte(k)
+        if b == 0 || b == 92 {
+            fail StoreError { kind: .InvalidRoot, detail: "store root contains an unsafe byte" }
+        }
+        k += 1
+    }
+    let out = std.bytes.Bytes.new()
+    let start: u64 = 1
+    let i: u64 = 1
+    while i <= n {
+        let b: u8 = if i == n { 47 } else { raw.byte(i) }
+        if b == 47 {
+            let seg_len = i - start
+            if seg_len == 2 && raw.byte(start) == 46 && raw.byte(start + 1) == 46 {
+                fail StoreError { kind: .InvalidRoot, detail: "store root traversal segment rejected" }
+            }
+            if seg_len > 0 && !(seg_len == 1 && raw.byte(start) == 46) {
+                out.push_byte(47)
+                out.push_str_range(raw, start, seg_len)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if out.len() == 0 {
+        fail StoreError { kind: .InvalidRoot, detail: "store root must be a dedicated directory" }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn join_root(root: str, name: str) -> str {
+    if root == "/" {
+        "/$name"
+    } else {
+        "$root/$name"
+    }
+}
+
+priv fn key_path(root: str, key: str) -> str {
+    let encoded = hex_encode_text(key)
+    join_root(root, "$encoded.kv")
+}
+
+priv fn decode_key_file(name: str) -> Option<str> {
+    let n = name.len()
+    if n <= 3 || !name.ends_with(".kv") {
+        return .None
+    }
+    let stem = name[0..n - 3]
+    hex_decode_text(stem)
+}
+
+priv fn stub_find(store: StubStore, key: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < store.entries.len() {
+        if store.entries[i].key == key {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn stub_store_get(store: StubStore, key: str) -> Vec<u8> fails { StoreError } {
+    let idx = match stub_find(store, key) {
+        .Some(i) => i
+        .None => fail StoreError { kind: .NotFound, detail: "key not found" }
+    }
+    let out = Vec.with_capacity<u8>(store.entries[idx].value.len())
+    out.push_bytes(store.entries[idx].value.view_of())
+    out
+}
+
+priv fn stub_store_set(mut store: StubStore, key: str, value: [u8]) -> () {
+    let data = Vec.with_capacity<u8>(value.len())
+    data.push_bytes(value)
+    match stub_find(store, key) {
+        .Some(i) => {
+            store.entries[i].value = data
+        }
+        .None => {
+            store.entries.push(StubEntry { key: key.clone(), value: data })
+        }
+    }
+}
+
+priv fn stub_store_delete(mut store: StubStore, key: str) -> () fails { StoreError } {
+    let idx = match stub_find(store, key) {
+        .Some(i) => i
+        .None => fail StoreError { kind: .NotFound, detail: "key not found" }
+    }
+    try {
+        let _ = store.entries.remove(idx)?
+    } catch {
+        std.NotFound { .. } => fail StoreError { kind: .NotFound, detail: "key not found" }
+    }
+}
+
+priv fn stub_store_list(store: StubStore) -> Vec<str> {
+    let out = Vec.new<str>()
+    for entry in store.entries {
+        out.push(entry.key.clone())
+    }
+    out.sort()
+    out
+}
+
+priv fn stub_get(
+    shared: std.sync.Shared<std.sync.Mutex<StubStore>>,
+    key: str,
+) -> Vec<u8> fails { StoreError } {
+    validate_key(key)?
+    let got: Result<Vec<u8>, StoreError> = Result<Vec<u8>, StoreError>.Ok(Vec.new<u8>())
+    std.sync.Shared.with_mutex<StubStore, ()>(shared, |mut store: StubStore| {
+        got = try {
+            Result<Vec<u8>, StoreError>.Ok(stub_store_get(store, key)?)
+        } catch {
+            e => Result<Vec<u8>, StoreError>.Err(e)
+        }
+    })
+    match got {
+        .Ok(data) => data
+        .Err(err) => fail err
+    }
+}
+
+priv fn stub_set(
+    shared: std.sync.Shared<std.sync.Mutex<StubStore>>,
+    key: str,
+    value: [u8],
+) -> () fails { StoreError } {
+    validate_key(key)?
+    validate_value(value)?
+    std.sync.Shared.with_mutex<StubStore, ()>(shared, |mut store: StubStore| {
+        stub_store_set(mut store, key, value)
+    })
+}
+
+priv fn stub_delete(
+    shared: std.sync.Shared<std.sync.Mutex<StubStore>>,
+    key: str,
+) -> () fails { StoreError } {
+    validate_key(key)?
+    let got: Result<(), StoreError> = Result<(), StoreError>.Ok(())
+    std.sync.Shared.with_mutex<StubStore, ()>(shared, |mut store: StubStore| {
+        got = try {
+            stub_store_delete(mut store, key)?
+            Result<(), StoreError>.Ok(())
+        } catch {
+            e => Result<(), StoreError>.Err(e)
+        }
+    })
+    match got {
+        .Ok(_) => ()
+        .Err(err) => fail err
+    }
+}
+
+priv fn stub_list_keys(
+    shared: std.sync.Shared<std.sync.Mutex<StubStore>>,
+) -> Vec<str> {
+    let got: Vec<str> = Vec.new<str>()
+    std.sync.Shared.with_mutex<StubStore, ()>(shared, |mut store: StubStore| {
+        got = stub_store_list(store)
+    })
+    got
+}
+
+priv fn stub_clear(shared: std.sync.Shared<std.sync.Mutex<StubStore>>) -> () {
+    std.sync.Shared.with_mutex<StubStore, ()>(shared, |mut store: StubStore| {
+        store.entries.clear()
+    })
+}
+
+priv fn live_get(root: str, key: str) -> Vec<u8> needs { std.sys.Fs } fails { StoreError } {
+    validate_key(key)?
+    let base = normalize_root(root)?
+    let path = key_path(base, key)
+    let st = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail StoreError { kind: .NotFound, detail: "key not found" }
+        e => fail map_io_error(e)
+    }
+    if st.kind != .File {
+        fail StoreError { kind: .IoFailed, detail: "key path is not a regular file" }
+    }
+    if st.len > MAX_VALUE_BYTES {
+        fail StoreError { kind: .ValueTooLarge, detail: "stored value exceeds maximum size" }
+    }
+    let data = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+    if data.len() > MAX_VALUE_BYTES {
+        fail StoreError { kind: .ValueTooLarge, detail: "stored value exceeds maximum size" }
+    }
+    data
+}
+
+priv fn live_set(root: str, key: str, value: [u8]) -> () needs { std.sys.Fs } fails { StoreError } {
+    validate_key(key)?
+    validate_value(value)?
+    let base = normalize_root(root)?
+    let path = key_path(base, key)
+    try {
+        std.sys.Fs.make_dir_all(base)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+    try {
+        std.sys.Fs.write_atomic(path, value)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+}
+
+priv fn live_delete(root: str, key: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    validate_key(key)?
+    let base = normalize_root(root)?
+    let path = key_path(base, key)
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+}
+
+priv fn live_list_keys(root: str) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
+    let base = normalize_root(root)?
+    let present = try {
+        std.sys.Fs.exists(base)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+    if !present {
+        return Vec.new<str>()
+    }
+    let entries = try {
+        std.sys.Fs.list(base)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+    let keys = Vec.new<str>()
+    for entry in entries {
+        if entry.kind == .File {
+            match decode_key_file(entry.name) {
+                .Some(key) => keys.push(key)
+                .None => ()
+            }
+        }
+    }
+    keys.sort()
+    keys
+}
+
+priv fn live_clear(root: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    let base = normalize_root(root)?
+    let present = try {
+        std.sys.Fs.exists(base)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+    if !present {
+        return
+    }
+    let entries = try {
+        std.sys.Fs.list(base)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+    for entry in entries {
+        if entry.kind == .File && entry.name.ends_with(".kv") {
+            let path = join_root(base, entry.name)
+            try {
+                std.sys.Fs.remove(path)?
+            } catch {
+                e => fail map_io_error(e)
+            }
+        }
+    }
+}

@@ -1,0 +1,53 @@
+// Extern C23 FFI declarations for the native bloody-web host shim.
+namespace web_host
+
+pub const BW_EVENT_NONE: u32 = 0
+pub const BW_EVENT_RESIZE: u32 = 1
+pub const BW_EVENT_FOCUS: u32 = 2
+pub const BW_EVENT_CLOSE: u32 = 3
+pub const BW_EVENT_IPC_READY: u32 = 4
+pub const BW_EVENT_PROTOCOL_READY: u32 = 5
+
+pub const BW_POLL_NONE: u32 = 0
+pub const BW_POLL_READY: u32 = 1
+pub const BW_POLL_TRUNCATED: u32 = 2
+pub const BW_POLL_INVALID: u32 = 3
+
+pub const BW_OK: i32 = 0
+pub const BW_ERR_HOST_UNAVAILABLE: i32 = 1
+pub const BW_ERR_INVALID_HANDLE: i32 = 2
+pub const BW_ERR_INVALID_ORIGIN: i32 = 3
+pub const BW_ERR_PERMISSION_DENIED: i32 = 4
+pub const BW_ERR_PROTOCOL_REJECTED: i32 = 5
+pub const BW_ERR_INVALID_PAYLOAD: i32 = 6
+pub const BW_ERR_WINDOW_FAILED: i32 = 7
+pub const BW_ERR_EVAL_FAILED: i32 = 8
+pub const BW_ERR_NOT_IMPLEMENTED: i32 = 9
+pub const BW_ERR_STALE_REQUEST: i32 = 10
+
+@repr(C)
+@derive(Copy)
+pub struct RawWebEvent {
+    pub kind: u32
+    pub flags: u32
+    pub width: u32
+    pub height: u32
+    pub window_id: u64
+    pub payload_len: u64
+}
+
+pub extern service WebHostSys {
+    fn abi_version() -> u32 = "bw_abi_version"
+    fn window_create(width: u32, height: u32, flags: u32, @ptr title: [u8], title_len: u64, @ptr url: [u8], url_len: u64) -> u64 = "bw_window_create"
+    fn window_pump(win: u64) -> u32 = "bw_window_pump"
+    fn window_poll_event(win: u64, mut out: RawWebEvent) -> u32 = "bw_window_poll_event"
+    fn window_eval_js(win: u64, @ptr script: [u8], script_len: u64) -> i32 = "bw_window_eval_js"
+    fn window_navigate(win: u64, @ptr url: [u8], url_len: u64) -> i32 = "bw_window_navigate"
+    fn window_set_title(win: u64, @ptr title: [u8], title_len: u64) -> i32 = "bw_window_set_title"
+    fn window_native_view(win: u64) -> u64 = "bw_window_native_view"
+    fn window_destroy(win: u64) = "bw_window_destroy"
+    fn window_poll_protocol_request(win: u64, mut out_req_id: u64, @ptr mut url_buf: [u8], url_cap: u64, mut out_url_len: u64) -> u32 = "bw_window_poll_protocol_request"
+    fn window_respond_protocol(win: u64, req_id: u64, status: u32, @ptr mime: [u8], mime_len: u64, @ptr csp: [u8], csp_len: u64, @ptr body: [u8], body_len: u64) -> i32 = "bw_window_respond_protocol"
+    fn window_poll_ipc(win: u64, mut out_call_id: u64, @ptr mut origin_buf: [u8], origin_cap: u64, mut out_origin_len: u64, @ptr mut body_buf: [u8], body_cap: u64, mut out_body_len: u64) -> u32 = "bw_window_poll_ipc"
+    fn window_respond_ipc(win: u64, call_id: u64, ok: u32, @ptr body: [u8], body_len: u64) -> i32 = "bw_window_respond_ipc"
+}

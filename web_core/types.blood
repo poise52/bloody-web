@@ -1,0 +1,113 @@
+// Public error kinds, window configuration, and IPC value types for bloody-web.
+namespace web_core
+
+@derive(Copy, Eq, Show)
+pub enum WebErrorKind {
+    HostUnavailable
+    InvalidHandle
+    InvalidOrigin
+    PermissionDenied
+    ProtocolRejected
+    InvalidPayload
+    WindowFailed
+    EvalFailed
+    NotImplemented
+    Unknown
+}
+
+pub fn WebErrorKind.from_code(code: i32) -> WebErrorKind {
+    match code {
+        1 => .HostUnavailable
+        2 => .InvalidHandle
+        3 => .InvalidOrigin
+        4 => .PermissionDenied
+        5 => .ProtocolRejected
+        6 => .InvalidPayload
+        7 => .WindowFailed
+        8 => .EvalFailed
+        9 => .NotImplemented
+        _ => .Unknown
+    }
+}
+
+@derive(Eq, Show)
+pub struct WebError {
+    pub kind: WebErrorKind
+    pub detail: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum IpcKind {
+    JsonRpc
+    BinaryFrame
+}
+
+@derive(Copy, Eq)
+pub struct WindowFlags {
+    priv bits: u32
+}
+
+pub fn WindowFlags.defaults() -> WindowFlags { WindowFlags { bits: 1 } }
+pub fn WindowFlags.resizable(f: WindowFlags) -> bool { (f.bits & 1) != 0 }
+pub fn WindowFlags.frameless(f: WindowFlags) -> bool { (f.bits & 2) != 0 }
+pub fn WindowFlags.transparent(f: WindowFlags) -> bool { (f.bits & 4) != 0 }
+pub fn WindowFlags.devtools(f: WindowFlags) -> bool { (f.bits & 8) != 0 }
+pub fn WindowFlags.raw(f: WindowFlags) -> u32 { f.bits }
+
+pub fn WindowFlags.with_devtools(f: WindowFlags) -> WindowFlags {
+    WindowFlags { bits: f.bits | 8 }
+}
+
+pub struct WindowConfig {
+    pub title: str
+    pub url: str
+    pub width: u32
+    pub height: u32
+    pub min_width: u32
+    pub min_height: u32
+    pub flags: WindowFlags
+}
+
+pub fn WindowConfig.default_window(title: str, url: str) -> WindowConfig {
+    WindowConfig {
+        title: title.clone()
+        url: url.clone()
+        width: 1024
+        height: 720
+        min_width: 320
+        min_height: 240
+        flags: WindowFlags.defaults()
+    }
+}
+
+pub struct IpcRequest {
+    pub id: u64
+    pub origin: str
+    pub command: str
+    pub payload: str
+}
+
+pub struct IpcResponse {
+    pub id: u64
+    pub ok: bool
+    pub body: str
+}
+
+pub fn is_safe_asset_path(path: [u8]) -> bool {
+    let n = path.len()
+    if n == 0 || path[0] != 47 {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = path[i]
+        if b == 0 || b == 92 {
+            return false
+        }
+        if b == 46 && i + 1 < n && path[i + 1] == 46 {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}

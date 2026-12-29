@@ -1,0 +1,451 @@
+// Compressed asset store with Accept-Encoding negotiation and zip-bomb guards.
+namespace web_core
+
+pub const MAX_DECOMPRESSED_BYTES: u64 = 16_777_216
+
+@derive(Copy, Eq, Show)
+pub enum ContentEncoding {
+    Raw
+    Gzip
+    Zstd
+    Deflate
+}
+
+pub fn ContentEncoding.token(enc: ContentEncoding) -> str {
+    match enc {
+        .Raw => "identity"
+        .Gzip => "gzip"
+        .Zstd => "zstd"
+        .Deflate => "deflate"
+    }
+}
+
+pub fn ContentEncoding.header_value(enc: ContentEncoding) -> str {
+    match enc {
+        .Raw => ""
+        .Gzip => "gzip"
+        .Zstd => "zstd"
+        .Deflate => "deflate"
+    }
+}
+
+pub fn ContentEncoding.from_token(token: str) -> Option<ContentEncoding> {
+    let start = trim_left_index(token, 0, token.len())
+    let end = trim_right_index(token, start, token.len())
+    if eq_ci_range(token, start, end, "identity") || eq_ci_range(token, start, end, "raw") {
+        .Some(.Raw)
+    } else if eq_ci_range(token, start, end, "gzip") {
+        .Some(.Gzip)
+    } else if eq_ci_range(token, start, end, "zstd") {
+        .Some(.Zstd)
+    } else if eq_ci_range(token, start, end, "deflate") {
+        .Some(.Deflate)
+    } else {
+        .None
+    }
+}
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn trim_left_index(s: str, start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && is_space_byte(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn trim_right_index(s: str, start: u64, end: u64) -> u64 {
+    let i = end
+    while i > start && is_space_byte(s.byte(i - 1)) {
+        i -= 1
+    }
+    i
+}
+
+priv fn eq_ci_range(s: str, start: u64, end: u64, token: str) -> bool {
+    if end < start || end - start != token.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < token.len() {
+        let a = s.byte(start + i)
+        let b = token.byte(i)
+        let al = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+        let bl = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if al != bl {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+@derive(Copy)
+priv struct AcceptScores {
+    priv zstd: i64
+    priv gzip: i64
+    priv deflate: i64
+    priv raw: i64
+}
+
+priv fn AcceptScores.score_of(scores: AcceptScores, enc: ContentEncoding) -> i64 {
+    match enc {
+        .Raw => scores.raw
+        .Gzip => scores.gzip
+        .Zstd => scores.zstd
+        .Deflate => scores.deflate
+    }
+}
+
+priv fn parse_q_value(s: str, start: u64, end: u64) -> i64 {
+    if start >= end {
+        return 0
+    }
+    let i = start
+    let whole: u64 = 0
+    let frac: u64 = 0
+    let scale: u64 = 100
+    let seen_dot = false
+    let digits: u64 = 0
+    while i < end {
+        let c = s.byte(i)
+        if c == '.' && !seen_dot && digits > 0 {
+            seen_dot = true
+            i += 1
+        } else if c >= '0' && c <= '9' {
+            let d = (c - '0').to_u64()
+            digits += 1
+            if !seen_dot {
+                if whole < 10 {
+                    whole = whole * 10 + d
+                }
+            } else if scale > 0 {
+                frac += d * scale
+                scale /= 10
+            }
+            i += 1
+        } else {
+            return 0
+        }
+    }
+    if digits == 0 {
+        return 0
+    }
+    let q = whole * 1000 + frac
+    if q > 1000 { 1000 } else { q.to_i64() }
+}
+
+priv fn parse_accept_scores(header: str) -> AcceptScores {
+    let q_zstd: i64 = -1
+    let q_gzip: i64 = -1
+    let q_deflate: i64 = -1
+    let q_raw: i64 = -1
+    let q_wild: i64 = -1
+    let n = header.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (is_space_byte(header.byte(i)) || header.byte(i) == ',') {
+            i += 1
+        }
+        if i >= n {
+            break
+        }
+        let ts = i
+        while i < n && header.byte(i) != ',' && header.byte(i) != ';' {
+            i += 1
+        }
+        let te = trim_right_index(header, ts, i)
+        let qv: i64 = 1000
+        while i < n && header.byte(i) == ';' {
+            i += 1
+            let ps = i
+            while i < n && header.byte(i) != ';' && header.byte(i) != ',' {
+                i += 1
+            }
+            let pe = trim_right_index(header, ps, i)
+            let ps2 = trim_left_index(header, ps, pe)
+            if pe > ps2 + 1 && (header.byte(ps2) == 'q' || header.byte(ps2) == 'Q') && header.byte(ps2 + 1) == '=' {
+                qv = parse_q_value(header, ps2 + 2, pe)
+            }
+        }
+        if ts < te {
+            if eq_ci_range(header, ts, te, "zstd") {
+                q_zstd = qv
+            } else if eq_ci_range(header, ts, te, "gzip") {
+                q_gzip = qv
+            } else if eq_ci_range(header, ts, te, "deflate") {
+                q_deflate = qv
+            } else if eq_ci_range(header, ts, te, "identity") || eq_ci_range(header, ts, te, "raw") {
+                q_raw = qv
+            } else if eq_ci_range(header, ts, te, "*") {
+                q_wild = qv
+            }
+        }
+        while i < n && header.byte(i) != ',' {
+            i += 1
+        }
+    }
+    let sz = if q_zstd >= 0 { q_zstd } else { q_wild }
+    let sg = if q_gzip >= 0 { q_gzip } else { q_wild }
+    let sd = if q_deflate >= 0 { q_deflate } else { q_wild }
+    let sr = if q_raw >= 0 { q_raw } else if q_wild >= 0 { q_wild } else { 0 }
+    AcceptScores {
+        zstd: sz
+        gzip: sg
+        deflate: sd
+        raw: sr
+    }
+}
+
+pub fn negotiate_encoding(accept_encoding: str) -> ContentEncoding {
+    let scores = parse_accept_scores(accept_encoding)
+    if scores.zstd > 0 && scores.zstd >= scores.gzip && scores.zstd >= scores.deflate && scores.zstd >= scores.raw {
+        .Zstd
+    } else if scores.gzip > 0 && scores.gzip >= scores.deflate && scores.gzip >= scores.raw {
+        .Gzip
+    } else if scores.deflate > 0 && scores.deflate >= scores.raw {
+        .Deflate
+    } else {
+        .Raw
+    }
+}
+
+priv fn encoding_rank(enc: ContentEncoding) -> u64 {
+    match enc {
+        .Zstd => 4
+        .Gzip => 3
+        .Deflate => 2
+        .Raw => 1
+    }
+}
+
+priv struct StoredVariant {
+    priv path: str
+    priv content_type: str
+    priv encoding: ContentEncoding
+    priv data: Vec<u8>
+}
+
+pub struct CompressedAssetStore {
+    priv variants: Vec<StoredVariant>
+    priv max_decompressed: u64
+}
+
+pub struct ServedAsset {
+    pub encoding: ContentEncoding
+    pub content_type: str
+    pub body: Vec<u8>
+}
+
+pub fn CompressedAssetStore.new(max_decompressed: u64) -> CompressedAssetStore {
+    CompressedAssetStore {
+        variants: []
+        max_decompressed: max_decompressed
+    }
+}
+
+pub fn CompressedAssetStore.standard() -> CompressedAssetStore {
+    CompressedAssetStore.new(MAX_DECOMPRESSED_BYTES)
+}
+
+pub fn CompressedAssetStore.max_decompressed(store: CompressedAssetStore) -> u64 {
+    store.max_decompressed
+}
+
+pub fn CompressedAssetStore.variant_count(store: CompressedAssetStore) -> u64 {
+    store.variants.len()
+}
+
+pub fn CompressedAssetStore.contains(store: CompressedAssetStore, path: str) -> bool {
+    for i in 0..store.variants.len() {
+        if store.variants[i].path == path {
+            return true
+        }
+    }
+    false
+}
+
+pub fn CompressedAssetStore.encodings(store: CompressedAssetStore, path: str) -> Vec<ContentEncoding> {
+    let out: Vec<ContentEncoding> = []
+    for i in 0..store.variants.len() {
+        if store.variants[i].path == path {
+            out.push(store.variants[i].encoding)
+        }
+    }
+    out
+}
+
+pub fn CompressedAssetStore.put_raw(mut store: CompressedAssetStore, path: str, content_type: str, raw: [u8]) fails { WebError } {
+    store.put_encoded(path, content_type, .Raw, raw)?
+}
+
+pub fn CompressedAssetStore.put_gzip(mut store: CompressedAssetStore, path: str, content_type: str, raw: [u8]) fails { WebError } {
+    store.put_encoded(path, content_type, .Gzip, raw)?
+}
+
+pub fn CompressedAssetStore.put_zstd(mut store: CompressedAssetStore, path: str, content_type: str, raw: [u8]) fails { WebError } {
+    store.put_encoded(path, content_type, .Zstd, raw)?
+}
+
+pub fn CompressedAssetStore.put_deflate(mut store: CompressedAssetStore, path: str, content_type: str, raw: [u8]) fails { WebError } {
+    store.put_encoded(path, content_type, .Deflate, raw)?
+}
+
+pub fn CompressedAssetStore.put_encoded(mut store: CompressedAssetStore, path: str, content_type: str, encoding: ContentEncoding, raw: [u8]) fails { WebError } {
+    validate_entry(path, content_type)?
+    let data = encode_variant(raw, encoding)
+    upsert_variant(mut store, path, content_type, encoding, move data)
+}
+
+pub fn CompressedAssetStore.put_precompressed(mut store: CompressedAssetStore, path: str, content_type: str, encoding: ContentEncoding, encoded: [u8]) fails { WebError } {
+    validate_entry(path, content_type)?
+    let data = copy_bytes(encoded)
+    upsert_variant(mut store, path, content_type, encoding, move data)
+}
+
+pub fn CompressedAssetStore.serve(store: CompressedAssetStore, path: str, accept_encoding: str) -> ServedAsset fails { WebError } {
+    if !is_safe_asset_path(path) {
+        fail WebError { kind: .ProtocolRejected, detail: "unsafe asset path" }
+    }
+    let scores = parse_accept_scores(accept_encoding)
+    let chosen: Option<u64> = .None
+    let chosen_q: i64 = 0
+    let chosen_rank: u64 = 0
+    for i in 0..store.variants.len() {
+        if store.variants[i].path == path {
+            let enc = store.variants[i].encoding
+            let q = scores.score_of(enc)
+            let rank = encoding_rank(enc)
+            if q > 0 && (q > chosen_q || (q == chosen_q && rank > chosen_rank)) {
+                chosen_q = q
+                chosen_rank = rank
+                chosen = .Some(i)
+            }
+        }
+    }
+    if chosen is .Some(i) {
+        let enc = store.variants[i].encoding
+        let data = store.variants[i].data
+        let body = if enc == .Raw {
+            decode_variant(data, enc, store.max_decompressed)?
+        } else {
+            copy_bytes(data)
+        }
+        return ServedAsset {
+            encoding: enc
+            content_type: store.variants[i].content_type.clone()
+            body: move body
+        }
+    }
+    let first: Option<u64> = .None
+    for i in 0..store.variants.len() {
+        if first is .None && store.variants[i].path == path {
+            first = .Some(i)
+        }
+    }
+    let .Some(j) = first else {
+        fail WebError { kind: .ProtocolRejected, detail: "asset not found" }
+    }
+    let enc = store.variants[j].encoding
+    let body = decode_variant(store.variants[j].data, enc, store.max_decompressed)?
+    ServedAsset {
+        encoding: .Raw
+        content_type: store.variants[j].content_type.clone()
+        body: move body
+    }
+}
+
+pub fn ServedAsset.header_value(asset: ServedAsset) -> str {
+    asset.encoding.header_value()
+}
+
+priv fn validate_entry(path: str, content_type: str) fails { WebError } {
+    if !is_safe_asset_path(path) {
+        fail WebError { kind: .ProtocolRejected, detail: "unsafe asset path" }
+    }
+    if content_type.len() == 0 {
+        fail WebError { kind: .InvalidPayload, detail: "content type required" }
+    }
+}
+
+priv fn copy_bytes(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    out.push_bytes(raw)
+    out
+}
+
+priv fn encode_variant(raw: [u8], encoding: ContentEncoding) -> Vec<u8> {
+    match encoding {
+        .Raw => copy_bytes(raw)
+        .Gzip => std.compress.gzip.compress(raw)
+        .Zstd => std.compress.zstd.compress(raw)
+        .Deflate => std.compress.deflate.deflate_zlib(raw)
+    }
+}
+
+priv fn upsert_variant(mut store: CompressedAssetStore, path: str, content_type: str, encoding: ContentEncoding, move data: Vec<u8>) {
+    let idx: Option<u64> = .None
+    for i in 0..store.variants.len() {
+        if idx is .None && store.variants[i].path == path && store.variants[i].encoding == encoding {
+            idx = .Some(i)
+        }
+    }
+    if idx is .Some(i) {
+        store.variants.items.set(i, StoredVariant {
+            path: path.clone()
+            content_type: content_type.clone()
+            encoding: encoding
+            data: move data
+        })
+    } else {
+        store.variants.push(StoredVariant {
+            path: path.clone()
+            content_type: content_type.clone()
+            encoding: encoding
+            data: move data
+        })
+    }
+}
+
+priv fn decode_variant(data: [u8], encoding: ContentEncoding, max_out: u64) -> Vec<u8> fails { WebError } {
+    if max_out == 0 {
+        fail WebError { kind: .InvalidPayload, detail: "max decompressed size is zero" }
+    }
+    match encoding {
+        .Raw => {
+            if data.len() > max_out {
+                fail WebError { kind: .InvalidPayload, detail: "raw asset exceeds max decompressed size" }
+            }
+            copy_bytes(data)
+        }
+        .Gzip => {
+            try {
+                std.compress.gzip.decompress(data, max_out)?
+            } catch {
+                std.compress.gzip.Error.OutputTooLarge => fail WebError { kind: .InvalidPayload, detail: "gzip asset exceeds max decompressed size" }
+                std.compress.gzip.Error.BadMagic | std.compress.gzip.Error.Corrupt | std.compress.gzip.Error.Truncated | std.compress.gzip.Error.ChecksumMismatch => fail WebError { kind: .InvalidPayload, detail: "gzip asset is corrupt" }
+            }
+        }
+        .Zstd => {
+            try {
+                std.compress.zstd.decompress(data, max_out)?
+            } catch {
+                std.compress.zstd.Error.OutputTooLarge => fail WebError { kind: .InvalidPayload, detail: "zstd asset exceeds max decompressed size" }
+                std.compress.zstd.Error.BadMagic | std.compress.zstd.Error.Corrupt | std.compress.zstd.Error.Truncated | std.compress.zstd.Error.ChecksumMismatch | std.compress.zstd.Error.UnsupportedDict | std.compress.zstd.Error.DictMismatch | std.compress.zstd.Error.WindowTooLarge => fail WebError { kind: .InvalidPayload, detail: "zstd asset is corrupt" }
+            }
+        }
+        .Deflate => {
+            let options = std.compress.deflate.Options { max_out: max_out }
+            try {
+                std.compress.deflate.inflate_zlib(data, options)?
+            } catch {
+                std.compress.deflate.Error.OutputTooLarge => fail WebError { kind: .InvalidPayload, detail: "deflate asset exceeds max decompressed size" }
+                std.compress.deflate.Error.BlockLimit => fail WebError { kind: .InvalidPayload, detail: "deflate asset exceeds block limit" }
+                std.compress.deflate.Error.Malformed | std.compress.deflate.Error.Truncated | std.compress.deflate.Error.ChecksumMismatch | std.compress.deflate.Error.UnsupportedDictionary => fail WebError { kind: .InvalidPayload, detail: "deflate asset is corrupt" }
+            }
+        }
+    }
+}

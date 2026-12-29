@@ -1,0 +1,560 @@
+// Linux .deb and AppImage bundle validation, manifest generation, layout builders, and command plans.
+namespace cli
+
+@derive(Copy, Eq, Show)
+pub enum LinuxBundleErrorKind {
+    InvalidPackageName
+    InvalidVersion
+    InvalidArchitecture
+    InvalidAppName
+    InvalidMaintainer
+    InvalidDescription
+    InvalidField
+    InvalidBinaryName
+    InvalidPath
+    IoFailed
+}
+
+@derive(Eq, Show)
+pub struct LinuxBundleError {
+    pub kind: LinuxBundleErrorKind
+    pub detail: str
+}
+
+@derive(Eq, Show)
+pub struct LinuxBundleConfig {
+    pub package_name: str
+    pub app_name: str
+    pub version: str
+    pub arch: str
+    pub maintainer: str
+    pub description: str
+    pub homepage: str
+    pub section: str
+    pub priority: str
+    pub depends: str
+    pub binary_name: str
+    pub binary_path: str
+    pub icon_path: str
+}
+
+@derive(Eq, Show)
+pub struct LinuxBundleInput {
+    pub package_name: str
+    pub app_name: str
+    pub version: str
+    pub arch: str
+    pub maintainer: str
+    pub description: str
+    pub binary_path: str
+}
+
+@derive(Eq, Show)
+pub struct DebianLayout {
+    pub root: str
+    pub control_path: str
+    pub binary_path: str
+    pub desktop_path: str
+    pub icon_path: str
+}
+
+@derive(Eq, Show)
+pub struct AppDirLayout {
+    pub root: str
+    pub apprun_path: str
+    pub binary_path: str
+    pub desktop_path: str
+    pub share_desktop_path: str
+    pub icon_path: str
+}
+
+@derive(Eq, Show)
+pub struct LinuxCommandPlan {
+    pub program: str
+    pub args: Vec<str>
+}
+
+priv fn linux_err(kind: LinuxBundleErrorKind, detail: str) -> LinuxBundleError {
+    LinuxBundleError { kind: kind, detail: detail.clone() }
+}
+
+priv fn linux_basename(path: str) -> str {
+    let n = path.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            start = i + 1
+        }
+        i += 1
+    }
+    path[start..n].clone()
+}
+
+priv fn linux_bundle_config(input: LinuxBundleInput) -> LinuxBundleConfig {
+    let base = linux_basename(input.binary_path)
+    let resolved_binary = if base.len() == 0 {
+        input.package_name.clone()
+    } else {
+        base
+    }
+    LinuxBundleConfig {
+        package_name: input.package_name.clone()
+        app_name: input.app_name.clone()
+        version: input.version.clone()
+        arch: input.arch.clone()
+        maintainer: input.maintainer.clone()
+        description: input.description.clone()
+        homepage: ""
+        section: "web"
+        priority: "optional"
+        depends: "libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-0, libgtk-3-0"
+        binary_name: resolved_binary
+        binary_path: input.binary_path.clone()
+        icon_path: ""
+    }
+}
+
+priv fn linux_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn linux_is_lower_or_digit(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+priv fn linux_is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn is_valid_debian_package_name(name: str) -> bool {
+    let n = name.len()
+    if n < 2 || n > 64 {
+        return false
+    }
+    if !linux_is_lower_or_digit(name.byte(0)) {
+        return false
+    }
+    let i: u64 = 1
+    while i < n {
+        let b = name.byte(i)
+        if !linux_is_lower_or_digit(b) && b != '+' && b != '-' && b != '.' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_valid_debian_version(version: str) -> bool {
+    let n = version.len()
+    if n == 0 || n > 128 {
+        return false
+    }
+    let scan: u64 = 0
+    let colon: u64 = n
+    while scan < n {
+        let b = version.byte(scan)
+        if b == ':' {
+            if colon != n {
+                return false
+            }
+            colon = scan
+        } else if b < 33 || b > 126 {
+            return false
+        }
+        scan += 1
+    }
+    let start: u64 = if colon == n {
+        0
+    } else {
+        if colon == 0 {
+            return false
+        }
+        let e: u64 = 0
+        while e < colon {
+            if !linux_is_digit(version.byte(e)) {
+                return false
+            }
+            e += 1
+        }
+        colon + 1
+    }
+    if start >= n {
+        return false
+    }
+    if !linux_is_digit(version.byte(start)) {
+        return false
+    }
+    let hyphen: u64 = n
+    let rev_scan: u64 = n
+    while rev_scan > start {
+        rev_scan -= 1
+        if version.byte(rev_scan) == '-' {
+            hyphen = rev_scan
+            break
+        }
+    }
+    let upstream_end = if hyphen == n { n } else { hyphen }
+    if upstream_end <= start {
+        return false
+    }
+    let u: u64 = start
+    while u < upstream_end {
+        let b = version.byte(u)
+        if !linux_is_ascii_alnum(b) && b != '.' && b != '+' && b != '~' && b != '-' {
+            return false
+        }
+        u += 1
+    }
+    if hyphen != n {
+        if hyphen + 1 >= n {
+            return false
+        }
+        let r: u64 = hyphen + 1
+        while r < n {
+            let b = version.byte(r)
+            if !linux_is_ascii_alnum(b) && b != '.' && b != '+' && b != '~' {
+                return false
+            }
+            r += 1
+        }
+    }
+    true
+}
+
+priv fn linux_is_valid_arch(arch: str) -> bool {
+    let n = arch.len()
+    if n == 0 || n > 32 {
+        return false
+    }
+    if !linux_is_lower_or_digit(arch.byte(0)) {
+        return false
+    }
+    let i: u64 = 1
+    while i < n {
+        let b = arch.byte(i)
+        if !linux_is_lower_or_digit(b) && b != '-' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn linux_is_clean_line(text: str, max_len: u64) -> bool {
+    let n = text.len()
+    if n == 0 || n > max_len {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b < 32 || b == 127 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn linux_is_optional_line(text: str, max_len: u64) -> bool {
+    if text.len() == 0 {
+        return true
+    }
+    linux_is_clean_line(text, max_len)
+}
+
+priv fn linux_is_token(text: str, max_len: u64) -> bool {
+    let n = text.len()
+    if n == 0 || n > max_len {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if !linux_is_lower_or_digit(b) && b != '-' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn linux_is_safe_component(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > 128 {
+        return false
+    }
+    let first = name.byte(0)
+    if !linux_is_ascii_alnum(first) && first != '_' {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = name.byte(i)
+        let ok = linux_is_ascii_alnum(b) || b == '_' || b == '-' || b == '.' || b == '+'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn linux_is_safe_path(path: str) -> bool {
+    let n = path.len()
+    if n == 0 || n > 512 {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = path.byte(i)
+        if b < 32 || b == 127 || b == '\\' {
+            return false
+        }
+        i += 1
+    }
+    for segment in path.split("/") {
+        if segment == ".." {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_linux_bundle_config(config: LinuxBundleConfig) fails { LinuxBundleError } {
+    if !is_valid_debian_package_name(config.package_name) {
+        fail linux_err(.InvalidPackageName, "Debian package names must be 2-64 lowercase letters, digits, plus, minus, or dot characters and start with a letter or digit")
+    }
+    if !is_valid_debian_version(config.version) {
+        fail linux_err(.InvalidVersion, "Debian versions must start with a digit and contain only safe version characters")
+    }
+    if !linux_is_valid_arch(config.arch) {
+        fail linux_err(.InvalidArchitecture, "package architecture must use lowercase letters, digits, or hyphens")
+    }
+    if !linux_is_clean_line(config.app_name, 128) {
+        fail linux_err(.InvalidAppName, "application name must be a non-empty single line of at most 128 characters")
+    }
+    if !linux_is_clean_line(config.maintainer, 256) {
+        fail linux_err(.InvalidMaintainer, "maintainer must be a non-empty single line of at most 256 characters")
+    }
+    if !linux_is_clean_line(config.description, 512) {
+        fail linux_err(.InvalidDescription, "description must be a non-empty single line of at most 512 characters")
+    }
+    if !linux_is_optional_line(config.homepage, 512) {
+        fail linux_err(.InvalidField, "homepage must be empty or a single line of at most 512 characters")
+    }
+    if !linux_is_token(config.section, 64) {
+        fail linux_err(.InvalidField, "section must use lowercase letters, digits, or hyphens")
+    }
+    if !linux_is_token(config.priority, 32) {
+        fail linux_err(.InvalidField, "priority must use lowercase letters, digits, or hyphens")
+    }
+    if !linux_is_optional_line(config.depends, 1024) {
+        fail linux_err(.InvalidField, "depends must be empty or a single line of at most 1024 characters")
+    }
+    if !linux_is_safe_component(config.binary_name) {
+        fail linux_err(.InvalidBinaryName, "binary name must be a single safe path component")
+    }
+    if !linux_is_safe_path(config.binary_path) {
+        fail linux_err(.InvalidPath, "binary path must be non-empty, relative or absolute, and must not contain parent segments or control characters")
+    }
+    if config.icon_path.len() > 0 && !linux_is_safe_path(config.icon_path) {
+        fail linux_err(.InvalidPath, "icon path must not contain parent segments or control characters")
+    }
+}
+
+priv fn linux_desktop_escape(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '\\' {
+            out.push_byte('\\')
+            out.push_byte('\\')
+        } else if b == '\n' {
+            out.push_byte('\\')
+            out.push_byte('n')
+        } else if b == '\r' {
+            out.push_byte('\\')
+            out.push_byte('r')
+        } else if b == '\t' {
+            out.push_byte('\\')
+            out.push_byte('t')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn render_debian_control(config: LinuxBundleConfig) -> str fails { LinuxBundleError } {
+    validate_linux_bundle_config(config)?
+    let out = ""
+    out.push("Package: ${config.package_name}\n")
+    out.push("Version: ${config.version}\n")
+    out.push("Section: ${config.section}\n")
+    out.push("Priority: ${config.priority}\n")
+    out.push("Architecture: ${config.arch}\n")
+    out.push("Maintainer: ${config.maintainer}\n")
+    if config.homepage.len() > 0 {
+        out.push("Homepage: ${config.homepage}\n")
+    }
+    if config.depends.len() > 0 {
+        out.push("Depends: ${config.depends}\n")
+    }
+    out.push("Description: ${config.description}\n")
+    out
+}
+
+priv fn render_desktop_entry(config: LinuxBundleConfig) -> str fails { LinuxBundleError } {
+    validate_linux_bundle_config(config)?
+    let name = linux_desktop_escape(config.app_name)
+    let comment = linux_desktop_escape(config.description)
+    let out = "[Desktop Entry]\n"
+    out.push("Type=Application\n")
+    out.push("Name=${name}\n")
+    out.push("Comment=${comment}\n")
+    out.push("Exec=${config.binary_name}\n")
+    out.push("Icon=${config.package_name}\n")
+    out.push("Terminal=false\n")
+    out.push("Categories=Network;WebBrowser;\n")
+    out
+}
+
+priv fn linux_apprun_script(config: LinuxBundleConfig) -> str {
+    let out = "#!/bin/sh\n"
+    out.push("HERE=\"$$(dirname \"$$(readlink -f \"$$0\")\")\"\n")
+    out.push("exec \"$$HERE/usr/bin/${config.binary_name}\" \"$$@\"\n")
+    out
+}
+
+priv fn linux_fs_make_dir(path: str) needs { std.sys.Fs } fails { LinuxBundleError } {
+    match try std.sys.Fs.make_dir_all(path) {
+        .Ok(_) => {}
+        .Err(_) => fail linux_err(.IoFailed, "failed to create Linux bundle directory")
+    }
+}
+
+priv fn linux_fs_write(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { LinuxBundleError } {
+    match try std.sys.Fs.write(path, bytes) {
+        .Ok(_) => {}
+        .Err(_) => fail linux_err(.IoFailed, "failed to write Linux bundle file")
+    }
+}
+
+priv fn linux_fs_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { LinuxBundleError } {
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => bytes
+        .Err(_) => fail linux_err(.IoFailed, "failed to read Linux bundle input file")
+    }
+}
+
+priv fn stage_debian_package(config: LinuxBundleConfig, root: str) -> DebianLayout needs { std.sys.Fs } fails { LinuxBundleError } {
+    validate_linux_bundle_config(config)?
+    if !linux_is_safe_path(root) {
+        fail linux_err(.InvalidPath, "Debian stage directory must be a safe path")
+    }
+    let debian_dir = std.path.join(root, "DEBIAN")
+    let usr_dir = std.path.join(root, "usr")
+    let bin_dir = std.path.join(usr_dir, "bin")
+    let share_dir = std.path.join(usr_dir, "share")
+    let apps_dir = std.path.join(share_dir, "applications")
+    linux_fs_make_dir(debian_dir)?
+    linux_fs_make_dir(bin_dir)?
+    linux_fs_make_dir(apps_dir)?
+    let control_path = std.path.join(debian_dir, "control")
+    let control = render_debian_control(config)?
+    linux_fs_write(control_path, std.bytes.of_str(control))?
+    let binary_install_path = std.path.join(bin_dir, config.binary_name)
+    let binary_bytes = linux_fs_read(config.binary_path)?
+    linux_fs_write(binary_install_path, binary_bytes)?
+    let desktop_path = std.path.join(apps_dir, "${config.package_name}.desktop")
+    let desktop = render_desktop_entry(config)?
+    linux_fs_write(desktop_path, std.bytes.of_str(desktop))?
+    let icon_install_path = ""
+    if config.icon_path.len() > 0 {
+        let icons_dir = std.path.join(share_dir, "icons")
+        let hicolor_dir = std.path.join(icons_dir, "hicolor")
+        let size_dir = std.path.join(hicolor_dir, "256x256")
+        let apps_icon_dir = std.path.join(size_dir, "apps")
+        linux_fs_make_dir(apps_icon_dir)?
+        let dest_icon = std.path.join(apps_icon_dir, "${config.package_name}.png")
+        let icon_bytes = linux_fs_read(config.icon_path)?
+        linux_fs_write(dest_icon, icon_bytes)?
+        icon_install_path = dest_icon
+    }
+    DebianLayout {
+        root: root.clone()
+        control_path: control_path
+        binary_path: binary_install_path
+        desktop_path: desktop_path
+        icon_path: icon_install_path
+    }
+}
+
+priv fn build_appimage_appdir(config: LinuxBundleConfig, appdir: str) -> AppDirLayout needs { std.sys.Fs } fails { LinuxBundleError } {
+    validate_linux_bundle_config(config)?
+    if !linux_is_safe_path(appdir) {
+        fail linux_err(.InvalidPath, "AppDir path must be a safe path")
+    }
+    let usr_dir = std.path.join(appdir, "usr")
+    let bin_dir = std.path.join(usr_dir, "bin")
+    let share_dir = std.path.join(usr_dir, "share")
+    let apps_dir = std.path.join(share_dir, "applications")
+    linux_fs_make_dir(bin_dir)?
+    linux_fs_make_dir(apps_dir)?
+    let binary_dest = std.path.join(bin_dir, config.binary_name)
+    let binary_bytes = linux_fs_read(config.binary_path)?
+    linux_fs_write(binary_dest, binary_bytes)?
+    let desktop_text = render_desktop_entry(config)?
+    let root_desktop = std.path.join(appdir, "${config.package_name}.desktop")
+    let share_desktop = std.path.join(apps_dir, "${config.package_name}.desktop")
+    linux_fs_write(root_desktop, std.bytes.of_str(desktop_text))?
+    linux_fs_write(share_desktop, std.bytes.of_str(desktop_text))?
+    let apprun_path = std.path.join(appdir, "AppRun")
+    let apprun = linux_apprun_script(config)
+    linux_fs_write(apprun_path, std.bytes.of_str(apprun))?
+    let icon_root_path = ""
+    if config.icon_path.len() > 0 {
+        let icons_dir = std.path.join(share_dir, "icons")
+        let hicolor_dir = std.path.join(icons_dir, "hicolor")
+        let size_dir = std.path.join(hicolor_dir, "256x256")
+        let apps_icon_dir = std.path.join(size_dir, "apps")
+        linux_fs_make_dir(apps_icon_dir)?
+        let root_icon = std.path.join(appdir, "${config.package_name}.png")
+        let share_icon = std.path.join(apps_icon_dir, "${config.package_name}.png")
+        let icon_bytes = linux_fs_read(config.icon_path)?
+        linux_fs_write(root_icon, icon_bytes)?
+        linux_fs_write(share_icon, icon_bytes)?
+        icon_root_path = root_icon
+    }
+    AppDirLayout {
+        root: appdir.clone()
+        apprun_path: apprun_path
+        binary_path: binary_dest
+        desktop_path: root_desktop
+        share_desktop_path: share_desktop
+        icon_path: icon_root_path
+    }
+}
+
+priv fn dpkg_deb_plan(deb_root: str, output_deb: str) -> LinuxCommandPlan {
+    let args = Vec.new<str>()
+    args.push("--build")
+    args.push("--root-owner-group")
+    args.push(deb_root.clone())
+    args.push(output_deb.clone())
+    LinuxCommandPlan { program: "dpkg-deb", args: args }
+}
+
+priv fn appimagetool_plan(appdir: str, output_appimage: str) -> LinuxCommandPlan {
+    let args = Vec.new<str>()
+    args.push("--no-appstream")
+    args.push(appdir.clone())
+    args.push(output_appimage.clone())
+    LinuxCommandPlan { program: "appimagetool", args: args }
+}

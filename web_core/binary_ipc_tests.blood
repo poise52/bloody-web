@@ -1,0 +1,148 @@
+// Headless zero-alloc tests for binary IPC frame header decode, validation, and encoding.
+namespace web_core
+
+@budget(max_heap_allocs: 0)
+priv fn decode_valid_zero_alloc(frame: [u8], req_id: u32, payload_len: u32) -> bool {
+    let header = BinaryFrameHeader.decode(frame) ?? BinaryFrameHeader { magic: 0, version: 0, flags: 0, req_id: 0, payload_len: 0 }
+    header.is_valid()
+        && BinaryFrameHeader.validate(frame)
+        && header.req_id == req_id
+        && header.payload_len == payload_len
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decode_refused_zero_alloc(bytes: [u8], expected: BinaryFrameError) -> bool {
+    let refused = try {
+        let _ = BinaryFrameHeader.decode(bytes)?
+        false
+    } catch {
+        err => err == expected
+    }
+    refused && !BinaryFrameHeader.validate(bytes)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn encode_fixed_zero_alloc(header: BinaryFrameHeader, mut out: [u8]) -> bool {
+    let written = header.write_to(mut out) ?? 0
+    let raw = header.to_fixed()
+    let i: u64 = 0
+    while i < BINARY_FRAME_HEADER_LEN {
+        if out[i] != raw[i] {
+            return false
+        }
+        i = i + 1
+    }
+    written == BINARY_FRAME_HEADER_LEN
+}
+
+test "binary frame header is 16 bytes with C layout" {
+    assert std.mem.size_of<BinaryFrameHeader>() == 16
+    assert std.mem.align_of<BinaryFrameHeader>() == 4
+    let header = BinaryFrameHeader.new(7, 42, 3)
+    assert header.magic == BINARY_FRAME_MAGIC
+    assert header.version == BINARY_FRAME_VERSION
+    assert header.flags == 7
+    assert header.req_id == 42
+    assert header.payload_len == 3
+    assert header.is_valid()
+}
+
+test "binary frame header encodes little-endian into fixed buffer and Vec" {
+    let header = BinaryFrameHeader.new(258, 287454020, 3)
+    let raw = header.to_fixed()
+    assert raw.len() == 16
+    assert raw[0] == 'B' && raw[1] == 'W' && raw[2] == 'B' && raw[3] == 'F'
+    assert raw[4] == 1 && raw[5] == 0
+    assert raw[6] == 2 && raw[7] == 1
+    assert raw[8] == 0x44 && raw[9] == 0x33 && raw[10] == 0x22 && raw[11] == 0x11
+    assert raw[12] == 3 && raw[13] == 0 && raw[14] == 0 && raw[15] == 0
+    let vec = header.to_vec()
+    assert vec.len() == 16
+    for i in 0..16 {
+        assert vec[i] == raw[i]
+    }
+    let buf: [u8; 16] = [0u8; 16]
+    assert encode_fixed_zero_alloc(header, mut buf)
+    let parsed = BinaryFrameHeader.parse_header(raw) ?? BinaryFrameHeader.new(0, 0, 0)
+    assert parsed.magic == header.magic && parsed.version == header.version
+    assert parsed.flags == header.flags && parsed.req_id == header.req_id
+    assert parsed.payload_len == header.payload_len
+}
+
+test "binary frame round-trip encodes and decodes payload header" {
+    let payload = b"hello"
+    let frame = encode_binary_frame(9, 123456, payload)?
+    assert frame.len() == 21
+    let header = BinaryFrameHeader.decode(frame)?
+    assert header.flags == 9 && header.req_id == 123456 && header.payload_len == 5
+    assert BinaryFrameHeader.validate(frame)
+    assert decode_valid_zero_alloc(frame, 123456, 5)
+}
+
+test "binary frame decode rejects bad magic and unsupported version" {
+    let bad_magic = BinaryFrameHeader {
+        magic: 0
+        version: BINARY_FRAME_VERSION
+        flags: 0
+        req_id: 1
+        payload_len: 0
+    }
+    assert decode_refused_zero_alloc(bad_magic.to_vec(), BinaryFrameError.BadMagic)
+    let bad_version = BinaryFrameHeader {
+        magic: BINARY_FRAME_MAGIC
+        version: 2
+        flags: 0
+        req_id: 1
+        payload_len: 0
+    }
+    assert decode_refused_zero_alloc(bad_version.to_vec(), BinaryFrameError.UnsupportedVersion)
+}
+
+test "binary frame decode rejects truncated header" {
+    let empty: [u8; 0] = b""
+    let short: [u8; 15] = b"0123456789abcde"
+    assert decode_refused_zero_alloc(empty, BinaryFrameError.TruncatedHeader)
+    assert decode_refused_zero_alloc(short, BinaryFrameError.TruncatedHeader)
+}
+
+test "binary frame decode rejects payload length mismatch" {
+    let missing_payload = BinaryFrameHeader.new(0, 8, 4).to_vec()
+    assert decode_refused_zero_alloc(missing_payload, BinaryFrameError.PayloadMismatch)
+    let extra_payload = BinaryFrameHeader.new(0, 8, 2).to_vec()
+    extra_payload.push_byte('x')
+    extra_payload.push_byte('y')
+    extra_payload.push_byte('z')
+    assert decode_refused_zero_alloc(extra_payload, BinaryFrameError.PayloadMismatch)
+}
+
+test "binary frame decode rejects payload length over 16 MiB" {
+    let over = BinaryFrameHeader.new(0, 9, BINARY_FRAME_MAX_PAYLOAD + 1).to_vec()
+    assert decode_refused_zero_alloc(over, BinaryFrameError.PayloadTooLarge)
+    let at_limit = BinaryFrameHeader.new(0, 9, BINARY_FRAME_MAX_PAYLOAD)
+    let parsed = BinaryFrameHeader.parse_header(at_limit.to_vec())?
+    assert parsed.payload_len == BINARY_FRAME_MAX_PAYLOAD && parsed.is_valid()
+    assert decode_refused_zero_alloc(at_limit.to_vec(), BinaryFrameError.PayloadMismatch)
+}
+
+test "binary frame fixed buffer encode rejects undersized buffer" {
+    let header = BinaryFrameHeader.new(0, 1, 0)
+    let small: [u8; 15] = [0u8; 15]
+    let rejected = try {
+        let _ = header.write_to(mut small)?
+        false
+    } catch {
+        err => err == BinaryFrameError.BufferTooSmall
+    }
+    assert rejected
+}
+
+test "binary frame encoder rejects payload over 16 MiB" {
+    let payload = Vec.zeroed_u8(BINARY_FRAME_MAX_PAYLOAD.to_u64() + 1)
+    let rejected = try {
+        let _ = encode_binary_frame(0, 5, payload)?
+        false
+    } catch {
+        err => err == BinaryFrameError.PayloadTooLarge
+    }
+    assert rejected
+}

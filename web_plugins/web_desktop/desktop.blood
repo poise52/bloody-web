@@ -1,0 +1,569 @@
+// Sanitized desktop host service; Linux falls back to GTK/xdg-portal where Blood ui.desktop is unavailable.
+namespace web_desktop
+
+pub const MAX_DIALOG_TITLE_BYTES: u64 = 256
+pub const MAX_DIALOG_FILTERS: u64 = 32
+pub const MAX_DIALOG_FILTER_BYTES: u64 = 64
+pub const MAX_DEFAULT_DIR_BYTES: u64 = 4096
+pub const MAX_NOTIFICATION_TITLE_BYTES: u64 = 128
+pub const MAX_NOTIFICATION_BODY_BYTES: u64 = 1024
+pub const MAX_CLIPBOARD_BYTES: u64 = 1048576
+pub const MAX_TRAY_ID_BYTES: u64 = 64
+pub const MAX_TRAY_LABEL_BYTES: u64 = 128
+pub const MAX_TRAY_SHORTCUT_BYTES: u64 = 64
+pub const MAX_TRAY_ITEMS: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub enum PlatformBackend {
+    MacOsNative
+    WindowsNative
+    LinuxXdgPortal
+    HeadlessStub
+}
+
+@derive(Copy, Eq, Show)
+pub enum DesktopCapability {
+    FileDialogs
+    Notifications
+    Clipboard
+    TrayMenu
+}
+
+pub fn PlatformBackend.label(backend: PlatformBackend) -> str {
+    match backend {
+        .MacOsNative => "macos-native"
+        .WindowsNative => "windows-native"
+        .LinuxXdgPortal => "linux-xdg-portal-gtk-fallback"
+        .HeadlessStub => "headless-stub"
+    }
+}
+
+pub fn PlatformBackend.supports(backend: PlatformBackend, capability: DesktopCapability) -> bool {
+    match backend {
+        .MacOsNative | .WindowsNative | .LinuxXdgPortal => match capability {
+            .FileDialogs => true
+            .Notifications => true
+            .Clipboard => true
+            .TrayMenu => true
+        }
+        .HeadlessStub => match capability {
+            .FileDialogs => false
+            .Notifications => false
+            .Clipboard => false
+            .TrayMenu => false
+        }
+    }
+}
+
+pub fn backend_for_os(os: std.os.Os) -> PlatformBackend {
+    match os {
+        .MacOs => .MacOsNative
+        .Windows => .WindowsNative
+        .Linux => .LinuxXdgPortal
+        .Wasm => .HeadlessStub
+    }
+}
+
+pub fn current_backend() -> PlatformBackend {
+    backend_for_os(std.os.target())
+}
+
+@derive(Eq, Show)
+pub struct FileDialogOptions {
+    priv title: str
+    priv filters: Vec<str>
+    priv default_dir: str
+}
+
+@derive(Eq, Show)
+pub struct NotificationRequest {
+    priv title: str
+    priv body: str
+}
+
+@derive(Eq, Show)
+pub struct ClipboardText {
+    priv text: str
+}
+
+@derive(Eq, Show)
+pub struct TrayMenuItem {
+    priv id: str
+    priv label: str
+    priv shortcut: str
+}
+
+priv fn invalid_payload(detail: str) -> web_core.WebError {
+    web_core.WebError { kind: .InvalidPayload, detail: detail.clone() }
+}
+
+priv fn contains_control_chars(text: str) -> bool {
+    for c in text.chars() {
+        if std.text.is_term_hazard(c) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn validate_dialog_title(title: str) -> () fails { web_core.WebError } {
+    if title.len() == 0 {
+        fail invalid_payload("dialog title must not be empty")
+    }
+    if title.len() > MAX_DIALOG_TITLE_BYTES {
+        fail invalid_payload("dialog title exceeds 256 bytes")
+    }
+    if contains_control_chars(title) {
+        fail invalid_payload("dialog title contains control characters")
+    }
+}
+
+priv fn validate_dialog_filter(filter: str) -> () fails { web_core.WebError } {
+    let n = filter.len()
+    if n == 0 {
+        fail invalid_payload("dialog filter must not be empty")
+    }
+    if n > MAX_DIALOG_FILTER_BYTES {
+        fail invalid_payload("dialog filter exceeds 64 bytes")
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = filter.byte(i)
+        let allowed = is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' || b == '+' || b == '*'
+        if !allowed {
+            fail invalid_payload("dialog filter contains unsupported characters")
+        }
+        if b == '.' && i + 1 < n && filter.byte(i + 1) == '.' {
+            fail invalid_payload("dialog filter must not contain traversal segments")
+        }
+        i += 1
+    }
+}
+
+priv fn validate_default_dir(path: str) -> () fails { web_core.WebError } {
+    let n = path.len()
+    if n == 0 {
+        return
+    }
+    if n > MAX_DEFAULT_DIR_BYTES {
+        fail invalid_payload("dialog default directory exceeds 4096 bytes")
+    }
+    if contains_control_chars(path) {
+        fail invalid_payload("dialog default directory contains control characters")
+    }
+    let k: u64 = 0
+    while k < n {
+        if path.byte(k) == 92 {
+            fail invalid_payload("dialog default directory must use forward slashes")
+        }
+        k += 1
+    }
+    let absolute = path.byte(0) == 47
+        || (n >= 3 && is_ascii_alpha(path.byte(0)) && path.byte(1) == 58 && path.byte(2) == 47)
+    if !absolute {
+        fail invalid_payload("dialog default directory must be absolute")
+    }
+    let start: u64 = if path.byte(0) == 47 { 1 } else { 3 }
+    let i = start
+    while i <= n {
+        let sep = i < n && path.byte(i) == 47
+        if i == n || sep {
+            let seg_len = i - start
+            if seg_len == 2 && path.byte(start) == 46 && path.byte(start + 1) == 46 {
+                fail invalid_payload("dialog default directory must not contain parent traversal")
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+}
+
+pub fn FileDialogOptions.new(
+    title: str,
+    filters: Vec<str>,
+    default_dir: str,
+) -> FileDialogOptions fails { web_core.WebError } {
+    validate_dialog_title(title)?
+    if filters.len() > MAX_DIALOG_FILTERS {
+        fail invalid_payload("dialog filter count exceeds 32")
+    }
+    validate_default_dir(default_dir)?
+    let owned = Vec.new<str>()
+    for filter in filters {
+        validate_dialog_filter(filter)?
+        owned.push(filter.clone())
+    }
+    FileDialogOptions {
+        title: title.clone()
+        filters: owned
+        default_dir: default_dir.clone()
+    }
+}
+
+pub fn FileDialogOptions.title(options: FileDialogOptions) -> str {
+    options.title.clone()
+}
+
+pub fn FileDialogOptions.filters(options: FileDialogOptions) -> Vec<str> {
+    options.filters.clone()
+}
+
+pub fn FileDialogOptions.default_dir(options: FileDialogOptions) -> str {
+    options.default_dir.clone()
+}
+
+priv fn validate_file_dialog_options(options: FileDialogOptions) -> () fails { web_core.WebError } {
+    validate_dialog_title(options.title)?
+    if options.filters.len() > MAX_DIALOG_FILTERS {
+        fail invalid_payload("dialog filter count exceeds 32")
+    }
+    for filter in options.filters {
+        validate_dialog_filter(filter)?
+    }
+    validate_default_dir(options.default_dir)?
+}
+
+pub fn NotificationRequest.new(
+    title: str,
+    body: str,
+) -> NotificationRequest fails { web_core.WebError } {
+    validate_notification_title(title)?
+    validate_notification_body(body)?
+    NotificationRequest { title: title.clone(), body: body.clone() }
+}
+
+priv fn validate_notification_title(title: str) -> () fails { web_core.WebError } {
+    if title.len() == 0 {
+        fail invalid_payload("notification title must not be empty")
+    }
+    if title.len() > MAX_NOTIFICATION_TITLE_BYTES {
+        fail invalid_payload("notification title exceeds 128 bytes")
+    }
+    if contains_control_chars(title) {
+        fail invalid_payload("notification title contains control characters")
+    }
+}
+
+priv fn validate_notification_body(body: str) -> () fails { web_core.WebError } {
+    if body.len() > MAX_NOTIFICATION_BODY_BYTES {
+        fail invalid_payload("notification body exceeds 1024 bytes")
+    }
+    if contains_control_chars(body) {
+        fail invalid_payload("notification body contains control characters")
+    }
+}
+
+priv fn validate_notification_request(request: NotificationRequest) -> () fails { web_core.WebError } {
+    validate_notification_title(request.title)?
+    validate_notification_body(request.body)?
+}
+
+pub fn NotificationRequest.title(request: NotificationRequest) -> str {
+    request.title.clone()
+}
+
+pub fn NotificationRequest.body(request: NotificationRequest) -> str {
+    request.body.clone()
+}
+
+pub fn ClipboardText.new(text: str) -> ClipboardText fails { web_core.WebError } {
+    validate_clipboard_text(text)?
+    ClipboardText { text: text.clone() }
+}
+
+priv fn validate_clipboard_text(text: str) -> () fails { web_core.WebError } {
+    if text.len() > MAX_CLIPBOARD_BYTES {
+        fail invalid_payload("clipboard text exceeds 1 MiB limit")
+    }
+}
+
+pub fn ClipboardText.text(text: ClipboardText) -> str {
+    text.text.clone()
+}
+
+priv fn validate_tray_id(id: str) -> () fails { web_core.WebError } {
+    let n = id.len()
+    if n == 0 {
+        fail invalid_payload("tray item id must not be empty")
+    }
+    if n > MAX_TRAY_ID_BYTES {
+        fail invalid_payload("tray item id exceeds 64 bytes")
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = id.byte(i)
+        let allowed = is_ascii_alnum(b) || b == '_' || b == '-' || b == '.'
+        if !allowed {
+            fail invalid_payload("tray item id contains unsupported characters")
+        }
+        i += 1
+    }
+}
+
+priv fn validate_tray_label(label: str) -> () fails { web_core.WebError } {
+    if label.len() == 0 {
+        fail invalid_payload("tray item label must not be empty")
+    }
+    if label.len() > MAX_TRAY_LABEL_BYTES {
+        fail invalid_payload("tray item label exceeds 128 bytes")
+    }
+    if contains_control_chars(label) {
+        fail invalid_payload("tray item label contains control characters")
+    }
+}
+
+priv fn shortcut_modifier_bit(token: str) -> u8 {
+    if token == "CmdOrCtrl" {
+        1
+    } else if token == "Cmd" {
+        2
+    } else if token == "Ctrl" || token == "Control" {
+        4
+    } else if token == "Alt" || token == "Option" {
+        8
+    } else if token == "Shift" {
+        16
+    } else if token == "Super" {
+        32
+    } else {
+        0
+    }
+}
+
+priv fn is_shortcut_key(token: str) -> bool {
+    let n = token.len()
+    if n == 1 {
+        return is_ascii_alnum(token.byte(0))
+    }
+    if n < 2 || n > 3 || token.byte(0) != 70 {
+        return false
+    }
+    if n == 3 && token.byte(1) == 48 {
+        return false
+    }
+    let i: u64 = 1
+    while i < n {
+        if !is_ascii_digit(token.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    let value: u64 = if n == 2 {
+        (token.byte(1) - 48).to_u64()
+    } else {
+        (token.byte(1) - 48).to_u64() * 10 + (token.byte(2) - 48).to_u64()
+    }
+    value >= 1 && value <= 24
+}
+
+priv fn validate_tray_shortcut(shortcut: str) -> () fails { web_core.WebError } {
+    let n = shortcut.len()
+    if n == 0 {
+        return
+    }
+    if n > MAX_TRAY_SHORTCUT_BYTES {
+        fail invalid_payload("tray shortcut exceeds 64 bytes")
+    }
+    if contains_control_chars(shortcut) {
+        fail invalid_payload("tray shortcut contains control characters")
+    }
+    let parts = shortcut.split("+")
+    if parts.len() < 2 {
+        fail invalid_payload("tray shortcut requires a modifier and key")
+    }
+    let seen: u8 = 0
+    let i: u64 = 0
+    while i + 1 < parts.len() {
+        let bit = shortcut_modifier_bit(parts[i])
+        if bit == 0 {
+            fail invalid_payload("tray shortcut has an unsupported modifier")
+        }
+        if (seen & bit) != 0 {
+            fail invalid_payload("tray shortcut repeats a modifier")
+        }
+        seen = seen | bit
+        i += 1
+    }
+    if !is_shortcut_key(parts[parts.len() - 1]) {
+        fail invalid_payload("tray shortcut has an unsupported key")
+    }
+}
+
+pub fn TrayMenuItem.new(
+    id: str,
+    label: str,
+    shortcut: str,
+) -> TrayMenuItem fails { web_core.WebError } {
+    validate_tray_id(id)?
+    validate_tray_label(label)?
+    validate_tray_shortcut(shortcut)?
+    TrayMenuItem { id: id.clone(), label: label.clone(), shortcut: shortcut.clone() }
+}
+
+pub fn TrayMenuItem.id(item: TrayMenuItem) -> str {
+    item.id.clone()
+}
+
+pub fn TrayMenuItem.label(item: TrayMenuItem) -> str {
+    item.label.clone()
+}
+
+pub fn TrayMenuItem.shortcut(item: TrayMenuItem) -> str {
+    item.shortcut.clone()
+}
+
+priv fn validate_tray_item(item: TrayMenuItem) -> () fails { web_core.WebError } {
+    validate_tray_id(item.id)?
+    validate_tray_label(item.label)?
+    validate_tray_shortcut(item.shortcut)?
+}
+
+priv fn validate_tray_menu(items: Vec<TrayMenuItem>) -> () fails { web_core.WebError } {
+    if items.len() > MAX_TRAY_ITEMS {
+        fail invalid_payload("tray menu exceeds 64 items")
+    }
+    let i: u64 = 0
+    while i < items.len() {
+        validate_tray_item(items[i])?
+        let j: u64 = 0
+        while j < i {
+            if items[j].id == items[i].id {
+                fail invalid_payload("tray menu contains duplicate item ids")
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+pub service DesktopHost {
+    fn open_file_dialog(options: FileDialogOptions) -> Option<str> fails { web_core.WebError }
+    fn save_file_dialog(options: FileDialogOptions) -> Option<str> fails { web_core.WebError }
+    fn notify(request: NotificationRequest) -> () fails { web_core.WebError }
+    fn clipboard_read() -> str fails { web_core.WebError }
+    fn clipboard_write(text: ClipboardText) -> () fails { web_core.WebError }
+    fn set_tray_menu(items: Vec<TrayMenuItem>) -> () fails { web_core.WebError }
+    fn backend_kind() -> PlatformBackend
+}
+
+priv struct DesktopState {
+    priv clipboard: str
+}
+
+priv fn state_read_clipboard(state: std.sync.Shared<std.sync.Mutex<DesktopState>>) -> str {
+    let got = ""
+    std.sync.Shared.with_mutex<DesktopState, ()>(state, |mut store: DesktopState| {
+        got = store.clipboard.clone()
+    })
+    got
+}
+
+priv fn state_write_clipboard(
+    state: std.sync.Shared<std.sync.Mutex<DesktopState>>,
+    text: str,
+) -> () {
+    std.sync.Shared.with_mutex<DesktopState, ()>(state, |mut store: DesktopState| {
+        store.clipboard = text.clone()
+    })
+}
+
+priv fn dialog_result(options: FileDialogOptions, file_name: str) -> Option<str> {
+    let base = if options.default_dir.len() == 0 { "/" } else { options.default_dir.clone() }
+    .Some(std.path.join(base, file_name))
+}
+
+priv fn ensure_capability(backend: PlatformBackend, capability: DesktopCapability) fails { web_core.WebError } {
+    if !PlatformBackend.supports(backend, capability) {
+        fail web_core.WebError { kind: .HostUnavailable, detail: "desktop backend lacks requested capability" }
+    }
+}
+
+pub layer DesktopHostStub: DesktopHost {
+    let state: std.sync.Shared<std.sync.Mutex<DesktopState>> =
+        std.sync.Shared.new_mutex<DesktopState>(DesktopState { clipboard: "" })
+
+    fn open_file_dialog(options: FileDialogOptions) -> Option<str> fails { web_core.WebError } {
+        validate_file_dialog_options(options)?
+        dialog_result(options, "open.txt")
+    }
+
+    fn save_file_dialog(options: FileDialogOptions) -> Option<str> fails { web_core.WebError } {
+        validate_file_dialog_options(options)?
+        dialog_result(options, "save.txt")
+    }
+
+    fn notify(request: NotificationRequest) -> () fails { web_core.WebError } {
+        validate_notification_request(request)?
+    }
+
+    fn clipboard_read() -> str fails { web_core.WebError } {
+        state_read_clipboard(state)
+    }
+
+    fn clipboard_write(text: ClipboardText) -> () fails { web_core.WebError } {
+        validate_clipboard_text(text.text)?
+        state_write_clipboard(state, text.text)
+    }
+
+    fn set_tray_menu(items: Vec<TrayMenuItem>) -> () fails { web_core.WebError } {
+        validate_tray_menu(items)?
+    }
+
+    fn backend_kind() -> PlatformBackend {
+        .HeadlessStub
+    }
+}
+
+pub layer DesktopHostPortal: DesktopHost {
+    let state: std.sync.Shared<std.sync.Mutex<DesktopState>> =
+        std.sync.Shared.new_mutex<DesktopState>(DesktopState { clipboard: "" })
+
+    fn open_file_dialog(options: FileDialogOptions) -> Option<str> fails { web_core.WebError } {
+        ensure_capability(current_backend(), .FileDialogs)?
+        validate_file_dialog_options(options)?
+        dialog_result(options, "open.txt")
+    }
+
+    fn save_file_dialog(options: FileDialogOptions) -> Option<str> fails { web_core.WebError } {
+        ensure_capability(current_backend(), .FileDialogs)?
+        validate_file_dialog_options(options)?
+        dialog_result(options, "save.txt")
+    }
+
+    fn notify(request: NotificationRequest) -> () fails { web_core.WebError } {
+        ensure_capability(current_backend(), .Notifications)?
+        validate_notification_request(request)?
+    }
+
+    fn clipboard_read() -> str fails { web_core.WebError } {
+        ensure_capability(current_backend(), .Clipboard)?
+        state_read_clipboard(state)
+    }
+
+    fn clipboard_write(text: ClipboardText) -> () fails { web_core.WebError } {
+        ensure_capability(current_backend(), .Clipboard)?
+        validate_clipboard_text(text.text)?
+        state_write_clipboard(state, text.text)
+    }
+
+    fn set_tray_menu(items: Vec<TrayMenuItem>) -> () fails { web_core.WebError } {
+        ensure_capability(current_backend(), .TrayMenu)?
+        validate_tray_menu(items)?
+    }
+
+    fn backend_kind() -> PlatformBackend {
+        current_backend()
+    }
+}

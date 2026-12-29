@@ -1,0 +1,400 @@
+// Dev server URL validation, localhost-only origin allowlist, and proxy configuration.
+namespace cli
+
+@derive(Copy, Eq, Show)
+pub enum DevUrlErrorKind {
+    EmptyUrl
+    MissingScheme
+    UnsupportedScheme
+    MissingHost
+    InvalidHost
+    NonLocalhostHost
+    InvalidPort
+    CredentialsRejected
+    InvalidCharacter
+    InvalidPath
+}
+
+@derive(Eq, Show)
+pub struct DevUrlError {
+    pub kind: DevUrlErrorKind
+    pub detail: str
+}
+
+priv fn dev_err(kind: DevUrlErrorKind, detail: str) -> DevUrlError {
+    DevUrlError { kind: kind, detail: detail.clone() }
+}
+
+@derive(Eq, Show)
+pub struct DevServer {
+    pub scheme: str
+    pub host: str
+    pub port: u16
+    pub origin: str
+    pub path: str
+}
+
+pub struct DevProxyConfig {
+    pub listen_host: str
+    pub listen_port: u16
+    pub target_origin: str
+    pub target_scheme: str
+    pub target_host: str
+    pub target_port: u16
+    pub allow_remote_target: bool
+    pub inject_dev_client: bool
+    pub allowed_origins: Vec<str>
+}
+
+pub fn is_localhost_host(host: str) -> bool {
+    let lower = std.text.ascii_lower_str(host)
+    lower == "localhost" || lower == "127.0.0.1" || lower == "[::1]" || lower == "::1"
+}
+
+priv fn is_host_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '.' || b == '-'
+}
+
+priv fn parse_port_digits(url: str, start: u64, end: u64) -> u64 fails { DevUrlError } {
+    if start >= end {
+        fail dev_err(.InvalidPort, "dev server URL port is empty")
+    }
+    let value: u64 = 0
+    let i: u64 = start
+    while i < end {
+        let b = url.byte(i)
+        if b < '0' || b > '9' {
+            fail dev_err(.InvalidPort, "dev server URL port must be numeric")
+        }
+        value = value * 10 + (b - '0').to_u64()
+        if value > 65535 {
+            fail dev_err(.InvalidPort, "dev server URL port is out of range")
+        }
+        i += 1
+    }
+    if value == 0 {
+        fail dev_err(.InvalidPort, "dev server URL port must be between 1 and 65535")
+    }
+    value
+}
+
+pub fn validate_dev_url_with(url: str, allow_remote: bool) -> DevServer fails { DevUrlError } {
+    let n = url.len()
+    if n == 0 {
+        fail dev_err(.EmptyUrl, "dev server URL is empty")
+    }
+    let scan: u64 = 0
+    while scan < n {
+        let b = url.byte(scan)
+        if b <= 32 || b == 127 || b == 92 {
+            fail dev_err(.InvalidCharacter, "dev server URL contains whitespace, control, or backslash characters")
+        }
+        scan += 1
+    }
+    let scheme_end: u64 = 0
+    let scheme_found = false
+    let i: u64 = 0
+    while i < n {
+        let b = url.byte(i)
+        if b == ':' {
+            if i + 2 < n && url.byte(i + 1) == '/' && url.byte(i + 2) == '/' {
+                scheme_end = i
+                scheme_found = true
+                break
+            }
+            fail dev_err(.MissingScheme, "dev server URL must use scheme://host syntax")
+        }
+        i += 1
+    }
+    if !scheme_found {
+        fail dev_err(.MissingScheme, "dev server URL must use scheme://host syntax")
+    }
+    if scheme_end == 0 {
+        fail dev_err(.MissingScheme, "dev server URL scheme is missing")
+    }
+    let scheme = ""
+    let si: u64 = 0
+    while si < scheme_end {
+        let b = url.byte(si)
+        if !std.text.is_ascii_alpha(b) {
+            fail dev_err(.UnsupportedScheme, "dev server URL scheme contains invalid characters")
+        }
+        scheme.push_byte(std.text.ascii_lower(b))
+        si += 1
+    }
+    if scheme != "http" && scheme != "https" {
+        fail dev_err(.UnsupportedScheme, "dev server URL must use http or https")
+    }
+    let auth_start = scheme_end + 3
+    if auth_start >= n {
+        fail dev_err(.MissingHost, "dev server URL host is missing")
+    }
+    let auth_end: u64 = n
+    let path_start: u64 = n
+    let j: u64 = auth_start
+    while j < n {
+        let b = url.byte(j)
+        if b == '/' {
+            auth_end = j
+            path_start = j
+            break
+        }
+        if b == '?' || b == '#' {
+            fail dev_err(.InvalidPath, "dev server URL must not include a query or fragment")
+        }
+        j += 1
+    }
+    if auth_end == auth_start {
+        fail dev_err(.MissingHost, "dev server URL host is missing")
+    }
+    let ak: u64 = auth_start
+    while ak < auth_end {
+        if url.byte(ak) == '@' {
+            fail dev_err(.CredentialsRejected, "dev server URL must not contain credentials")
+        }
+        ak += 1
+    }
+    let host = ""
+    let port_start: u64 = 0
+    let port_end: u64 = 0
+    let has_port = false
+    if url.byte(auth_start) == '[' {
+        let close: u64 = auth_end
+        let q: u64 = auth_start + 1
+        while q < auth_end {
+            if url.byte(q) == ']' {
+                close = q
+                break
+            }
+            q += 1
+        }
+        if close == auth_end || close == auth_start + 1 {
+            fail dev_err(.InvalidHost, "dev server URL has an invalid bracketed IPv6 host")
+        }
+        host.push_byte('[')
+        let r: u64 = auth_start + 1
+        while r < close {
+            let b = url.byte(r)
+            if !std.text.is_ascii_hexdigit(b) && b != ':' && b != '.' {
+                fail dev_err(.InvalidHost, "dev server URL has an invalid bracketed IPv6 host")
+            }
+            host.push_byte(std.text.ascii_lower(b))
+            r += 1
+        }
+        host.push_byte(']')
+        if close + 1 < auth_end {
+            if url.byte(close + 1) != ':' {
+                fail dev_err(.InvalidHost, "dev server URL has invalid text after bracketed host")
+            }
+            has_port = true
+            port_start = close + 2
+            port_end = auth_end
+        }
+    } else {
+        let colon: u64 = auth_end
+        let q: u64 = auth_start
+        while q < auth_end {
+            let b = url.byte(q)
+            if b == ':' {
+                if colon != auth_end {
+                    fail dev_err(.InvalidHost, "dev server URL has an unbracketed IPv6 host")
+                }
+                colon = q
+            } else if !is_host_char(b) {
+                fail dev_err(.InvalidHost, "dev server URL host contains invalid characters")
+            }
+            q += 1
+        }
+        if colon == auth_start {
+            fail dev_err(.MissingHost, "dev server URL host is missing")
+        }
+        let h: u64 = auth_start
+        while h < colon {
+            let b = url.byte(h)
+            if !is_host_char(b) {
+                fail dev_err(.InvalidHost, "dev server URL host contains invalid characters")
+            }
+            if b < 128 {
+                host.push_byte(std.text.ascii_lower(b))
+            } else {
+                fail dev_err(.InvalidHost, "dev server URL host contains invalid characters")
+            }
+            h += 1
+        }
+        if host.starts_with(".") || host.ends_with(".") || host.contains("..") {
+            fail dev_err(.InvalidHost, "dev server URL host has invalid dot placement")
+        }
+        if colon != auth_end {
+            has_port = true
+            port_start = colon + 1
+            port_end = auth_end
+        }
+    }
+    let default_port: u64 = if scheme == "http" { 80 } else { 443 }
+    let port_value: u64 = if has_port {
+        parse_port_digits(url, port_start, port_end)?
+    } else {
+        default_port
+    }
+    if !is_localhost_host(host) && !allow_remote {
+        fail dev_err(.NonLocalhostHost, "dev server URL must target localhost, 127.0.0.1, or ::1 by default")
+    }
+    let path = ""
+    let p: u64 = path_start
+    while p < n {
+        let b = url.byte(p)
+        if b == '?' || b == '#' {
+            fail dev_err(.InvalidPath, "dev server URL must not include a query or fragment")
+        }
+        if b < 128 {
+            path.push_byte(b)
+        } else {
+            fail dev_err(.InvalidPath, "dev server URL path must be ASCII")
+        }
+        p += 1
+    }
+    if path.contains("..") {
+        fail dev_err(.InvalidPath, "dev server URL path must not contain parent segments")
+    }
+    let origin = ""
+    origin.push(scheme)
+    origin.push("://")
+    origin.push(host)
+    if port_value != default_port {
+        origin.push(":")
+        origin.push_u64(port_value)
+    }
+    DevServer {
+        scheme: scheme
+        host: host
+        port: port_value.to_u16()
+        origin: origin
+        path: path
+    }
+}
+
+pub fn validate_dev_url(url: str) -> DevServer fails { DevUrlError } {
+    validate_dev_url_with(url, false)?
+}
+
+pub fn dev_origin_allowlist(server: DevServer, allow_remote: bool) -> Vec<str> fails { DevUrlError } {
+    if !is_localhost_host(server.host) && !allow_remote {
+        fail dev_err(.NonLocalhostHost, "dev origin allowlist only accepts localhost targets by default")
+    }
+    let origins: Vec<str> = Vec.new()
+    origins.push("bloody://localhost")
+    origins.push("https://bloody.localhost")
+    origins.push(server.origin.clone())
+    origins
+}
+
+pub fn configure_dev_proxy(dev_url: str, listen_port: u16, allow_remote: bool) -> DevProxyConfig fails { DevUrlError } {
+    if listen_port == 0 {
+        fail dev_err(.InvalidPort, "proxy listen port must be between 1 and 65535")
+    }
+    let server = if allow_remote {
+        validate_dev_url_with(dev_url, true)?
+    } else {
+        validate_dev_url(dev_url)?
+    }
+    let origins = dev_origin_allowlist(server, allow_remote)?
+    DevProxyConfig {
+        listen_host: "127.0.0.1"
+        listen_port: listen_port
+        target_origin: server.origin.clone()
+        target_scheme: server.scheme.clone()
+        target_host: server.host.clone()
+        target_port: server.port
+        allow_remote_target: allow_remote
+        inject_dev_client: true
+        allowed_origins: origins
+    }
+}
+
+pub fn render_dev_config(config: DevProxyConfig) -> str {
+    let out = ""
+    out.push("dev_proxy_bind=${config.listen_host}:${config.listen_port}\n")
+    out.push("dev_proxy_target=${config.target_origin}\n")
+    out.push("inject_dev_client=${config.inject_dev_client}\n")
+    out.push("allowed_origins:\n")
+    for origin in config.allowed_origins {
+        out.push("  ${origin}\n")
+    }
+    out
+}
+
+priv fn dev_url_ok(url: str) -> bool {
+    match try validate_dev_url(url) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+test "dev URL accepts localhost variants with canonical origins" {
+    let local = validate_dev_url("http://localhost:5173")?
+    assert local.scheme == "http"
+    assert local.host == "localhost"
+    assert local.port == 5173
+    assert local.origin == "http://localhost:5173"
+    let loopback = validate_dev_url("https://127.0.0.1:8443/base")?
+    assert loopback.origin == "https://127.0.0.1:8443"
+    assert loopback.path == "/base"
+    let ipv6 = validate_dev_url("http://[::1]:3000")?
+    assert ipv6.host == "[::1]"
+    assert ipv6.origin == "http://[::1]:3000"
+    let default_port = validate_dev_url("http://localhost")?
+    assert default_port.port == 80
+    assert default_port.origin == "http://localhost"
+}
+
+test "dev URL rejects non-localhost hosts by default" {
+    assert !dev_url_ok("http://192.168.1.20:5173")
+    assert !dev_url_ok("https://evil.example:5173")
+    assert !dev_url_ok("http://localhost.evil.example:5173")
+    assert !dev_url_ok("http://0.0.0.0:5173")
+    assert !dev_url_ok("http://127.0.0.2:5173")
+    let remote = validate_dev_url_with("http://192.168.1.20:5173", true)?
+    assert remote.host == "192.168.1.20"
+}
+
+test "dev URL rejects malformed and unsafe inputs" {
+    assert !dev_url_ok("")
+    assert !dev_url_ok("localhost:5173")
+    assert !dev_url_ok("ftp://localhost:21")
+    assert !dev_url_ok("http://user@localhost:5173")
+    assert !dev_url_ok("http://localhost:0")
+    assert !dev_url_ok("http://localhost:70000")
+    assert !dev_url_ok("http://localhost:abc")
+    assert !dev_url_ok(" http://localhost:5173")
+    assert !dev_url_ok("http://localhost:5173\n")
+    assert !dev_url_ok("http://localhost:5173/?q=1")
+    assert !dev_url_ok("http://localhost:5173/../secret")
+}
+
+test "dev proxy config pins localhost bind and allowlist" {
+    let config = configure_dev_proxy("http://localhost:5173", 1420, false)?
+    assert config.listen_host == "127.0.0.1"
+    assert config.listen_port == 1420
+    assert config.target_origin == "http://localhost:5173"
+    assert config.target_host == "localhost"
+    assert config.target_port == 5173
+    assert config.inject_dev_client
+    assert config.allowed_origins.len() == 3
+    assert config.allowed_origins[0] == "bloody://localhost"
+    assert config.allowed_origins[1] == "https://bloody.localhost"
+    assert config.allowed_origins[2] == "http://localhost:5173"
+    let rendered = render_dev_config(config)
+    assert rendered.contains("dev_proxy_bind=127.0.0.1:1420")
+    assert rendered.contains("dev_proxy_target=http://localhost:5173")
+}
+
+test "dev proxy rejects non-localhost target unless explicitly allowed" {
+    let rejected = try configure_dev_proxy("http://10.0.0.5:5173", 1420, false)
+    match rejected {
+        .Ok(_) => assert false
+        .Err(err) => assert err.kind == .NonLocalhostHost
+    }
+    let allowed = configure_dev_proxy("http://10.0.0.5:5173", 1420, true)?
+    assert allowed.allow_remote_target
+    assert allowed.target_host == "10.0.0.5"
+}

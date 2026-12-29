@@ -1,0 +1,234 @@
+// Embedded custom-protocol asset registry with path normalization, MIME detection, and CSP.
+namespace web_core
+
+pub const DEFAULT_CSP: str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; frame-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+pub const MAX_ASSET_PATH_LEN: u64 = 4096
+pub const FALLBACK_MIME: str = "application/octet-stream"
+
+pub struct Asset {
+    pub path: str
+    pub body: Vec<u8>
+    pub mime: str
+}
+
+pub struct AssetRegistry {
+    priv assets: Vec<Asset>
+}
+
+pub struct ProtocolResponse {
+    pub status: u32
+    pub mime: str
+    pub csp: str
+    pub body: Vec<u8>
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn ends_with_ci(path: str, suffix: str) -> bool {
+    let n = path.len()
+    let m = suffix.len()
+    if m > n {
+        return false
+    }
+    let start = n - m
+    let i: u64 = 0
+    while i < m {
+        if ascii_lower(path.byte(start + i)) != ascii_lower(suffix.byte(i)) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+pub fn mime_for_path(path: str) -> str {
+    if ends_with_ci(path, ".html") { return "text/html" }
+    if ends_with_ci(path, ".js") || ends_with_ci(path, ".mjs") { return "text/javascript" }
+    if ends_with_ci(path, ".css") { return "text/css" }
+    if ends_with_ci(path, ".json") { return "application/json" }
+    if ends_with_ci(path, ".svg") { return "image/svg+xml" }
+    if ends_with_ci(path, ".png") { return "image/png" }
+    if ends_with_ci(path, ".ico") { return "image/x-icon" }
+    if ends_with_ci(path, ".wasm") { return "application/wasm" }
+    if ends_with_ci(path, ".txt") { return "text/plain" }
+    FALLBACK_MIME
+}
+
+priv fn hex_value(b: u8) -> i32 {
+    if b >= 48 && b <= 57 { return (b - 48).to_i32() }
+    if b >= 97 && b <= 102 { return (b - 87).to_i32() }
+    if b >= 65 && b <= 70 { return (b - 55).to_i32() }
+    -1
+}
+
+priv fn has_control_bytes(raw: [u8]) -> bool {
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        if b < 32 || b == 127 {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+priv fn has_unsafe_path_bytes(raw: [u8]) -> bool {
+    if has_control_bytes(raw) {
+        return true
+    }
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == 37 {
+            if i + 2 >= raw.len() {
+                return true
+            }
+            let hi = hex_value(raw[i + 1])
+            let lo = hex_value(raw[i + 2])
+            if hi < 0 || lo < 0 {
+                return true
+            }
+            let decoded = (hi * 16 + lo).to_u8()
+            if decoded == 46 || decoded == 47 || decoded == 92 || decoded == 0 || decoded < 32 || decoded == 127 {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    false
+}
+
+priv fn strip_query_and_fragment(raw: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let q = std.bytes.find_byte(bytes, 0, bytes.len(), 63)
+    let h = std.bytes.find_byte(bytes, 0, bytes.len(), 35)
+    let end = std.num.min(q, h)
+    raw[0..end].clone()
+}
+
+pub fn normalize_asset_path(raw: str) -> Option<str> {
+    if raw.len() == 0 {
+        return .None
+    }
+    let raw_bytes = std.bytes.of_str(raw)
+    if has_control_bytes(raw_bytes) {
+        return .None
+    }
+    let path_part = if raw.starts_with("bloody://") {
+        let rest = raw[9..]
+        let slash = std.bytes.find_byte(rest, 0, rest.len(), 47)
+        let query = std.bytes.find_byte(rest, 0, rest.len(), 63)
+        let fragment = std.bytes.find_byte(rest, 0, rest.len(), 35)
+        let mark = std.num.min(slash, std.num.min(query, fragment))
+        let host = rest[0..mark]
+        if host != "localhost" {
+            return .None
+        }
+        if mark < rest.len() && rest.byte(mark) == 47 {
+            rest[mark..].clone()
+        } else {
+            "/"
+        }
+    } else if raw.starts_with("https://") {
+        let rest = raw[8..]
+        let slash = std.bytes.find_byte(rest, 0, rest.len(), 47)
+        let query = std.bytes.find_byte(rest, 0, rest.len(), 63)
+        let fragment = std.bytes.find_byte(rest, 0, rest.len(), 35)
+        let mark = std.num.min(slash, std.num.min(query, fragment))
+        let host = rest[0..mark]
+        if host != "bloody.localhost" {
+            return .None
+        }
+        if mark < rest.len() && rest.byte(mark) == 47 {
+            rest[mark..].clone()
+        } else {
+            "/"
+        }
+    } else if raw.starts_with("/") {
+        raw.clone()
+    } else {
+        return .None
+    }
+    let trimmed = strip_query_and_fragment(path_part)
+    if trimmed.len() == 0 || trimmed.len() > MAX_ASSET_PATH_LEN {
+        return .None
+    }
+    let trimmed_bytes = std.bytes.of_str(trimmed)
+    if has_unsafe_path_bytes(trimmed_bytes) {
+        return .None
+    }
+    if !is_safe_asset_path(trimmed_bytes) {
+        return .None
+    }
+    if trimmed == "/" {
+        return .Some("/index.html")
+    }
+    .Some(trimmed)
+}
+
+pub fn AssetRegistry.new() -> AssetRegistry {
+    AssetRegistry { assets: [] }
+}
+
+pub fn AssetRegistry.len(r: AssetRegistry) -> u64 {
+    r.assets.len()
+}
+
+pub fn AssetRegistry.register(mut r: AssetRegistry, path: str, body: [u8], mime: str) -> bool {
+    let normalized = normalize_asset_path(path)
+    let .Some(canon) = normalized else { return false }
+    let i: u64 = 0
+    while i < r.assets.len() {
+        if r.assets[i].path == canon {
+            return false
+        }
+        i = i + 1
+    }
+    let owned: Vec<u8> = []
+    owned.push_bytes(body)
+    let resolved_mime = if mime.len() == 0 { mime_for_path(canon) } else { mime.clone() }
+    r.assets.push(Asset {
+        path: canon,
+        body: owned,
+        mime: resolved_mime,
+    })
+    true
+}
+
+pub fn AssetRegistry.register_typed(mut r: AssetRegistry, path: str, body: [u8]) -> bool {
+    let normalized = normalize_asset_path(path)
+    let .Some(canon) = normalized else { return false }
+    let mime = mime_for_path(canon)
+    r.register(canon, body, mime)
+}
+
+pub fn ProtocolResponse.bad_request() -> ProtocolResponse {
+    ProtocolResponse { status: 400, mime: "text/plain", csp: DEFAULT_CSP, body: [] }
+}
+
+pub fn ProtocolResponse.not_found() -> ProtocolResponse {
+    ProtocolResponse { status: 404, mime: "text/plain", csp: DEFAULT_CSP, body: [] }
+}
+
+pub fn AssetRegistry.resolve(r: AssetRegistry, raw: str) -> ProtocolResponse {
+    let normalized = normalize_asset_path(raw)
+    let .Some(path) = normalized else {
+        return ProtocolResponse.bad_request()
+    }
+    let i: u64 = 0
+    while i < r.assets.len() {
+        if r.assets[i].path == path {
+            let asset = r.assets[i]
+            return ProtocolResponse {
+                status: 200,
+                mime: asset.mime.clone(),
+                csp: DEFAULT_CSP,
+                body: asset.body.clone(),
+            }
+        }
+        i = i + 1
+    }
+    ProtocolResponse.not_found()
+}

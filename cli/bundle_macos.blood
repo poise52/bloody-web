@@ -1,0 +1,527 @@
+// macOS .app bundle planning, validation, Info.plist generation, and codegen-free packaging.
+namespace cli
+
+@derive(Copy, Eq, Show)
+priv enum MacBundleErrorKind {
+    InvalidAppName
+    InvalidBundleId
+    InvalidVersion
+    InvalidOutDir
+    InvalidBinaryPath
+    MissingBinary
+    MissingIcon
+    IoFailed
+}
+
+@derive(Eq, Show)
+priv struct MacBundleError {
+    pub kind: MacBundleErrorKind
+    pub detail: str
+}
+
+priv fn mac_bundle_err(kind: MacBundleErrorKind, detail: str) -> MacBundleError {
+    MacBundleError { kind: kind, detail: detail.clone() }
+}
+
+@derive(Eq, Show)
+priv struct MacBundleConfig {
+    pub app_name: str
+    pub bundle_id: str
+    pub version: str
+    pub binary_path: str
+    pub icon_path: str
+    pub out_dir: str
+    pub codesign_identity: str
+    pub create_dmg: bool
+}
+
+@derive(Eq, Show)
+priv struct MacBundlePlan {
+    pub app_name: str
+    pub app_dir: str
+    pub app_path: str
+    pub contents_dir: str
+    pub macos_dir: str
+    pub resources_dir: str
+    pub info_plist_path: str
+    pub pkg_info_path: str
+    pub executable_path: str
+    pub icon_path: str
+    pub dmg_path: str
+    pub info_plist: str
+    pub pkg_info: str
+    pub codesign_argv: Vec<str>
+    pub dmg_argv: Vec<str>
+}
+
+priv fn is_valid_app_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > 128 {
+        return false
+    }
+    if name == "." || name == ".." {
+        return false
+    }
+    if name.byte(0) == '.' {
+        return false
+    }
+    if name.byte(n - 1) == ' ' {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = name.byte(i)
+        if b < 32 || b > 126 {
+            return false
+        }
+        if b == '/' || b == '\\' || b == ':' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_valid_bundle_id(bundle_id: str) -> bool {
+    let n = bundle_id.len()
+    if n == 0 || n > 155 {
+        return false
+    }
+    let parts = bundle_id.split(".")
+    if parts.len() < 2 {
+        return false
+    }
+    for part in parts {
+        let m = part.len()
+        if m == 0 || m > 63 {
+            return false
+        }
+        if !std.text.is_ascii_alpha(part.byte(0)) {
+            return false
+        }
+        let last = part.byte(m - 1)
+        if !std.text.is_ascii_alnum(last) {
+            return false
+        }
+        let i: u64 = 0
+        while i < m {
+            let b = part.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '-' {
+                return false
+            }
+            i += 1
+        }
+    }
+    true
+}
+
+priv fn is_ident_chars(s: str) -> bool {
+    let n = s.len()
+    if n == 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_numeric_ident(s: str) -> bool {
+    let n = s.len()
+    if n == 0 {
+        return false
+    }
+    if n > 1 && s.byte(0) == '0' {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        if !std.text.is_ascii_digit(s.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_valid_numeric_core(s: str) -> bool {
+    if !is_numeric_ident(s) {
+        return false
+    }
+    true
+}
+
+priv fn is_valid_semver_core(version: str) -> bool {
+    let parts = version.split(".")
+    if parts.len() != 3 {
+        return false
+    }
+    for part in parts {
+        if !is_valid_numeric_core(part) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_prerelease(text: str) -> bool {
+    let parts = text.split(".")
+    for part in parts {
+        if !is_ident_chars(part) {
+            return false
+        }
+        let all_digits = true
+        let i: u64 = 0
+        while i < part.len() {
+            if !std.text.is_ascii_digit(part.byte(i)) {
+                all_digits = false
+                break
+            }
+            i += 1
+        }
+        if all_digits && !is_numeric_ident(part) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_build_meta(text: str) -> bool {
+    let parts = text.split(".")
+    for part in parts {
+        if !is_ident_chars(part) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_char(s: str, target: u8) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_valid_version(version: str) -> bool {
+    let n = version.len()
+    if n == 0 || n > 128 {
+        return false
+    }
+    let pre_pos: Option<u64> = find_char(version, '-')
+    let plus_pos: Option<u64> = find_char(version, '+')
+    if pre_pos is .Some(h) {
+        if plus_pos is .Some(p) {
+            if h > p {
+                return false
+            }
+        }
+    }
+    let core_end = if pre_pos is .Some(h) {
+        h
+    } else if plus_pos is .Some(p) {
+        p
+    } else {
+        n
+    }
+    if core_end == 0 {
+        return false
+    }
+    if !is_valid_semver_core(version[0..core_end]) {
+        return false
+    }
+    if pre_pos is .Some(h) {
+        let pre_end = if plus_pos is .Some(p) {
+            p
+        } else {
+            n
+        }
+        if h + 1 >= pre_end {
+            return false
+        }
+        if !is_valid_prerelease(version[(h + 1)..pre_end]) {
+            return false
+        }
+    }
+    if plus_pos is .Some(p) {
+        if p + 1 >= n {
+            return false
+        }
+        if !is_valid_build_meta(version[(p + 1)..n]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_app_name(name: str) -> bool {
+    is_valid_app_name(name)
+}
+
+priv fn validate_bundle_id(bundle_id: str) -> bool {
+    is_valid_bundle_id(bundle_id)
+}
+
+priv fn validate_version(version: str) -> bool {
+    is_valid_version(version)
+}
+
+priv fn xml_escape(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c == 38 {
+            out.push("&amp;")
+        } else if c == 60 {
+            out.push("&lt;")
+        } else if c == 62 {
+            out.push("&gt;")
+        } else if c == 34 {
+            out.push("&quot;")
+        } else if c == 39 {
+            out.push("&apos;")
+        } else if c == 9 || c == 10 || c == 13 || c >= 32 {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn basename(path: str) -> str {
+    let n = path.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if path.byte(i) == '/' {
+            start = i + 1
+        }
+        i += 1
+    }
+    path[start..n].clone()
+}
+
+priv fn path_is_safe(path: str) -> bool {
+    let n = path.len()
+    if n == 0 || n > 512 {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = path.byte(i)
+        if b < 32 || b == 127 || b == '\\' {
+            return false
+        }
+        i += 1
+    }
+    for segment in path.split("/") {
+        if segment == ".." {
+            return false
+        }
+    }
+    true
+}
+
+priv fn render_info_plist(config: MacBundleConfig) -> str {
+    let executable = basename(config.binary_path)
+    let escaped_name = xml_escape(config.app_name)
+    let escaped_id = xml_escape(config.bundle_id)
+    let escaped_version = xml_escape(config.version)
+    let escaped_exec = xml_escape(executable)
+    let out = ""
+    out.push("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    out.push("<plist version=\"1.0\">\n")
+    out.push("<dict>\n")
+    out.push("  <key>CFBundleName</key>\n")
+    out.push("  <string>${escaped_name}</string>\n")
+    out.push("  <key>CFBundleIdentifier</key>\n")
+    out.push("  <string>${escaped_id}</string>\n")
+    out.push("  <key>CFBundleExecutable</key>\n")
+    out.push("  <string>${escaped_exec}</string>\n")
+    out.push("  <key>CFBundleVersion</key>\n")
+    out.push("  <string>${escaped_version}</string>\n")
+    out.push("  <key>CFBundleShortVersionString</key>\n")
+    out.push("  <string>${escaped_version}</string>\n")
+    out.push("  <key>CFBundlePackageType</key>\n")
+    out.push("  <string>APPL</string>\n")
+    if config.icon_path.len() > 0 {
+        let icon_name = icon_resource_name(config.icon_path)
+        out.push("  <key>CFBundleIconFile</key>\n")
+        out.push("  <string>${xml_escape(icon_name)}</string>\n")
+    }
+    out.push("  <key>LSMinimumSystemVersion</key>\n")
+    out.push("  <string>11.0</string>\n")
+    out.push("  <key>NSHighResolutionCapable</key>\n")
+    out.push("  <true/>\n")
+    out.push("  <key>NSAppTransportSecurity</key>\n")
+    out.push("  <dict>\n")
+    out.push("    <key>NSAllowsArbitraryLoads</key>\n")
+    out.push("    <false/>\n")
+    out.push("    <key>NSAllowsLocalNetworking</key>\n")
+    out.push("    <true/>\n")
+    out.push("  </dict>\n")
+    out.push("</dict>\n")
+    out.push("</plist>\n")
+    out
+}
+
+priv fn info_plist(config: MacBundleConfig) -> str {
+    render_info_plist(config)
+}
+
+priv fn icon_resource_name(icon_path: str) -> str {
+    let base = basename(icon_path)
+    if base.ends_with(".icns") {
+        base
+    } else {
+        "AppIcon.icns"
+    }
+}
+
+priv fn io_failed(detail: str) -> MacBundleError {
+    mac_bundle_err(.IoFailed, detail)
+}
+
+priv fn codesign_argv(config: MacBundleConfig, app_dir: str) -> Vec<str> {
+    let identity = if config.codesign_identity.len() == 0 {
+        "-"
+    } else {
+        config.codesign_identity.clone()
+    }
+    let argv: Vec<str> = Vec.new()
+    argv.push("codesign")
+    argv.push("--force")
+    argv.push("--deep")
+    argv.push("--sign")
+    argv.push(identity)
+    argv.push(app_dir.clone())
+    argv
+}
+
+priv fn dmg_argv(config: MacBundleConfig, app_dir: str, dmg_path: str) -> Vec<str> {
+    let argv: Vec<str> = Vec.new()
+    argv.push("hdiutil")
+    argv.push("create")
+    argv.push("-volname")
+    argv.push(config.app_name.clone())
+    argv.push("-srcfolder")
+    argv.push(app_dir.clone())
+    argv.push("-ov")
+    argv.push("-format")
+    argv.push("UDZO")
+    argv.push(dmg_path.clone())
+    argv
+}
+
+priv fn bundle_macos_app(config: MacBundleConfig) -> MacBundlePlan needs { std.sys.Fs } fails { MacBundleError } {
+    if !is_valid_app_name(config.app_name) {
+        fail mac_bundle_err(.InvalidAppName, "app name must be non-empty, path-safe, and XML-safe")
+    }
+    if !is_valid_bundle_id(config.bundle_id) {
+        fail mac_bundle_err(.InvalidBundleId, "bundle id must be reverse-DNS ASCII such as com.example.app")
+    }
+    if !is_valid_version(config.version) {
+        fail mac_bundle_err(.InvalidVersion, "version must be a semantic version such as 1.2.3")
+    }
+    if !path_is_safe(config.out_dir) {
+        fail mac_bundle_err(.InvalidOutDir, "output directory must be non-empty and path-safe")
+    }
+    if !path_is_safe(config.binary_path) {
+        fail mac_bundle_err(.InvalidBinaryPath, "binary path must be non-empty and path-safe")
+    }
+    let executable_name = basename(config.binary_path)
+    if executable_name.len() == 0 || !is_valid_app_name(executable_name) {
+        fail mac_bundle_err(.InvalidBinaryPath, "binary path must end with a safe executable name")
+    }
+    let binary = match try std.sys.Fs.read(config.binary_path) {
+        .Ok(bytes) => bytes
+        .Err(_) => fail mac_bundle_err(.MissingBinary, "failed to read binary at the configured path")
+    }
+    let has_icon = config.icon_path.len() > 0
+    let icon_bytes: Vec<u8> = if has_icon {
+        if !path_is_safe(config.icon_path) {
+            fail mac_bundle_err(.InvalidBinaryPath, "icon path must be non-empty and path-safe")
+        }
+        match try std.sys.Fs.read(config.icon_path) {
+            .Ok(bytes) => bytes
+            .Err(_) => fail mac_bundle_err(.MissingIcon, "failed to read icon at the configured path")
+        }
+    } else {
+        Vec.new()
+    }
+    let app_dir = std.path.join(config.out_dir, "${config.app_name}.app")
+    let contents_dir = std.path.join(app_dir, "Contents")
+    let macos_dir = std.path.join(contents_dir, "MacOS")
+    let resources_dir = std.path.join(contents_dir, "Resources")
+    let info_plist_path = std.path.join(contents_dir, "Info.plist")
+    let pkg_info_path = std.path.join(contents_dir, "PkgInfo")
+    let executable_path = std.path.join(macos_dir, executable_name)
+    match try std.sys.Fs.make_dir_all(macos_dir) {
+        .Ok(_) => {}
+        .Err(_) => fail io_failed("failed to create Contents/MacOS directory")
+    }
+    match try std.sys.Fs.make_dir_all(resources_dir) {
+        .Ok(_) => {}
+        .Err(_) => fail io_failed("failed to create Contents/Resources directory")
+    }
+    let plist = render_info_plist(config)
+    let pkg_info = "APPL????"
+    match try std.sys.Fs.write(executable_path, binary) {
+        .Ok(_) => {}
+        .Err(_) => fail io_failed("failed to write bundle executable")
+    }
+    match try std.sys.Fs.write(info_plist_path, std.bytes.of_str(plist)) {
+        .Ok(_) => {}
+        .Err(_) => fail io_failed("failed to write Info.plist")
+    }
+    match try std.sys.Fs.write(pkg_info_path, std.bytes.of_str(pkg_info)) {
+        .Ok(_) => {}
+        .Err(_) => fail io_failed("failed to write PkgInfo")
+    }
+    let icon_dest = if has_icon {
+        let dest = std.path.join(resources_dir, icon_resource_name(config.icon_path))
+        match try std.sys.Fs.write(dest, icon_bytes) {
+            .Ok(_) => {}
+            .Err(_) => fail io_failed("failed to write bundle icon")
+        }
+        dest
+    } else {
+        ""
+    }
+    let dmg_path = if config.create_dmg {
+        std.path.join(config.out_dir, "${config.app_name}.dmg")
+    } else {
+        ""
+    }
+    let sign_argv = codesign_argv(config, app_dir)
+    let dmg_cmd = if config.create_dmg {
+        dmg_argv(config, app_dir, dmg_path)
+    } else {
+        Vec.new()
+    }
+    MacBundlePlan {
+        app_name: config.app_name.clone()
+        app_dir: app_dir.clone()
+        app_path: app_dir.clone()
+        contents_dir: contents_dir
+        macos_dir: macos_dir
+        resources_dir: resources_dir
+        info_plist_path: info_plist_path
+        pkg_info_path: pkg_info_path
+        executable_path: executable_path
+        icon_path: icon_dest
+        dmg_path: dmg_path
+        info_plist: plist
+        pkg_info: pkg_info
+        codesign_argv: sign_argv
+        dmg_argv: dmg_cmd
+    }
+}

@@ -1,0 +1,413 @@
+// Pure headless origin allowlist, per-window command ACL, and path scope glob guard.
+namespace web_core
+
+@derive(Copy, Eq)
+pub struct OriginPolicy {
+    priv allow_dev: bool
+    priv dev_port: u16
+}
+
+pub fn OriginPolicy.default() -> OriginPolicy {
+    OriginPolicy { allow_dev: false, dev_port: 0 }
+}
+
+pub fn OriginPolicy.with_dev_port(p: OriginPolicy, port: u16) -> OriginPolicy {
+    if port == 0 {
+        return OriginPolicy { allow_dev: false, dev_port: 0 }
+    }
+    OriginPolicy { allow_dev: true, dev_port: port }
+}
+
+pub fn OriginPolicy.allows(p: OriginPolicy, origin: str) -> bool {
+    if eq_exact(origin, "bloody://localhost") {
+        return true
+    }
+    if eq_exact(origin, "https://bloody.localhost") {
+        return true
+    }
+    if !p.allow_dev {
+        return false
+    }
+    if matches_dev_origin(origin, "http://127.0.0.1:", p.dev_port) {
+        return true
+    }
+    matches_dev_origin(origin, "http://localhost:", p.dev_port)
+}
+
+priv fn eq_exact(a: str, b: str) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn matches_dev_origin(origin: str, prefix: str, port: u16) -> bool {
+    let plen = prefix.len()
+    let olen = origin.len()
+    if olen <= plen {
+        return false
+    }
+    let i: u64 = 0
+    while i < plen {
+        if origin.byte(i) != prefix.byte(i) {
+            return false
+        }
+        i = i + 1
+    }
+    let digits = olen - plen
+    if digits > 5 {
+        return false
+    }
+    if digits > 1 && origin.byte(plen) == 48 {
+        return false
+    }
+    let value: u32 = 0
+    let j: u64 = plen
+    while j < olen {
+        let b = origin.byte(j)
+        if b < 48 || b > 57 {
+            return false
+        }
+        value = value * 10 + (b - 48).to_u32()
+        if value > 65535 {
+            return false
+        }
+        j = j + 1
+    }
+    value == port.to_u32()
+}
+
+pub fn is_valid_command_name(command: str) -> bool {
+    let n = command.len()
+    if n == 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = command.byte(i)
+        let alpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        let digit = b >= 48 && b <= 57
+        let punct = b == 46 || b == 95 || b == 45 || b == 58 || b == 47
+        if !alpha && !digit && !punct {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+pub struct CommandAcl {
+    priv window_id: u64
+    priv main_frame_only: bool
+    priv commands: Vec<str>
+}
+
+pub fn CommandAcl.new(window_id: u64) -> CommandAcl {
+    CommandAcl {
+        window_id: window_id
+        main_frame_only: true
+        commands: Vec.new<str>()
+    }
+}
+
+pub fn CommandAcl.window_id(a: CommandAcl) -> u64 {
+    a.window_id
+}
+
+pub fn CommandAcl.is_main_frame_only(a: CommandAcl) -> bool {
+    a.main_frame_only
+}
+
+pub fn CommandAcl.set_main_frame_only(mut a: CommandAcl, enabled: bool) {
+    a.main_frame_only = enabled
+}
+
+pub fn CommandAcl.allow(mut a: CommandAcl, command: str) -> bool {
+    if !is_valid_command_name(command) {
+        return false
+    }
+    if CommandAcl.allows_command(a, command) {
+        return false
+    }
+    a.commands.push(command.clone())
+    true
+}
+
+pub fn CommandAcl.allows_command(a: CommandAcl, command: str) -> bool {
+    if !is_valid_command_name(command) {
+        return false
+    }
+    let n = a.commands.len()
+    let i: u64 = 0
+    while i < n {
+        if eq_exact(a.commands[i], command) {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub fn CommandAcl.allows(
+    a: CommandAcl,
+    window_id: u64,
+    command: str,
+    is_main_frame: bool,
+) -> bool {
+    if a.window_id == 0 || window_id == 0 || window_id != a.window_id {
+        return false
+    }
+    if a.main_frame_only && !is_main_frame {
+        return false
+    }
+    CommandAcl.allows_command(a, command)
+}
+
+pub fn CommandAcl.authorize(
+    a: CommandAcl,
+    policy: OriginPolicy,
+    window_id: u64,
+    origin: str,
+    command: str,
+    is_main_frame: bool,
+) -> bool {
+    OriginPolicy.allows(policy, origin)
+        && CommandAcl.allows(a, window_id, command, is_main_frame)
+}
+
+@derive(Copy)
+priv struct Segment {
+    priv start: u64
+    priv end: u64
+    priv next: u64
+}
+
+pub fn is_safe_scope_path(path: str) -> bool {
+    let n = path.len()
+    if n == 0 || path.byte(0) != 47 {
+        return false
+    }
+    if n == 1 {
+        return true
+    }
+    let seg_start: u64 = 1
+    let i: u64 = 1
+    while i <= n {
+        let at_end = i == n
+        let slash = !at_end && path.byte(i) == 47
+        if at_end || slash {
+            let seg_len = i - seg_start
+            if seg_len == 0 {
+                return false
+            }
+            if seg_len == 1 && path.byte(seg_start) == 46 {
+                return false
+            }
+            if seg_len == 2 && path.byte(seg_start) == 46 && path.byte(seg_start + 1) == 46 {
+                return false
+            }
+            if slash {
+                seg_start = i + 1
+            }
+        } else {
+            let b = path.byte(i)
+            if b == 0 || b == 92 || b < 32 || b == 127 {
+                return false
+            }
+        }
+        i = i + 1
+    }
+    true
+}
+
+pub fn is_valid_scope_glob(pattern: str) -> bool {
+    let n = pattern.len()
+    if n == 0 || pattern.byte(0) != 47 {
+        return false
+    }
+    if n == 1 {
+        return true
+    }
+    let seg_start: u64 = 1
+    let i: u64 = 1
+    while i <= n {
+        let at_end = i == n
+        let slash = !at_end && pattern.byte(i) == 47
+        if at_end || slash {
+            let seg_len = i - seg_start
+            if seg_len == 0 {
+                return false
+            }
+            if seg_len == 1 && pattern.byte(seg_start) == 46 {
+                return false
+            }
+            if seg_len == 2 && pattern.byte(seg_start) == 46 && pattern.byte(seg_start + 1) == 46 {
+                return false
+            }
+            let globstar = seg_len == 2 && pattern.byte(seg_start) == 42 && pattern.byte(seg_start + 1) == 42
+            if !globstar {
+                let j: u64 = seg_start
+                while j < i {
+                    let b = pattern.byte(j)
+                    if b == 0 || b == 92 || b < 32 || b == 127 {
+                        return false
+                    }
+                    if b == 42 && j + 1 < i && pattern.byte(j + 1) == 42 {
+                        return false
+                    }
+                    j = j + 1
+                }
+            }
+            if slash {
+                seg_start = i + 1
+            }
+        }
+        i = i + 1
+    }
+    true
+}
+
+pub struct PathScope {
+    priv pattern: str
+}
+
+pub fn PathScope.new(pattern: str) -> PathScope fails { WebError } {
+    if !is_valid_scope_glob(pattern) {
+        fail WebError { kind: .InvalidPayload, detail: "invalid path scope glob pattern" }
+    }
+    PathScope { pattern: pattern.clone() }
+}
+
+pub fn PathScope.allows(s: PathScope, path: str) -> bool {
+    if !is_safe_scope_path(path) {
+        return false
+    }
+    glob_matches(s.pattern, path)
+}
+
+pub fn path_matches_scope(pattern: str, path: str) -> bool {
+    if !is_valid_scope_glob(pattern) {
+        return false
+    }
+    if !is_safe_scope_path(path) {
+        return false
+    }
+    glob_matches(pattern, path)
+}
+
+priv fn first_cursor(s: str) -> u64 {
+    if s.len() <= 1 {
+        return 0
+    }
+    1
+}
+
+priv fn next_segment(s: str, cursor: u64) -> Segment {
+    let n = s.len()
+    if cursor == 0 || cursor >= n {
+        return Segment { start: 0, end: 0, next: 0 }
+    }
+    let i = cursor
+    while i < n && s.byte(i) != 47 {
+        i = i + 1
+    }
+    let next: u64 = if i < n { i + 1 } else { 0 }
+    Segment { start: cursor, end: i, next: next }
+}
+
+priv fn is_globstar(pattern: str, seg: Segment) -> bool {
+    if seg.end - seg.start != 2 {
+        return false
+    }
+    pattern.byte(seg.start) == 42 && pattern.byte(seg.start + 1) == 42
+}
+
+priv fn match_segment(
+    pattern: str,
+    p_start: u64,
+    p_end: u64,
+    path: str,
+    t_start: u64,
+    t_end: u64,
+) -> bool {
+    let pi = p_start
+    let ti = t_start
+    let star_pi: u64 = 0
+    let star_ti: u64 = 0
+    let has_star = false
+    while ti < t_end {
+        if pi < p_end && pattern.byte(pi) == 42 {
+            has_star = true
+            star_pi = pi
+            star_ti = ti
+            pi = pi + 1
+        } else if pi < p_end && pattern.byte(pi) == path.byte(ti) {
+            pi = pi + 1
+            ti = ti + 1
+        } else if has_star {
+            pi = star_pi + 1
+            star_ti = star_ti + 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < p_end && pattern.byte(pi) == 42 {
+        pi = pi + 1
+    }
+    pi == p_end
+}
+
+priv fn glob_matches(pattern: str, path: str) -> bool {
+    let pc = first_cursor(pattern)
+    let tc = first_cursor(path)
+    let star_pc: u64 = 0
+    let star_tc: u64 = 0
+    let has_star = false
+    while tc != 0 {
+        let advanced = false
+        if pc != 0 {
+            let pseg = next_segment(pattern, pc)
+            if is_globstar(pattern, pseg) {
+                has_star = true
+                star_pc = pc
+                star_tc = tc
+                pc = pseg.next
+                advanced = true
+            } else {
+                let tseg = next_segment(path, tc)
+                if match_segment(pattern, pseg.start, pseg.end, path, tseg.start, tseg.end) {
+                    pc = pseg.next
+                    tc = tseg.next
+                    advanced = true
+                }
+            }
+        }
+        if !advanced {
+            if !has_star {
+                return false
+            }
+            let sseg = next_segment(path, star_tc)
+            let after = next_segment(pattern, star_pc)
+            star_tc = sseg.next
+            tc = star_tc
+            pc = after.next
+        }
+    }
+    while pc != 0 {
+        let pseg = next_segment(pattern, pc)
+        if !is_globstar(pattern, pseg) {
+            return false
+        }
+        pc = pseg.next
+    }
+    true
+}
