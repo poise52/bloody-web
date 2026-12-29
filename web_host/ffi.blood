@@ -7,6 +7,10 @@ pub const BW_EVENT_FOCUS: u32 = 2
 pub const BW_EVENT_CLOSE: u32 = 3
 pub const BW_EVENT_IPC_READY: u32 = 4
 pub const BW_EVENT_PROTOCOL_READY: u32 = 5
+pub const BW_EVENT_CLOSE_REQUESTED: u32 = 6
+pub const BW_EVENT_FILE_DROP: u32 = 7
+pub const BW_EVENT_THEME_CHANGED: u32 = 8
+pub const BW_EVENT_TRAY_CLICK: u32 = 9
 
 pub const BW_POLL_NONE: u32 = 0
 pub const BW_POLL_READY: u32 = 1
@@ -25,6 +29,19 @@ pub const BW_ERR_EVAL_FAILED: i32 = 8
 pub const BW_ERR_NOT_IMPLEMENTED: i32 = 9
 pub const BW_ERR_STALE_REQUEST: i32 = 10
 
+pub const BW_FEAT_WINDOW_V2: u32 = 1
+pub const BW_FEAT_DESKTOP_NATIVE: u32 = 2
+pub const BW_FEAT_WAKE: u32 = 4
+pub const BW_FEAT_FILE_DROP: u32 = 8
+
+pub const BW_THEME_SYSTEM: u32 = 0
+pub const BW_THEME_LIGHT: u32 = 1
+pub const BW_THEME_DARK: u32 = 2
+
+pub const BW_DIALOG_INFO: u32 = 0
+pub const BW_DIALOG_WARNING: u32 = 1
+pub const BW_DIALOG_ERROR: u32 = 2
+
 @repr(C)
 @derive(Copy)
 pub struct RawWebEvent {
@@ -36,8 +53,29 @@ pub struct RawWebEvent {
     pub payload_len: u64
 }
 
+@repr(C)
+@derive(Copy)
+pub struct RawRect {
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct RawMonitorInfo {
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+    pub scale_x100: u32
+    pub is_primary: u32
+}
+
 pub extern service WebHostSys {
     fn abi_version() -> u32 = "bw_abi_version"
+    fn abi_features() -> u32 = "bw_abi_features"
     fn window_create(width: u32, height: u32, flags: u32, @ptr title: [u8], title_len: u64, @ptr url: [u8], url_len: u64) -> u64 = "bw_window_create"
     fn window_pump(win: u64) -> u32 = "bw_window_pump"
     fn window_poll_event(win: u64, mut out: RawWebEvent) -> u32 = "bw_window_poll_event"
@@ -50,4 +88,39 @@ pub extern service WebHostSys {
     fn window_respond_protocol(win: u64, req_id: u64, status: u32, @ptr mime: [u8], mime_len: u64, @ptr csp: [u8], csp_len: u64, @ptr body: [u8], body_len: u64) -> i32 = "bw_window_respond_protocol"
     fn window_poll_ipc(win: u64, mut out_call_id: u64, @ptr mut origin_buf: [u8], origin_cap: u64, mut out_origin_len: u64, @ptr mut body_buf: [u8], body_cap: u64, mut out_body_len: u64) -> u32 = "bw_window_poll_ipc"
     fn window_respond_ipc(win: u64, call_id: u64, ok: u32, @ptr body: [u8], body_len: u64) -> i32 = "bw_window_respond_ipc"
+    fn window_show(win: u64) -> i32 = "bw_window_show"
+    fn window_hide(win: u64) -> i32 = "bw_window_hide"
+    fn window_focus(win: u64) -> i32 = "bw_window_focus"
+    fn window_minimize(win: u64) -> i32 = "bw_window_minimize"
+    fn window_unminimize(win: u64) -> i32 = "bw_window_unminimize"
+    fn window_maximize(win: u64) -> i32 = "bw_window_maximize"
+    fn window_unmaximize(win: u64) -> i32 = "bw_window_unmaximize"
+    fn window_set_fullscreen(win: u64, enabled: u32) -> i32 = "bw_window_set_fullscreen"
+    fn window_center(win: u64) -> i32 = "bw_window_center"
+    fn window_set_size(win: u64, width: u32, height: u32) -> i32 = "bw_window_set_size"
+    fn window_set_position(win: u64, x: i32, y: i32) -> i32 = "bw_window_set_position"
+    fn window_set_min_size(win: u64, width: u32, height: u32) -> i32 = "bw_window_set_min_size"
+    fn window_set_max_size(win: u64, width: u32, height: u32) -> i32 = "bw_window_set_max_size"
+    fn window_set_resizable(win: u64, enabled: u32) -> i32 = "bw_window_set_resizable"
+    fn window_set_decorations(win: u64, enabled: u32) -> i32 = "bw_window_set_decorations"
+    fn window_set_always_on_top(win: u64, enabled: u32) -> i32 = "bw_window_set_always_on_top"
+    fn window_set_skip_taskbar(win: u64, enabled: u32) -> i32 = "bw_window_set_skip_taskbar"
+    fn window_set_shadow(win: u64, enabled: u32) -> i32 = "bw_window_set_shadow"
+    fn window_set_theme(win: u64, theme: u32) -> i32 = "bw_window_set_theme"
+    fn window_start_dragging(win: u64) -> i32 = "bw_window_start_dragging"
+    fn window_open_devtools(win: u64) -> i32 = "bw_window_open_devtools"
+    fn window_get_rect(win: u64, mut out: RawRect) -> i32 = "bw_window_get_rect"
+    fn window_get_scale_x100(win: u64) -> u32 = "bw_window_get_scale_x100"
+    fn window_get_theme(win: u64) -> u32 = "bw_window_get_theme"
+    fn window_monitor_count(win: u64) -> u32 = "bw_window_monitor_count"
+    fn window_get_monitor(win: u64, index: u32, mut out: RawMonitorInfo) -> i32 = "bw_window_get_monitor"
+    fn window_set_close_intercept(win: u64, enabled: u32) -> i32 = "bw_window_set_close_intercept"
+    fn window_wake(win: u64) -> i32 = "bw_window_wake"
+    fn dialog_open_file(win: u64, @ptr title: [u8], title_len: u64, multiple: u32, directory: u32, @ptr mut out_buf: [u8], out_cap: u64, mut out_len: u64) -> i32 = "bw_dialog_open_file"
+    fn dialog_save_file(win: u64, @ptr title: [u8], title_len: u64, @ptr default_name: [u8], default_name_len: u64, @ptr mut out_buf: [u8], out_cap: u64, mut out_len: u64) -> i32 = "bw_dialog_save_file"
+    fn dialog_message(win: u64, @ptr title: [u8], title_len: u64, @ptr body: [u8], body_len: u64, kind: u32) -> i32 = "bw_dialog_message"
+    fn clipboard_read(@ptr mut out_buf: [u8], out_cap: u64, mut out_len: u64) -> i32 = "bw_clipboard_read"
+    fn clipboard_write(@ptr text: [u8], text_len: u64) -> i32 = "bw_clipboard_write"
+    fn notify_send(@ptr title: [u8], title_len: u64, @ptr body: [u8], body_len: u64) -> i32 = "bw_notify_send"
+    fn tray_set(win: u64, @ptr tooltip: [u8], tooltip_len: u64, @ptr menu_json: [u8], menu_json_len: u64) -> i32 = "bw_tray_set"
 }

@@ -1,0 +1,29 @@
+{
+  "name": "bloody-web-example-react-desktop",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Full-stack React 19 + Vite + TypeScript frontend with a Blood 0.0.26 desktop backend.",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit",
+    "bloody": "bloody-web"
+  },
+  "dependencies": {
+    "@bloody-web/api": "file:../../sdk",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@bloody-web/cli": "file:../../packages/cli",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.6"
+  }
+}

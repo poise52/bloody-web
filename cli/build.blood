@@ -248,6 +248,141 @@ pub fn collect_assets(root: str) -> Vec<AssetEntry> needs { std.sys.Fs } fails {
     out
 }
 
+pub struct BuildExecOutcome {
+    pub exit_code: u8
+    pub text: str
+}
+
+priv fn build_parent_dir(path: str) -> str {
+    let n = path.len()
+    let last: u64 = n
+    let i: u64 = 0
+    while i < n {
+        if path.byte(i) == '/' {
+            last = i
+        }
+        i += 1
+    }
+    if last == n {
+        return ""
+    }
+    if last == 0 {
+        return "/"
+    }
+    path[0..last].clone()
+}
+
+priv fn build_strip_output(path: str) -> bool needs { std.sys.Process } {
+    if std.os.target() is .Windows {
+        return true
+    }
+    let cmd = std.sys.command("strip")
+    if std.os.target() is .Linux {
+        std.sys.arg(mut cmd, "--strip-all")
+    }
+    std.sys.arg(mut cmd, path)
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(result) => {
+            match result.status {
+                .Code { code } => code == 0
+                .Signal { .. } => false
+                .Unknown => false
+            }
+        }
+        .Err(_) => false
+    }
+}
+
+pub fn execute_build(plan: BuildPlan) -> BuildExecOutcome needs { std.sys.Fs, std.sys.Process } {
+    let out = ""
+    let assets_exist = match try std.sys.Fs.exists(plan.assets_dir) {
+        .Ok(value) => value
+        .Err(_) => false
+    }
+    if assets_exist {
+        match try std.sys.Fs.make_dir_all("build") {
+            .Ok(_) => {}
+            .Err(_) => return BuildExecOutcome { exit_code: 1, text: "error: failed to create build directory\n" }
+        }
+        match try pack_frontend_assets(plan.assets_dir, "build/bw_assets.c") {
+            .Ok(_) => out.push("asset_pack=build/bw_assets.c\n")
+            .Err(err) => {
+                if err.kind == .EmptyAssets {
+                    out.push("asset_pack=skipped\n")
+                } else {
+                    return BuildExecOutcome { exit_code: 1, text: "error: ${err.detail}\n" }
+                }
+            }
+        }
+    }
+    let parent = build_parent_dir(plan.output)
+    if parent.len() > 0 {
+        match try std.sys.Fs.make_dir_all(parent) {
+            .Ok(_) => {}
+            .Err(_) => return BuildExecOutcome { exit_code: 1, text: "error: failed to create output directory\n" }
+        }
+    }
+    let cmd = std.sys.command("blood")
+    std.sys.arg(mut cmd, "build")
+    std.sys.arg(mut cmd, plan.entry)
+    std.sys.arg(mut cmd, "--opt")
+    std.sys.arg(mut cmd, plan.opt.flag_value())
+    std.sys.arg(mut cmd, "--lto")
+    std.sys.arg(mut cmd, plan.lto.flag_value())
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, plan.output)
+    let built = match try std.sys.Process.run_status(cmd) {
+        .Ok(value) => value
+        .Err(err) => {
+            let msg = out.clone()
+            msg.push("error: failed to invoke blood build: ${err.kind.message()}\n")
+            return BuildExecOutcome { exit_code: 1, text: msg }
+        }
+    }
+    match built.status {
+        .Code { code } => {
+            if code != 0 {
+                let msg = out.clone()
+                msg.push("error: blood build failed (exit ${code})\n")
+                if built.stderr.len() > 0 {
+                    msg.push(built.stderr)
+                } else if built.stdout.len() > 0 {
+                    msg.push(built.stdout)
+                }
+                return BuildExecOutcome { exit_code: 1, text: msg }
+            }
+        }
+        .Signal { number } => {
+            let msg = out.clone()
+            msg.push("error: blood build terminated by signal ${number}\n")
+            return BuildExecOutcome { exit_code: 1, text: msg }
+        }
+        .Unknown => {
+            let msg = out.clone()
+            msg.push("error: blood build exited with an unknown status\n")
+            return BuildExecOutcome { exit_code: 1, text: msg }
+        }
+    }
+    out.push("blood_build=ok\n")
+    if plan.release {
+        if build_strip_output(plan.output) {
+            out.push("strip=ok\n")
+        } else {
+            out.push("strip=warning\n")
+        }
+    }
+    let size = match try std.sys.Fs.stat(plan.output) {
+        .Ok(st) => st.len
+        .Err(_) => {
+            let msg = out.clone()
+            msg.push("error: failed to stat built binary\n")
+            return BuildExecOutcome { exit_code: 1, text: msg }
+        }
+    }
+    out.push("binary_size=${size}\n")
+    BuildExecOutcome { exit_code: 0, text: out }
+}
+
 test "release plan defaults to opt z and lto thin" {
     let plan = release_plan("app.main", "build/app", "dist")
     assert plan.release

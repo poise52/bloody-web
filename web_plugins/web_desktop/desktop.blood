@@ -12,6 +12,12 @@ pub const MAX_TRAY_ID_BYTES: u64 = 64
 pub const MAX_TRAY_LABEL_BYTES: u64 = 128
 pub const MAX_TRAY_SHORTCUT_BYTES: u64 = 64
 pub const MAX_TRAY_ITEMS: u64 = 64
+pub const MAX_MESSAGE_DIALOG_BODY_BYTES: u64 = 4096
+pub const MAX_NATIVE_PATH_BYTES: u64 = 65536
+
+priv const NATIVE_WINDOW_HANDLE: u64 = 0
+
+priv fn keep<T>(_v: T) {}
 
 @derive(Copy, Eq, Show)
 pub enum PlatformBackend {
@@ -93,6 +99,20 @@ pub struct TrayMenuItem {
     priv shortcut: str
 }
 
+@derive(Copy, Eq, Show)
+pub enum MessageDialogKind {
+    Info
+    Warning
+    Error
+}
+
+@derive(Eq, Show)
+pub struct MessageDialogRequest {
+    priv title: str
+    priv body: str
+    priv kind: MessageDialogKind
+}
+
 priv fn invalid_payload(detail: str) -> web_core.WebError {
     web_core.WebError { kind: .InvalidPayload, detail: detail.clone() }
 }
@@ -128,6 +148,42 @@ priv fn validate_dialog_title(title: str) -> () fails { web_core.WebError } {
     if contains_control_chars(title) {
         fail invalid_payload("dialog title contains control characters")
     }
+}
+
+priv fn validate_dialog_body(body: str) -> () fails { web_core.WebError } {
+    if body.len() > MAX_MESSAGE_DIALOG_BODY_BYTES {
+        fail invalid_payload("dialog body exceeds 4096 bytes")
+    }
+    if contains_control_chars(body) {
+        fail invalid_payload("dialog body contains control characters")
+    }
+}
+
+pub fn MessageDialogRequest.new(
+    title: str,
+    body: str,
+    kind: MessageDialogKind,
+) -> MessageDialogRequest fails { web_core.WebError } {
+    validate_dialog_title(title)?
+    validate_dialog_body(body)?
+    MessageDialogRequest { title: title.clone(), body: body.clone(), kind: kind }
+}
+
+pub fn MessageDialogRequest.title(request: MessageDialogRequest) -> str {
+    request.title.clone()
+}
+
+pub fn MessageDialogRequest.body(request: MessageDialogRequest) -> str {
+    request.body.clone()
+}
+
+pub fn MessageDialogRequest.kind(request: MessageDialogRequest) -> MessageDialogKind {
+    request.kind
+}
+
+priv fn validate_message_dialog_request(request: MessageDialogRequest) -> () fails { web_core.WebError } {
+    validate_dialog_title(request.title)?
+    validate_dialog_body(request.body)?
 }
 
 priv fn validate_dialog_filter(filter: str) -> () fails { web_core.WebError } {
@@ -451,6 +507,7 @@ priv fn validate_tray_menu(items: Vec<TrayMenuItem>) -> () fails { web_core.WebE
 pub service DesktopHost {
     fn open_file_dialog(options: FileDialogOptions) -> Option<str> fails { web_core.WebError }
     fn save_file_dialog(options: FileDialogOptions) -> Option<str> fails { web_core.WebError }
+    fn show_message_dialog(request: MessageDialogRequest) -> () fails { web_core.WebError }
     fn notify(request: NotificationRequest) -> () fails { web_core.WebError }
     fn clipboard_read() -> str fails { web_core.WebError }
     fn clipboard_write(text: ClipboardText) -> () fails { web_core.WebError }
@@ -504,6 +561,10 @@ pub layer DesktopHostStub: DesktopHost {
         dialog_result(options, "save.txt")
     }
 
+    fn show_message_dialog(request: MessageDialogRequest) -> () fails { web_core.WebError } {
+        validate_message_dialog_request(request)?
+    }
+
     fn notify(request: NotificationRequest) -> () fails { web_core.WebError } {
         validate_notification_request(request)?
     }
@@ -526,41 +587,308 @@ pub layer DesktopHostStub: DesktopHost {
     }
 }
 
-pub layer DesktopHostPortal: DesktopHost {
-    let state: std.sync.Shared<std.sync.Mutex<DesktopState>> =
-        std.sync.Shared.new_mutex<DesktopState>(DesktopState { clipboard: "" })
+priv fn native_error(rc: i32, detail: str) -> web_core.WebError {
+    web_core.WebError { kind: web_core.WebErrorKind.from_code(rc), detail: detail.clone() }
+}
 
+priv fn native_check(rc: i32, detail: str) -> () fails { web_core.WebError } {
+    if rc != 0 {
+        fail native_error(rc, detail)
+    }
+}
+
+priv fn decode_native_text(raw: [u8], detail: str) -> str fails { web_core.WebError } {
+    try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => fail invalid_payload(detail)
+    }
+}
+
+priv fn message_dialog_kind_code(kind: MessageDialogKind) -> u32 {
+    match kind {
+        .Info => web_host.BW_DIALOG_INFO
+        .Warning => web_host.BW_DIALOG_WARNING
+        .Error => web_host.BW_DIALOG_ERROR
+    }
+}
+
+priv fn tray_menu_json(items: Vec<TrayMenuItem>) -> str {
+    if items.len() == 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(items.len() * 96)
+    out.push_byte('[')
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_str("{\"id\":")
+        out.push_str(web_core.json_quote(items[i].id))
+        out.push_str(",\"label\":")
+        out.push_str(web_core.json_quote(items[i].label))
+        out.push_str(",\"shortcut\":")
+        out.push_str(web_core.json_quote(items[i].shortcut))
+        out.push_byte('}')
+        i += 1
+    }
+    out.push_byte(']')
+    out.to_str() ?? ""
+}
+
+priv fn native_open_file(
+    window: u64,
+    options: FileDialogOptions,
+) -> Option<str> needs { web_host.WebHostSys } fails { web_core.WebError } {
+    ensure_capability(current_backend(), .FileDialogs)?
+    validate_file_dialog_options(options)?
+    let title_bytes = std.bytes.of_str(options.title)
+    defer keep(title_bytes)
+    let out_buf = Vec.filled<u8>(MAX_NATIVE_PATH_BYTES, 0)
+    defer keep(out_buf)
+    let out_len = 0
+    let rc = web_host.WebHostSys.dialog_open_file(
+        window,
+        title_bytes.view_of(),
+        title_bytes.len(),
+        0,
+        0,
+        mut out_buf.view_of_mut(),
+        MAX_NATIVE_PATH_BYTES,
+        mut out_len,
+    )
+    native_check(rc, "open file dialog failed")?
+    if out_len == 0 {
+        return .None
+    }
+    if out_len > MAX_NATIVE_PATH_BYTES {
+        fail invalid_payload("open file dialog result exceeds 65536 bytes")
+    }
+    let path = decode_native_text(out_buf[0..out_len], "open file dialog result is not valid UTF-8")?
+    .Some(path)
+}
+
+priv fn native_save_file(
+    window: u64,
+    options: FileDialogOptions,
+) -> Option<str> needs { web_host.WebHostSys } fails { web_core.WebError } {
+    ensure_capability(current_backend(), .FileDialogs)?
+    validate_file_dialog_options(options)?
+    let title_bytes = std.bytes.of_str(options.title)
+    defer keep(title_bytes)
+    let default_name_bytes = std.bytes.of_str("save.txt")
+    defer keep(default_name_bytes)
+    let out_buf = Vec.filled<u8>(MAX_NATIVE_PATH_BYTES, 0)
+    defer keep(out_buf)
+    let out_len = 0
+    let rc = web_host.WebHostSys.dialog_save_file(
+        window,
+        title_bytes.view_of(),
+        title_bytes.len(),
+        default_name_bytes.view_of(),
+        default_name_bytes.len(),
+        mut out_buf.view_of_mut(),
+        MAX_NATIVE_PATH_BYTES,
+        mut out_len,
+    )
+    native_check(rc, "save file dialog failed")?
+    if out_len == 0 {
+        return .None
+    }
+    if out_len > MAX_NATIVE_PATH_BYTES {
+        fail invalid_payload("save file dialog result exceeds 65536 bytes")
+    }
+    let path = decode_native_text(out_buf[0..out_len], "save file dialog result is not valid UTF-8")?
+    .Some(path)
+}
+
+priv fn native_message_dialog(
+    window: u64,
+    request: MessageDialogRequest,
+) -> () needs { web_host.WebHostSys } fails { web_core.WebError } {
+    ensure_capability(current_backend(), .FileDialogs)?
+    validate_message_dialog_request(request)?
+    let title_bytes = std.bytes.of_str(request.title)
+    defer keep(title_bytes)
+    let body_bytes = std.bytes.of_str(request.body)
+    defer keep(body_bytes)
+    let rc = web_host.WebHostSys.dialog_message(
+        window,
+        title_bytes.view_of(),
+        title_bytes.len(),
+        body_bytes.view_of(),
+        body_bytes.len(),
+        message_dialog_kind_code(request.kind),
+    )
+    native_check(rc, "message dialog failed")?
+}
+
+priv fn native_notify(
+    request: NotificationRequest,
+) -> () needs { web_host.WebHostSys } fails { web_core.WebError } {
+    ensure_capability(current_backend(), .Notifications)?
+    validate_notification_request(request)?
+    let title_bytes = std.bytes.of_str(request.title)
+    defer keep(title_bytes)
+    let body_bytes = std.bytes.of_str(request.body)
+    defer keep(body_bytes)
+    let rc = web_host.WebHostSys.notify_send(
+        title_bytes.view_of(),
+        title_bytes.len(),
+        body_bytes.view_of(),
+        body_bytes.len(),
+    )
+    native_check(rc, "notify failed")?
+}
+
+priv fn native_clipboard_read() -> str needs { web_host.WebHostSys } fails { web_core.WebError } {
+    ensure_capability(current_backend(), .Clipboard)?
+    let out_buf = Vec.filled<u8>(MAX_CLIPBOARD_BYTES, 0)
+    defer keep(out_buf)
+    let out_len = 0
+    let rc = web_host.WebHostSys.clipboard_read(
+        mut out_buf.view_of_mut(),
+        MAX_CLIPBOARD_BYTES,
+        mut out_len,
+    )
+    native_check(rc, "clipboard read failed")?
+    if out_len > MAX_CLIPBOARD_BYTES {
+        fail invalid_payload("clipboard text exceeds 1 MiB limit")
+    }
+    if out_len == 0 {
+        return ""
+    }
+    decode_native_text(out_buf[0..out_len], "clipboard text is not valid UTF-8")?
+}
+
+priv fn native_clipboard_write(
+    text: ClipboardText,
+) -> () needs { web_host.WebHostSys } fails { web_core.WebError } {
+    ensure_capability(current_backend(), .Clipboard)?
+    validate_clipboard_text(text.text)?
+    let text_bytes = std.bytes.of_str(text.text)
+    defer keep(text_bytes)
+    let rc = web_host.WebHostSys.clipboard_write(text_bytes.view_of(), text_bytes.len())
+    native_check(rc, "clipboard write failed")?
+}
+
+priv fn native_set_tray_menu(
+    window: u64,
+    items: Vec<TrayMenuItem>,
+) -> () needs { web_host.WebHostSys } fails { web_core.WebError } {
+    ensure_capability(current_backend(), .TrayMenu)?
+    validate_tray_menu(items)?
+    let menu_text = tray_menu_json(items)
+    let menu_bytes = std.bytes.of_str(menu_text)
+    defer keep(menu_bytes)
+    let tooltip_bytes = std.bytes.of_str("")
+    defer keep(tooltip_bytes)
+    let rc = web_host.WebHostSys.tray_set(
+        window,
+        tooltip_bytes.view_of(),
+        tooltip_bytes.len(),
+        menu_bytes.view_of(),
+        menu_bytes.len(),
+    )
+    native_check(rc, "set tray menu failed")?
+}
+
+pub layer DesktopHostNative: DesktopHost needs { web_host.WebHostSys } {
     fn open_file_dialog(options: FileDialogOptions) -> Option<str> fails { web_core.WebError } {
-        ensure_capability(current_backend(), .FileDialogs)?
-        validate_file_dialog_options(options)?
-        dialog_result(options, "open.txt")
+        native_open_file(NATIVE_WINDOW_HANDLE, options)?
     }
 
     fn save_file_dialog(options: FileDialogOptions) -> Option<str> fails { web_core.WebError } {
-        ensure_capability(current_backend(), .FileDialogs)?
-        validate_file_dialog_options(options)?
-        dialog_result(options, "save.txt")
+        native_save_file(NATIVE_WINDOW_HANDLE, options)?
+    }
+
+    fn show_message_dialog(request: MessageDialogRequest) -> () fails { web_core.WebError } {
+        native_message_dialog(NATIVE_WINDOW_HANDLE, request)?
     }
 
     fn notify(request: NotificationRequest) -> () fails { web_core.WebError } {
-        ensure_capability(current_backend(), .Notifications)?
-        validate_notification_request(request)?
+        native_notify(request)?
     }
 
     fn clipboard_read() -> str fails { web_core.WebError } {
-        ensure_capability(current_backend(), .Clipboard)?
-        state_read_clipboard(state)
+        native_clipboard_read()?
     }
 
     fn clipboard_write(text: ClipboardText) -> () fails { web_core.WebError } {
-        ensure_capability(current_backend(), .Clipboard)?
-        validate_clipboard_text(text.text)?
-        state_write_clipboard(state, text.text)
+        native_clipboard_write(text)?
     }
 
     fn set_tray_menu(items: Vec<TrayMenuItem>) -> () fails { web_core.WebError } {
-        ensure_capability(current_backend(), .TrayMenu)?
-        validate_tray_menu(items)?
+        native_set_tray_menu(NATIVE_WINDOW_HANDLE, items)?
+    }
+
+    fn backend_kind() -> PlatformBackend {
+        current_backend()
+    }
+}
+
+pub layer DesktopHostNativeWindow(move window: u64): DesktopHost needs { web_host.WebHostSys } {
+    fn open_file_dialog(options: FileDialogOptions) -> Option<str> fails { web_core.WebError } {
+        native_open_file(window, options)?
+    }
+
+    fn save_file_dialog(options: FileDialogOptions) -> Option<str> fails { web_core.WebError } {
+        native_save_file(window, options)?
+    }
+
+    fn show_message_dialog(request: MessageDialogRequest) -> () fails { web_core.WebError } {
+        native_message_dialog(window, request)?
+    }
+
+    fn notify(request: NotificationRequest) -> () fails { web_core.WebError } {
+        native_notify(request)?
+    }
+
+    fn clipboard_read() -> str fails { web_core.WebError } {
+        native_clipboard_read()?
+    }
+
+    fn clipboard_write(text: ClipboardText) -> () fails { web_core.WebError } {
+        native_clipboard_write(text)?
+    }
+
+    fn set_tray_menu(items: Vec<TrayMenuItem>) -> () fails { web_core.WebError } {
+        native_set_tray_menu(window, items)?
+    }
+
+    fn backend_kind() -> PlatformBackend {
+        current_backend()
+    }
+}
+
+pub layer DesktopHostPortal: DesktopHost needs { web_host.WebHostSys } {
+    fn open_file_dialog(options: FileDialogOptions) -> Option<str> fails { web_core.WebError } {
+        native_open_file(NATIVE_WINDOW_HANDLE, options)?
+    }
+
+    fn save_file_dialog(options: FileDialogOptions) -> Option<str> fails { web_core.WebError } {
+        native_save_file(NATIVE_WINDOW_HANDLE, options)?
+    }
+
+    fn show_message_dialog(request: MessageDialogRequest) -> () fails { web_core.WebError } {
+        native_message_dialog(NATIVE_WINDOW_HANDLE, request)?
+    }
+
+    fn notify(request: NotificationRequest) -> () fails { web_core.WebError } {
+        native_notify(request)?
+    }
+
+    fn clipboard_read() -> str fails { web_core.WebError } {
+        native_clipboard_read()?
+    }
+
+    fn clipboard_write(text: ClipboardText) -> () fails { web_core.WebError } {
+        native_clipboard_write(text)?
+    }
+
+    fn set_tray_menu(items: Vec<TrayMenuItem>) -> () fails { web_core.WebError } {
+        native_set_tray_menu(NATIVE_WINDOW_HANDLE, items)?
     }
 
     fn backend_kind() -> PlatformBackend {

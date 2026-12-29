@@ -6,5 +6,9 @@ Package {
     test_caps: []
     deps: [
         Dep { name: "web_core" }
+        Dep { name: "web_host", allow_ffi: true }
     ]
+    ffi: Ffi {
+        symbols: ["bw_*"]
+    }
 }

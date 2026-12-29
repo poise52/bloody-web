@@ -330,6 +330,41 @@ priv fn dev_url_ok(url: str) -> bool {
     }
 }
 
+pub struct DevExecResult {
+    pub ok: bool
+    pub detail: str
+}
+
+pub fn dev_run_before_command(command_text: str) -> DevExecResult needs { std.sys.Process } {
+    let program = if std.os.target() is .Windows {
+        "cmd"
+    } else {
+        "sh"
+    }
+    let cmd = std.sys.command(program)
+    if std.os.target() is .Windows {
+        std.sys.arg(mut cmd, "/C")
+    } else {
+        std.sys.arg(mut cmd, "-c")
+    }
+    std.sys.arg(mut cmd, command_text)
+    let result = match try std.sys.Process.run_status(cmd) {
+        .Ok(value) => value
+        .Err(err) => return DevExecResult { ok: false, detail: "failed to start dev command: ${err.kind.message()}" }
+    }
+    match result.status {
+        .Code { code } => {
+            if code == 0 {
+                DevExecResult { ok: true, detail: "" }
+            } else {
+                DevExecResult { ok: false, detail: "dev command exited with code ${code}: ${result.stderr}" }
+            }
+        }
+        .Signal { .. } => DevExecResult { ok: false, detail: "dev command terminated by signal" }
+        .Unknown => DevExecResult { ok: false, detail: "dev command exited with an unknown status" }
+    }
+}
+
 test "dev URL accepts localhost variants with canonical origins" {
     let local = validate_dev_url("http://localhost:5173")?
     assert local.scheme == "http"

@@ -1,0 +1,379 @@
+// Blood backend for the React desktop example serving CSP assets and secured IPC commands.
+namespace example_react_desktop
+
+priv const INDEX_HTML: str = """
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>bloody-web React Desktop</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<main>
+<h1>bloody-web React Desktop</h1>
+<p id="status" role="status" aria-live="polite">Starting</p>
+<div class="actions">
+<button id="ping" type="button">Ping backend</button>
+<button id="info" type="button">Load app info</button>
+</div>
+<pre id="reply" aria-live="polite">-</pre>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>
+"""
+
+priv const APP_JS: str = """
+(function () {
+    var nextId = 1;
+    var status = document.getElementById("status");
+    var reply = document.getElementById("reply");
+    var pingButton = document.getElementById("ping");
+    var infoButton = document.getElementById("info");
+
+    function formatValue(value) {
+        if (typeof value === "string") {
+            return value;
+        }
+        return JSON.stringify(value, null, 2);
+    }
+
+    function call(cmd) {
+        var requestId = nextId;
+        nextId = nextId + 1;
+        status.textContent = "Calling " + cmd;
+        window.__BLOODY_POST__({ id: requestId, cmd: cmd, params: {} })
+            .then(function (raw) {
+                var text = typeof raw === "string" ? raw : JSON.stringify(raw);
+                var parsed = JSON.parse(text);
+                var value = parsed.result !== undefined ? formatValue(parsed.result) : parsed.error.message;
+                reply.textContent = String(value);
+                status.textContent = "Ready";
+            })
+            .catch(function (error) {
+                status.textContent = "Failed: " + String(error);
+            });
+    }
+
+    if (pingButton) {
+        pingButton.addEventListener("click", function () { call("ping"); });
+    }
+    if (infoButton) {
+        infoButton.addEventListener("click", function () { call("app_info"); });
+    }
+    call("ping");
+})();
+"""
+
+priv const STYLE_CSS: str = """
+:root {
+    color-scheme: light dark;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+body {
+    margin: 0;
+    min-height: 100vh;
+    display: grid;
+    place-items: center;
+    background: #0f172a;
+    color: #e2e8f0;
+}
+main {
+    width: min(34rem, 90vw);
+    padding: 2rem;
+    border-radius: 1rem;
+    background: #1e293b;
+    box-shadow: 0 1rem 3rem rgba(0, 0, 0, 0.35);
+}
+h1 {
+    margin: 0 0 0.5rem;
+    font-size: 1.5rem;
+}
+.actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    margin: 0.75rem 0 1rem;
+}
+button {
+    padding: 0.6rem 1rem;
+    border: 0;
+    border-radius: 0.5rem;
+    background: #38bdf8;
+    color: #082f49;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+}
+button:hover {
+    background: #7dd3fc;
+}
+button:disabled {
+    opacity: 0.65;
+    cursor: progress;
+}
+#status {
+    margin: 0.35rem 0;
+    font-weight: 600;
+}
+#reply {
+    margin: 0.75rem 0 0;
+    padding: 0.75rem;
+    border-radius: 0.5rem;
+    background: #0f172a;
+    color: #7dd3fc;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+"""
+
+priv const PING_BODY: str = "{\"pong\":true,\"message\":\"pong from Blood\"}"
+priv const APP_INFO_BODY: str = "{\"app\":\"example_react_desktop\",\"version\":\"0.1.0\",\"backend\":\"blood 0.0.26\",\"commands\":[\"ping\",\"app_info\"]}"
+priv const ACL_WINDOW_ID: u64 = 7
+
+priv fn ping_handler(call: web_core.IpcCall) -> web_core.HandlerOutcome {
+    let _ = call
+    web_core.HandlerOutcome.Ok { body: PING_BODY }
+}
+
+priv fn app_info_handler(call: web_core.IpcCall) -> web_core.HandlerOutcome {
+    let _ = call
+    web_core.HandlerOutcome.Ok { body: APP_INFO_BODY }
+}
+
+pub fn build_assets() -> web_core.AssetRegistry {
+    let assets = web_core.AssetRegistry.new()
+    let html = std.bytes.of_str(INDEX_HTML)
+    let js = std.bytes.of_str(APP_JS)
+    let css = std.bytes.of_str(STYLE_CSS)
+    let _ = assets.register_typed("/index.html", html)
+    let _ = assets.register_typed("/app.js", js)
+    let _ = assets.register_typed("/style.css", css)
+    assets
+}
+
+pub fn build_commands() -> web_core.CommandRegistry {
+    let commands = web_core.CommandRegistry.new()
+    let _ = commands.register_public("ping", .Object, ping_handler)
+    let _ = commands.register_public("app_info", .Object, app_info_handler)
+    commands
+}
+
+priv fn build_policy() -> web_core.OriginPolicy {
+    web_core.OriginPolicy.default()
+}
+
+priv fn build_acl(window_id: u64) -> web_core.CommandAcl {
+    let acl = web_core.CommandAcl.new(window_id)
+    acl.set_main_frame_only(true)
+    let _ = acl.allow("ping")
+    let _ = acl.allow("app_info")
+    acl
+}
+
+priv fn run() -> u8 needs { web_host.WebHostSys } {
+    let assets = build_assets()
+    if assets.len() != 3 {
+        return 1
+    }
+    let commands = build_commands()
+    if commands.len() != 2 {
+        return 1
+    }
+    let config = web_core.WindowConfig.default_window("bloody-web React Desktop", "bloody://localhost/")
+    let win = try {
+        web_host.WebWindow.open(config)?
+    } catch {
+        web_core.WebError { .. } => return 1,
+    }
+    defer win.close()
+    let policy = build_policy()
+    let acl = build_acl(win.raw())
+    let grants: [str] = []
+    while win.pump_with_security(assets, commands, policy, acl, grants) {}
+    0
+}
+
+pub fn main() -> u8 {
+    provide { web_host.WebHostSys } {
+        run()
+    }
+}
+
+test "embedded react desktop assets are served with strict CSP" {
+    let assets = build_assets()
+    assert assets.len() == 3
+
+    let root = assets.resolve("bloody://localhost/")
+    assert root.status == 200
+    assert root.mime == "text/html"
+    assert root.csp == web_core.DEFAULT_CSP
+    let html = std.text.from_utf8_slice(root.body.view_of())?
+    assert html.starts_with("<!doctype html>")
+    assert html.contains("href=\"/style.css\"")
+    assert html.contains("src=\"/app.js\"")
+    assert html.contains("id=\"ping\"")
+    assert html.contains("id=\"info\"")
+    assert !html.contains("<script>")
+    assert !html.contains("<style>")
+    assert !html.contains("style=")
+    assert !html.contains("onclick")
+
+    let css = assets.resolve("/style.css")
+    assert css.status == 200
+    assert css.mime == "text/css"
+    assert css.csp == web_core.DEFAULT_CSP
+    let css_text = std.text.from_utf8_slice(css.body.view_of())?
+    assert css_text.contains("background: #1e293b")
+    assert css_text.contains(".actions")
+
+    let js = assets.resolve("/app.js")
+    assert js.status == 200
+    assert js.mime == "text/javascript"
+    assert js.csp == web_core.DEFAULT_CSP
+    let js_text = std.text.from_utf8_slice(js.body.view_of())?
+    assert js_text.contains("__BLOODY_POST__")
+    assert js_text.contains("ping")
+    assert js_text.contains("app_info")
+
+    assert assets.resolve("/missing.js").status == 404
+    assert assets.resolve("/../secret").status == 400
+}
+
+test "JSON-RPC commands return ping and app info payloads" {
+    let commands = build_commands()
+    assert commands.len() == 2
+
+    let ping = commands.dispatch(b"{\"id\":1,\"cmd\":\"ping\",\"params\":{}}", [])
+    assert ping.id == 1
+    assert ping.ok
+    assert ping.body.contains("\"jsonrpc\":\"2.0\"")
+    assert ping.body.contains("\"pong\":true")
+    assert ping.body.contains("pong from Blood")
+
+    let info = commands.dispatch(b"{\"id\":2,\"cmd\":\"app_info\",\"params\":{}}", [])
+    assert info.id == 2
+    assert info.ok
+    assert info.body.contains("\"app\":\"example_react_desktop\"")
+    assert info.body.contains("\"version\":\"0.1.0\"")
+    assert info.body.contains("\"commands\":[\"ping\",\"app_info\"]")
+
+    let missing_params = commands.dispatch(b"{\"id\":3,\"cmd\":\"app_info\"}", [])
+    assert !missing_params.ok
+    assert missing_params.body.contains("\"code\":-32602")
+
+    let unknown = commands.dispatch(b"{\"id\":4,\"cmd\":\"nope\",\"params\":{}}", [])
+    assert !unknown.ok
+    assert unknown.body.contains("\"code\":-32601")
+}
+
+test "origin policy and command ACL enforce main-frame-only IPC" {
+    let policy = build_policy()
+    let acl = build_acl(ACL_WINDOW_ID)
+    let commands = build_commands()
+    let grants: [str] = []
+
+    assert acl.is_main_frame_only()
+    assert acl.allows(ACL_WINDOW_ID, "ping", true)
+    assert acl.allows(ACL_WINDOW_ID, "app_info", true)
+    assert !acl.allows(ACL_WINDOW_ID, "ping", false)
+    assert !acl.allows(ACL_WINDOW_ID, "secret", true)
+    assert !acl.authorize(policy, ACL_WINDOW_ID, "http://localhost:5173", "ping", true)
+    assert acl.authorize(policy, ACL_WINDOW_ID, "bloody://localhost", "ping", true)
+
+    let allowed = web_host.dispatch_ipc_checked(
+        ACL_WINDOW_ID,
+        "bloody://localhost",
+        true,
+        b"{\"id\":10,\"cmd\":\"ping\",\"params\":{}}",
+        policy,
+        acl,
+        commands,
+        grants,
+    )
+    assert allowed.ok
+    assert allowed.body.contains("\"pong\":true")
+
+    let allowed_info = web_host.dispatch_ipc_checked(
+        ACL_WINDOW_ID,
+        "https://bloody.localhost",
+        true,
+        b"{\"id\":11,\"cmd\":\"app_info\",\"params\":{}}",
+        policy,
+        acl,
+        commands,
+        grants,
+    )
+    assert allowed_info.ok
+    assert allowed_info.body.contains("\"app\":\"example_react_desktop\"")
+
+    let subframe = web_host.dispatch_ipc_checked(
+        ACL_WINDOW_ID,
+        "bloody://localhost",
+        false,
+        b"{\"id\":12,\"cmd\":\"ping\",\"params\":{}}",
+        policy,
+        acl,
+        commands,
+        grants,
+    )
+    assert !subframe.ok
+    assert subframe.body.contains("\"code\":-32001")
+    assert subframe.body.contains("command not authorized")
+
+    let foreign_origin = web_host.dispatch_ipc_checked(
+        ACL_WINDOW_ID,
+        "https://evil.example",
+        true,
+        b"{\"id\":13,\"cmd\":\"ping\",\"params\":{}}",
+        policy,
+        acl,
+        commands,
+        grants,
+    )
+    assert !foreign_origin.ok
+    assert foreign_origin.body.contains("\"code\":-32001")
+    assert foreign_origin.body.contains("origin not allowed")
+
+    let dev_origin = web_host.dispatch_ipc_checked(
+        ACL_WINDOW_ID,
+        "http://localhost:5173",
+        true,
+        b"{\"id\":14,\"cmd\":\"ping\",\"params\":{}}",
+        policy,
+        acl,
+        commands,
+        grants,
+    )
+    assert !dev_origin.ok
+    assert dev_origin.body.contains("origin not allowed")
+
+    let wrong_window = web_host.dispatch_ipc_checked(
+        99,
+        "bloody://localhost",
+        true,
+        b"{\"id\":15,\"cmd\":\"ping\",\"params\":{}}",
+        policy,
+        acl,
+        commands,
+        grants,
+    )
+    assert !wrong_window.ok
+    assert wrong_window.body.contains("command not authorized")
+
+    let denied_command = web_host.dispatch_ipc_checked(
+        ACL_WINDOW_ID,
+        "bloody://localhost",
+        true,
+        b"{\"id\":16,\"cmd\":\"secret\",\"params\":{}}",
+        policy,
+        acl,
+        commands,
+        grants,
+    )
+    assert !denied_command.ok
+    assert denied_command.body.contains("command not authorized")
+}

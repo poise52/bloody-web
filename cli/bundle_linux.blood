@@ -13,6 +13,7 @@ pub enum LinuxBundleErrorKind {
     InvalidBinaryName
     InvalidPath
     IoFailed
+    ProcessFailed
 }
 
 @derive(Eq, Show)
@@ -72,6 +73,17 @@ pub struct AppDirLayout {
 pub struct LinuxCommandPlan {
     pub program: str
     pub args: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct LinuxBundleExecution {
+    pub deb: DebianLayout
+    pub appdir: AppDirLayout
+    pub deb_output: str
+    pub appimage_output: str
+    pub dry_run: bool
+    pub executed: bool
+    pub commands: Vec<Vec<str>>
 }
 
 priv fn linux_err(kind: LinuxBundleErrorKind, detail: str) -> LinuxBundleError {
@@ -557,4 +569,80 @@ priv fn appimagetool_plan(appdir: str, output_appimage: str) -> LinuxCommandPlan
     args.push(appdir.clone())
     args.push(output_appimage.clone())
     LinuxCommandPlan { program: "appimagetool", args: args }
+}
+
+priv fn linux_command_argv(plan: LinuxCommandPlan) -> Vec<str> {
+    let argv = Vec.new<str>()
+    argv.push(plan.program.clone())
+    let i: u64 = 0
+    while i < plan.args.len() {
+        argv.push(plan.args[i].clone())
+        i += 1
+    }
+    argv
+}
+
+priv fn linux_check_process_status(out: std.sys.Output) -> () fails { LinuxBundleError } {
+    if out.timed_out {
+        fail linux_err(.ProcessFailed, "Linux bundle command timed out")
+    }
+    match out.status {
+        .Code { code } => {
+            if code != 0 {
+                fail linux_err(.ProcessFailed, "Linux bundle command exited with a non-zero status")
+            }
+        }
+        .Signal { .. } => fail linux_err(.ProcessFailed, "Linux bundle command terminated by a signal")
+        .Unknown => fail linux_err(.ProcessFailed, "Linux bundle command ended with an unknown status")
+    }
+}
+
+priv fn linux_run_plan(plan: LinuxCommandPlan) -> () needs { std.sys.Process } fails { LinuxBundleError } {
+    if plan.program.len() == 0 {
+        fail linux_err(.ProcessFailed, "Linux bundle command program must not be empty")
+    }
+    let argv = linux_command_argv(plan)
+    let cmd = std.sys.argv_command(argv)
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(value) => value
+        .Err(_) => fail linux_err(.ProcessFailed, "failed to spawn Linux bundle command")
+    }
+    linux_check_process_status(out)?
+}
+
+priv fn execute_linux_bundle(
+    config: LinuxBundleConfig,
+    out_dir: str,
+    dry_run: bool,
+) -> LinuxBundleExecution needs { std.sys.Fs, std.sys.Process } fails { LinuxBundleError } {
+    if !linux_is_safe_path(out_dir) {
+        fail linux_err(.InvalidPath, "Linux bundle output directory must be a safe path")
+    }
+    validate_linux_bundle_config(config)?
+    let deb_root = std.path.join(out_dir, "deb")
+    let appdir_root = std.path.join(out_dir, "AppDir")
+    let deb_output = std.path.join(out_dir, "${config.package_name}_${config.version}_${config.arch}.deb")
+    let appimage_output = std.path.join(out_dir, "${config.package_name}_${config.version}_${config.arch}.AppImage")
+    let deb_layout = stage_debian_package(config, deb_root)?
+    let appdir_layout = build_appimage_appdir(config, appdir_root)?
+    let deb_plan = dpkg_deb_plan(deb_layout.root, deb_output)
+    let appimage_plan = appimagetool_plan(appdir_layout.root, appimage_output)
+    let commands: Vec<Vec<str>> = Vec.new()
+    commands.push(linux_command_argv(deb_plan))
+    commands.push(linux_command_argv(appimage_plan))
+    let executed = false
+    if !dry_run {
+        linux_run_plan(deb_plan)?
+        linux_run_plan(appimage_plan)?
+        executed = true
+    }
+    LinuxBundleExecution {
+        deb: deb_layout
+        appdir: appdir_layout
+        deb_output: deb_output
+        appimage_output: appimage_output
+        dry_run: dry_run
+        executed: executed
+        commands: commands
+    }
 }

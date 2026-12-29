@@ -2,7 +2,7 @@
   "name": "@bloody-web/e2e",
   "version": "0.1.0",
   "private": true,
-  "description": "Playwright end-to-end smoke suite for the bloody-web starter templates.",
+  "description": "Playwright end-to-end smoke suite for all five bloody-web starter templates and @bloody-web/api v2 contracts.",
   "license": "MIT",
   "type": "module",
   "engines": {

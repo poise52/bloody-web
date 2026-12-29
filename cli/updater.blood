@@ -27,6 +27,9 @@ pub enum UpdateErrorKind {
     Downgrade
     NotNewer
     SignatureInvalid
+    InvalidPath
+    IoFailed
+    HashMismatch
 }
 
 @derive(Eq, Show)
@@ -328,6 +331,67 @@ priv fn decode_signature(signature_hex: str) -> [u8; 64] fails { UpdateError } {
         std.Malformed { .. } => fail update_error(.InvalidSignatureFormat, "signature_hex is not valid hex"),
     }
     signature
+}
+
+priv fn update_path_is_safe(path: str) -> bool {
+    let n = path.len()
+    if n == 0 || n > 512 {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = path.byte(i)
+        if b < 32 || b == 127 {
+            return false
+        }
+        i += 1
+    }
+    for segment in path.split("/") {
+        if segment == ".." {
+            return false
+        }
+    }
+    for segment in path.split("\\") {
+        if segment == ".." {
+            return false
+        }
+    }
+    true
+}
+
+priv fn verify_update_bytes(manifest: UpdateManifest, payload_bytes: [u8]) -> () fails { UpdateError } {
+    if !is_strict_hex(manifest.sha256_hex, SHA256_HEX_LEN) {
+        fail update_error(.InvalidHashFormat, "manifest sha256_hex must be exactly 64 hex characters")
+    }
+    let actual = std.enc.hex_32(std.crypto.sha256(payload_bytes))
+    let expected = std.text.ascii_lower_str(manifest.sha256_hex)
+    if actual != expected {
+        fail update_error(.HashMismatch, "downloaded update payload does not match the manifest sha256 digest")
+    }
+    ()
+}
+
+priv fn atomic_replace_binary(staging_path: str, target_path: str) -> () needs { std.sys.Fs } fails { UpdateError } {
+    if !update_path_is_safe(staging_path) {
+        fail update_error(.InvalidPath, "staging path must be non-empty and must not contain parent segments or control characters")
+    }
+    if !update_path_is_safe(target_path) {
+        fail update_error(.InvalidPath, "target path must be non-empty and must not contain parent segments or control characters")
+    }
+    if staging_path == target_path {
+        fail update_error(.InvalidPath, "staging and target paths must differ")
+    }
+    let present = match try std.sys.Fs.exists(staging_path) {
+        .Ok(value) => value
+        .Err(_) => fail update_error(.IoFailed, "failed to inspect staged update binary")
+    }
+    if !present {
+        fail update_error(.IoFailed, "staged update binary does not exist")
+    }
+    match try std.sys.Fs.rename(staging_path, target_path) {
+        .Ok(_) => {}
+        .Err(_) => fail update_error(.IoFailed, "failed to atomically replace update binary")
+    }
 }
 
 priv fn evaluate_update(

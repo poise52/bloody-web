@@ -267,50 +267,158 @@ test "DesktopHostPortal capability gate fails closed for headless backend" {
 
 @target(os: "macos")
 test "DesktopHostPortal selects macOS native backend" {
-    provide { DesktopHostPortal } {
+    provide { web_host.WebHostSys, DesktopHostPortal } {
         assert DesktopHost.backend_kind() == .MacOsNative
-        let options = FileDialogOptions.new("Open", Vec.new<str>(), "/sandbox")?
-        assert DesktopHost.open_file_dialog(options)?.is_some()
     }
 }
 
 @target(os: "windows")
 test "DesktopHostPortal selects Windows native backend" {
-    provide { DesktopHostPortal } {
+    provide { web_host.WebHostSys, DesktopHostPortal } {
         assert DesktopHost.backend_kind() == .WindowsNative
-        let options = FileDialogOptions.new("Open", Vec.new<str>(), "/sandbox")?
-        assert DesktopHost.open_file_dialog(options)?.is_some()
     }
 }
 
 @target(os: "linux")
 test "DesktopHostPortal selects Linux xdg portal fallback backend" {
-    provide { DesktopHostPortal } {
+    provide { web_host.WebHostSys, DesktopHostPortal } {
         assert DesktopHost.backend_kind() == .LinuxXdgPortal
-        let options = FileDialogOptions.new("Open", Vec.new<str>(), "/sandbox")?
-        assert DesktopHost.open_file_dialog(options)?.is_some()
     }
 }
 
-test "DesktopHostPortal checks capabilities and runs desktop operations" {
+test "DesktopHostPortal checks capabilities and rejects invalid dialog input" {
     if std.os.target() is .Wasm {
         return
     }
-    provide { DesktopHostPortal } {
+    provide { web_host.WebHostSys, DesktopHostPortal } {
         assert DesktopHost.backend_kind() == current_backend()
-        let filters: Vec<str> = ["*.txt"]
-        let options = FileDialogOptions.new("Save file", filters, "/sandbox")?
-        match DesktopHost.save_file_dialog(options)? {
-            .Some(path) => assert path == "/sandbox/save.txt"
-            .None => assert false
+        let bad_options = FileDialogOptions {
+            title: "bad\ntitle"
+            filters: Vec.new<str>()
+            default_dir: "/sandbox"
         }
-        let request = NotificationRequest.new("Portal", "Ready")?
-        DesktopHost.notify(request)?
-        let clip = ClipboardText.new("portal clipboard")?
-        DesktopHost.clipboard_write(clip)?
-        assert DesktopHost.clipboard_read()? == "portal clipboard"
-        let items = Vec.new<TrayMenuItem>()
-        items.push(TrayMenuItem.new("quit", "Quit", "CmdOrCtrl+Q")?)
-        DesktopHost.set_tray_menu(items)?
+        let rejected = try {
+            let _ = DesktopHost.save_file_dialog(bad_options)?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert rejected
+    }
+}
+
+test "MessageDialogRequest sanitizes title body and kind" {
+    let request = MessageDialogRequest.new("Alert", "Body text", .Warning)?
+    assert MessageDialogRequest.title(request) == "Alert"
+    assert MessageDialogRequest.body(request) == "Body text"
+    assert MessageDialogRequest.kind(request) == .Warning
+    let empty_body = MessageDialogRequest.new("Alert", "", .Info)?
+    assert MessageDialogRequest.body(empty_body) == ""
+    let bad_title = try {
+        let _ = MessageDialogRequest.new("", "body", .Info)?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert bad_title
+    let bad_body = try {
+        let _ = MessageDialogRequest.new("title", "bad\nbody", .Error)?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert bad_body
+    let long_body = try {
+        let _ = MessageDialogRequest.new("title", repeated_text(MAX_MESSAGE_DIALOG_BODY_BYTES + 1), .Info)?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert long_body
+}
+
+test "DesktopHostStub validates message dialogs headlessly" {
+    provide { DesktopHostStub } {
+        let request = MessageDialogRequest.new("Build", "Done", .Info)?
+        DesktopHost.show_message_dialog(request)?
+        let bad_request = MessageDialogRequest { title: "Title", body: "bad\x00body", kind: .Info }
+        let rejected = try {
+            DesktopHost.show_message_dialog(bad_request)?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert rejected
+    }
+}
+
+test "DesktopHostNative validates inputs and rejects null window handles safely" {
+    if std.os.target() is .Wasm {
+        return
+    }
+    provide { web_host.WebHostSys, DesktopHostNative } {
+        assert DesktopHost.backend_kind() == current_backend()
+        let bad_options = FileDialogOptions {
+            title: "bad\ntitle"
+            filters: Vec.new<str>()
+            default_dir: "/sandbox"
+        }
+        let rejected_open = try {
+            let _ = DesktopHost.open_file_dialog(bad_options)?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert rejected_open
+        let rejected_save = try {
+            let _ = DesktopHost.save_file_dialog(bad_options)?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert rejected_save
+        let bad_message = MessageDialogRequest { title: "Title", body: "bad\nbody", kind: .Info }
+        let rejected_message = try {
+            DesktopHost.show_message_dialog(bad_message)?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert rejected_message
+        let bad_notify = NotificationRequest { title: "title", body: "bad\x00body" }
+        let rejected_notify = try {
+            DesktopHost.notify(bad_notify)?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert rejected_notify
+        let oversized = ClipboardText { text: repeated_text(MAX_CLIPBOARD_BYTES + 1) }
+        let rejected_clipboard = try {
+            DesktopHost.clipboard_write(oversized)?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert rejected_clipboard
+        let duplicate = Vec.new<TrayMenuItem>()
+        duplicate.push(TrayMenuItem.new("same", "First", "")?)
+        duplicate.push(TrayMenuItem.new("same", "Second", "")?)
+        let rejected_tray = try {
+            DesktopHost.set_tray_menu(duplicate)?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert rejected_tray
+        let valid_items = Vec.new<TrayMenuItem>()
+        valid_items.push(TrayMenuItem.new("quit", "Quit", "CmdOrCtrl+Q")?)
+        let null_handle_tray = try {
+            DesktopHost.set_tray_menu(valid_items)?
+            false
+        } catch {
+            err => err.kind == .InvalidHandle
+        }
+        assert null_handle_tray
     }
 }

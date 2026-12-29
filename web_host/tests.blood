@@ -110,6 +110,47 @@ test "WebHostSys reports bw_abi version 1 and matching codes" {
     }
 }
 
+test "WebHostSys reports ABI v2 feature bits and v2 constants" {
+    provide { WebHostSys } {
+        let features = WebHostSys.abi_features()
+        assert (features & BW_FEAT_WINDOW_V2) != 0
+        assert (features & BW_FEAT_DESKTOP_NATIVE) != 0
+        assert (features & BW_FEAT_WAKE) != 0
+        assert (features & BW_FEAT_FILE_DROP) == 0
+        assert BW_FEAT_WINDOW_V2 == 1
+        assert BW_FEAT_DESKTOP_NATIVE == 2
+        assert BW_FEAT_WAKE == 4
+        assert BW_FEAT_FILE_DROP == 8
+        assert BW_EVENT_CLOSE_REQUESTED == 6
+        assert BW_EVENT_FILE_DROP == 7
+        assert BW_EVENT_THEME_CHANGED == 8
+        assert BW_EVENT_TRAY_CLICK == 9
+        assert BW_THEME_SYSTEM == 0
+        assert BW_THEME_LIGHT == 1
+        assert BW_THEME_DARK == 2
+        assert BW_DIALOG_INFO == 0
+        assert BW_DIALOG_WARNING == 1
+        assert BW_DIALOG_ERROR == 2
+        let rect = RawRect { x: -10, y: 20, width: 640, height: 480 }
+        let rect_copy = rect
+        assert rect_copy.x == -10
+        assert rect_copy.y == 20
+        assert rect_copy.width == 640
+        assert rect_copy.height == 480
+        let monitor = RawMonitorInfo {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            scale_x100: 200,
+            is_primary: 1,
+        }
+        let monitor_copy = monitor
+        assert monitor_copy.scale_x100 == 200
+        assert monitor_copy.is_primary == 1
+    }
+}
+
 test "WebHostLive delegates abi_version through WebView service" {
     provide { WebHostSys, WebHostLive } {
         assert web_core.WebView.backend_name() == "native-host"
@@ -266,6 +307,253 @@ test "WebWindow methods are safe on invalid handle 0" {
         }
         assert ipc_respond_failed
     }
+}
+
+test "ABI v2 native calls reject harness null handle without crashing" {
+    provide { WebHostSys } {
+        assert WebHostSys.window_show(0) == BW_ERR_INVALID_HANDLE
+        assert WebHostSys.window_hide(0) == BW_ERR_INVALID_HANDLE
+        assert WebHostSys.window_focus(0) == BW_ERR_INVALID_HANDLE
+        assert WebHostSys.window_minimize(0) == BW_ERR_INVALID_HANDLE
+        assert WebHostSys.window_unminimize(0) == BW_ERR_INVALID_HANDLE
+        assert WebHostSys.window_maximize(0) == BW_ERR_INVALID_HANDLE
+        assert WebHostSys.window_unmaximize(0) == BW_ERR_INVALID_HANDLE
+        assert WebHostSys.window_set_fullscreen(0, 1) == BW_ERR_INVALID_HANDLE
+        assert WebHostSys.window_center(0) == BW_ERR_INVALID_HANDLE
+        assert WebHostSys.window_set_size(0, 640, 480) == BW_ERR_INVALID_HANDLE
+        assert WebHostSys.window_set_position(0, 10, 20) == BW_ERR_INVALID_HANDLE
+        assert WebHostSys.window_set_min_size(0, 320, 240) == BW_ERR_INVALID_HANDLE
+        assert WebHostSys.window_set_max_size(0, 1920, 1080) == BW_ERR_INVALID_HANDLE
+        assert WebHostSys.window_set_resizable(0, 1) == BW_ERR_INVALID_HANDLE
+        assert WebHostSys.window_set_decorations(0, 1) == BW_ERR_INVALID_HANDLE
+        assert WebHostSys.window_set_always_on_top(0, 1) == BW_ERR_INVALID_HANDLE
+        assert WebHostSys.window_set_skip_taskbar(0, 1) == BW_ERR_INVALID_HANDLE
+        assert WebHostSys.window_set_shadow(0, 1) == BW_ERR_INVALID_HANDLE
+        assert WebHostSys.window_set_theme(0, BW_THEME_DARK) == BW_ERR_INVALID_HANDLE
+        assert WebHostSys.window_start_dragging(0) == BW_ERR_INVALID_HANDLE
+        assert WebHostSys.window_open_devtools(0) == BW_ERR_INVALID_HANDLE
+        let rect = RawRect { x: 1, y: 2, width: 3, height: 4 }
+        assert WebHostSys.window_get_rect(0, mut rect) == BW_ERR_INVALID_HANDLE
+        assert rect.width == 3
+        assert WebHostSys.window_get_scale_x100(0) == 0
+        assert WebHostSys.window_get_theme(0) == 0
+        assert WebHostSys.window_monitor_count(0) == 0
+        let monitor = RawMonitorInfo {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            scale_x100: 0,
+            is_primary: 0,
+        }
+        assert WebHostSys.window_get_monitor(0, 0, mut monitor) == BW_ERR_INVALID_HANDLE
+        assert monitor.width == 0
+        assert WebHostSys.window_set_close_intercept(0, 1) == BW_ERR_INVALID_HANDLE
+        assert WebHostSys.window_wake(0) == BW_ERR_INVALID_HANDLE
+    }
+}
+
+test "WebWindow ABI v2 controls are safe on invalid handle 0" {
+    provide { WebHostSys } {
+        let win = WebWindow { raw: 0 }
+        defer win.close()
+        let show_failed = try {
+            win.show()?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert show_failed
+        let hide_failed = try {
+            win.hide()?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert hide_failed
+        let focus_failed = try {
+            win.focus()?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert focus_failed
+        let minimize_failed = try {
+            win.minimize()?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert minimize_failed
+        let unminimize_failed = try {
+            win.unminimize()?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert unminimize_failed
+        let maximize_failed = try {
+            win.maximize()?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert maximize_failed
+        let unmaximize_failed = try {
+            win.unmaximize()?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert unmaximize_failed
+        let fullscreen_failed = try {
+            win.set_fullscreen(true)?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert fullscreen_failed
+        let center_failed = try {
+            win.center()?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert center_failed
+        let size_failed = try {
+            win.set_size(640, 480)?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert size_failed
+        let position_failed = try {
+            win.set_position(10, 20)?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert position_failed
+        let min_size_failed = try {
+            win.set_min_size(320, 240)?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert min_size_failed
+        let max_size_failed = try {
+            win.set_max_size(1920, 1080)?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert max_size_failed
+        let resizable_failed = try {
+            win.set_resizable(false)?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert resizable_failed
+        let decorations_failed = try {
+            win.set_decorations(false)?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert decorations_failed
+        let always_on_top_failed = try {
+            win.set_always_on_top(true)?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert always_on_top_failed
+        let skip_taskbar_failed = try {
+            win.set_skip_taskbar(true)?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert skip_taskbar_failed
+        let shadow_failed = try {
+            win.set_shadow(false)?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert shadow_failed
+        let theme_failed = try {
+            win.set_theme(BW_THEME_DARK)?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert theme_failed
+        let dragging_failed = try {
+            win.start_dragging()?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert dragging_failed
+        let devtools_failed = try {
+            win.open_devtools()?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert devtools_failed
+        let rect_failed = try {
+            let _ = win.rect()?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert rect_failed
+        assert win.scale_x100() == 0
+        assert win.theme() == 0
+        assert win.monitor_count() == 0
+        let monitor_failed = try {
+            let _ = win.monitor(0)?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert monitor_failed
+        let close_intercept_failed = try {
+            win.set_close_intercept(true)?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert close_intercept_failed
+        let wake_failed = try {
+            win.wake()?
+            false
+        } catch {
+            web_core.WebError { kind, .. } => kind == .InvalidHandle,
+        }
+        assert wake_failed
+    }
+}
+
+test "serve_asset_protocol_bytes integrates web_core asset responses" {
+    let policy = web_core.AssetProtocolPolicy.new("/assets/**")?
+    let data = std.bytes.of_str("hello world")
+    let full = serve_asset_protocol_bytes(policy, "asset://localhost/assets/app.txt", "", "", data.view_of())
+    assert full.status == 200
+    assert full.content_type == "text/plain"
+    assert full.csp == web_core.DEFAULT_CSP
+    assert full.body.len() == 11
+    let ranged = serve_asset_protocol_bytes(policy, "/assets/app.txt", "bytes=0-4", "", data.view_of())
+    assert ranged.status == 206
+    assert ranged.content_range == "bytes 0-4/11"
+    assert ranged.body.len() == 5
+    let cached = serve_asset_protocol_bytes(policy, "/assets/app.txt", "", full.etag, data.view_of())
+    assert cached.status == 304
+    let denied = serve_asset_protocol_bytes(policy, "/secret/app.txt", "", "", data.view_of())
+    assert denied.status == 403
 }
 
 test "WebViewStub dispatch runs headlessly" {

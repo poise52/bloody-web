@@ -28,6 +28,16 @@ priv fn poll_kind(raw: u64) -> web_core.WebErrorKind {
     if raw == 0 { .InvalidHandle } else { .WindowFailed }
 }
 
+priv fn check_window_rc(rc: i32, detail: str) -> () fails { web_core.WebError } {
+    if rc != 0 {
+        fail web_core.WebError { kind: web_core.WebErrorKind.from_code(rc), detail: detail.clone() }
+    }
+}
+
+priv fn enabled_flag(enabled: bool) -> u32 {
+    if enabled { 1 } else { 0 }
+}
+
 pub fn WebWindow.open(config: web_core.WindowConfig) -> WebWindow needs { WebHostSys } fails { web_core.WebError } {
     let title_bytes = std.bytes.of_str(config.title)
     defer keep(title_bytes)
@@ -94,6 +104,129 @@ pub fn WebWindow.set_title(w: WebWindow, title: str) needs { WebHostSys } fails 
     if rc != 0 {
         fail web_core.WebError { kind: web_core.WebErrorKind.from_code(rc), detail: "set_title failed" }
     }
+}
+
+pub fn WebWindow.show(w: WebWindow) needs { WebHostSys } fails { web_core.WebError } {
+    check_window_rc(WebHostSys.window_show(w.raw), "show failed")?
+}
+
+pub fn WebWindow.hide(w: WebWindow) needs { WebHostSys } fails { web_core.WebError } {
+    check_window_rc(WebHostSys.window_hide(w.raw), "hide failed")?
+}
+
+pub fn WebWindow.focus(w: WebWindow) needs { WebHostSys } fails { web_core.WebError } {
+    check_window_rc(WebHostSys.window_focus(w.raw), "focus failed")?
+}
+
+pub fn WebWindow.minimize(w: WebWindow) needs { WebHostSys } fails { web_core.WebError } {
+    check_window_rc(WebHostSys.window_minimize(w.raw), "minimize failed")?
+}
+
+pub fn WebWindow.unminimize(w: WebWindow) needs { WebHostSys } fails { web_core.WebError } {
+    check_window_rc(WebHostSys.window_unminimize(w.raw), "unminimize failed")?
+}
+
+pub fn WebWindow.maximize(w: WebWindow) needs { WebHostSys } fails { web_core.WebError } {
+    check_window_rc(WebHostSys.window_maximize(w.raw), "maximize failed")?
+}
+
+pub fn WebWindow.unmaximize(w: WebWindow) needs { WebHostSys } fails { web_core.WebError } {
+    check_window_rc(WebHostSys.window_unmaximize(w.raw), "unmaximize failed")?
+}
+
+pub fn WebWindow.set_fullscreen(w: WebWindow, enabled: bool) needs { WebHostSys } fails { web_core.WebError } {
+    check_window_rc(WebHostSys.window_set_fullscreen(w.raw, enabled_flag(enabled)), "set_fullscreen failed")?
+}
+
+pub fn WebWindow.center(w: WebWindow) needs { WebHostSys } fails { web_core.WebError } {
+    check_window_rc(WebHostSys.window_center(w.raw), "center failed")?
+}
+
+pub fn WebWindow.set_size(w: WebWindow, width: u32, height: u32) needs { WebHostSys } fails { web_core.WebError } {
+    check_window_rc(WebHostSys.window_set_size(w.raw, width, height), "set_size failed")?
+}
+
+pub fn WebWindow.set_position(w: WebWindow, x: i32, y: i32) needs { WebHostSys } fails { web_core.WebError } {
+    check_window_rc(WebHostSys.window_set_position(w.raw, x, y), "set_position failed")?
+}
+
+pub fn WebWindow.set_min_size(w: WebWindow, width: u32, height: u32) needs { WebHostSys } fails { web_core.WebError } {
+    check_window_rc(WebHostSys.window_set_min_size(w.raw, width, height), "set_min_size failed")?
+}
+
+pub fn WebWindow.set_max_size(w: WebWindow, width: u32, height: u32) needs { WebHostSys } fails { web_core.WebError } {
+    check_window_rc(WebHostSys.window_set_max_size(w.raw, width, height), "set_max_size failed")?
+}
+
+pub fn WebWindow.set_resizable(w: WebWindow, enabled: bool) needs { WebHostSys } fails { web_core.WebError } {
+    check_window_rc(WebHostSys.window_set_resizable(w.raw, enabled_flag(enabled)), "set_resizable failed")?
+}
+
+pub fn WebWindow.set_decorations(w: WebWindow, enabled: bool) needs { WebHostSys } fails { web_core.WebError } {
+    check_window_rc(WebHostSys.window_set_decorations(w.raw, enabled_flag(enabled)), "set_decorations failed")?
+}
+
+pub fn WebWindow.set_always_on_top(w: WebWindow, enabled: bool) needs { WebHostSys } fails { web_core.WebError } {
+    check_window_rc(WebHostSys.window_set_always_on_top(w.raw, enabled_flag(enabled)), "set_always_on_top failed")?
+}
+
+pub fn WebWindow.set_skip_taskbar(w: WebWindow, enabled: bool) needs { WebHostSys } fails { web_core.WebError } {
+    check_window_rc(WebHostSys.window_set_skip_taskbar(w.raw, enabled_flag(enabled)), "set_skip_taskbar failed")?
+}
+
+pub fn WebWindow.set_shadow(w: WebWindow, enabled: bool) needs { WebHostSys } fails { web_core.WebError } {
+    check_window_rc(WebHostSys.window_set_shadow(w.raw, enabled_flag(enabled)), "set_shadow failed")?
+}
+
+pub fn WebWindow.set_theme(w: WebWindow, theme: u32) needs { WebHostSys } fails { web_core.WebError } {
+    check_window_rc(WebHostSys.window_set_theme(w.raw, theme), "set_theme failed")?
+}
+
+pub fn WebWindow.start_dragging(w: WebWindow) needs { WebHostSys } fails { web_core.WebError } {
+    check_window_rc(WebHostSys.window_start_dragging(w.raw), "start_dragging failed")?
+}
+
+pub fn WebWindow.open_devtools(w: WebWindow) needs { WebHostSys } fails { web_core.WebError } {
+    check_window_rc(WebHostSys.window_open_devtools(w.raw), "open_devtools failed")?
+}
+
+pub fn WebWindow.rect(w: WebWindow) -> RawRect needs { WebHostSys } fails { web_core.WebError } {
+    let out = RawRect { x: 0, y: 0, width: 0, height: 0 }
+    check_window_rc(WebHostSys.window_get_rect(w.raw, mut out), "get rect failed")?
+    out
+}
+
+pub fn WebWindow.scale_x100(w: WebWindow) -> u32 needs { WebHostSys } {
+    WebHostSys.window_get_scale_x100(w.raw)
+}
+
+pub fn WebWindow.theme(w: WebWindow) -> u32 needs { WebHostSys } {
+    WebHostSys.window_get_theme(w.raw)
+}
+
+pub fn WebWindow.monitor_count(w: WebWindow) -> u32 needs { WebHostSys } {
+    WebHostSys.window_monitor_count(w.raw)
+}
+
+pub fn WebWindow.monitor(w: WebWindow, index: u32) -> RawMonitorInfo needs { WebHostSys } fails { web_core.WebError } {
+    let out = RawMonitorInfo {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        scale_x100: 0,
+        is_primary: 0,
+    }
+    check_window_rc(WebHostSys.window_get_monitor(w.raw, index, mut out), "get monitor failed")?
+    out
+}
+
+pub fn WebWindow.set_close_intercept(w: WebWindow, enabled: bool) needs { WebHostSys } fails { web_core.WebError } {
+    check_window_rc(WebHostSys.window_set_close_intercept(w.raw, enabled_flag(enabled)), "set_close_intercept failed")?
+}
+
+pub fn WebWindow.wake(w: WebWindow) needs { WebHostSys } fails { web_core.WebError } {
+    check_window_rc(WebHostSys.window_wake(w.raw), "wake failed")?
 }
 
 pub fn WebWindow.poll_protocol_request(w: WebWindow) -> Option<ProtocolRequest> needs { WebHostSys } fails { web_core.WebError } {
@@ -252,6 +385,16 @@ pub fn WebWindow.respond_ipc(w: WebWindow, call_id: u64, ok: bool, body: str) ne
     if rc != 0 {
         fail web_core.WebError { kind: web_core.WebErrorKind.from_code(rc), detail: "respond_ipc failed" }
     }
+}
+
+pub fn serve_asset_protocol_bytes(
+    policy: web_core.AssetProtocolPolicy,
+    asset_url: str,
+    range_header: str,
+    if_none_match: str,
+    file_bytes: [u8],
+) -> web_core.AssetHttpResponse {
+    web_core.serve_asset_bytes(policy, asset_url, range_header, if_none_match, file_bytes)
 }
 
 priv fn serve_protocol_once(w: WebWindow, assets: web_core.AssetRegistry) -> bool needs { WebHostSys } {

@@ -2,7 +2,7 @@
 Package {
     name: "cli"
     version: "0.1.0"
-    caps: [.Fs, .Net, .Process]
+    caps: [.Fs, .Net, .Process, .Env, .Stdio]
     test_caps: [.Fs]
     deps: [
         Dep { name: "web_core" }

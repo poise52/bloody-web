@@ -1,0 +1,11 @@
+// Manifest for the React desktop example with explicit capability declarations.
+Package {
+    name: "example_react_desktop"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "web_core" }
+        Dep { name: "web_host", allow_ffi: true }
+    ]
+}

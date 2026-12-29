@@ -412,3 +412,144 @@ test "windows bundle layout writes payload manifest and installer script through
         assert std.sys.Fs.exists("out/win/installer.nsi")?
     }
 }
+
+test "execute_linux_bundle dry run stages both layouts and plans explicit argv" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("build")?
+        std.sys.Fs.write("build/demo", std.bytes.of_str("BIN"))?
+        let config = linux_bundle_config(LinuxBundleInput {
+            package_name: "bloody-demo"
+            app_name: "Bloody Demo"
+            version: "1.2.3"
+            arch: "amd64"
+            maintainer: "Bloody Team"
+            description: "Web runtime"
+            binary_path: "build/demo"
+        })
+        let execution = execute_linux_bundle(config, "out/dist", true)?
+        assert execution.dry_run
+        assert !execution.executed
+        assert execution.deb_output == "out/dist/bloody-demo_1.2.3_amd64.deb"
+        assert execution.appimage_output == "out/dist/bloody-demo_1.2.3_amd64.AppImage"
+        assert execution.commands.len() == 2
+        assert execution.commands[0].len() == 5
+        assert execution.commands[0][0] == "dpkg-deb"
+        assert execution.commands[0][1] == "--build"
+        assert execution.commands[0][2] == "--root-owner-group"
+        assert execution.commands[0][3] == "out/dist/deb"
+        assert execution.commands[0][4] == execution.deb_output
+        assert execution.commands[1].len() == 4
+        assert execution.commands[1][0] == "appimagetool"
+        assert execution.commands[1][1] == "--no-appstream"
+        assert execution.commands[1][2] == "out/dist/AppDir"
+        assert execution.commands[1][3] == execution.appimage_output
+        assert execution.deb.control_path == "out/dist/deb/DEBIAN/control"
+        assert execution.appdir.apprun_path == "out/dist/AppDir/AppRun"
+        assert std.sys.Fs.exists(execution.deb.control_path)?
+        assert std.sys.Fs.exists(execution.appdir.apprun_path)?
+        assert std.sys.Fs.read_text(execution.deb.binary_path)? == "BIN"
+        assert std.sys.Fs.read_text(execution.appdir.binary_path)? == "BIN"
+    }
+}
+
+test "execute_linux_bundle invokes planned commands outside dry run" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("build")?
+        std.sys.Fs.write("build/demo", std.bytes.of_str("BIN"))?
+        let config = linux_bundle_config(LinuxBundleInput {
+            package_name: "bloody-demo"
+            app_name: "Bloody Demo"
+            version: "1.2.3"
+            arch: "amd64"
+            maintainer: "Bloody Team"
+            description: "Web runtime"
+            binary_path: "build/demo"
+        })
+        let execution = execute_linux_bundle(config, "dist", false)?
+        assert !execution.dry_run
+        assert execution.executed
+        assert execution.commands.len() == 2
+        assert std.sys.Fs.exists(execution.deb.desktop_path)?
+        assert std.sys.Fs.exists(execution.appdir.desktop_path)?
+    }
+}
+
+test "execute_linux_bundle rejects unsafe output directory" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let config = linux_bundle_config(LinuxBundleInput {
+            package_name: "bloody-demo"
+            app_name: "Bloody Demo"
+            version: "1.2.3"
+            arch: "amd64"
+            maintainer: "Bloody Team"
+            description: "Web runtime"
+            binary_path: "build/demo"
+        })
+        let rejected = try {
+            let _ = execute_linux_bundle(config, "../escape", true)?
+            false
+        } catch {
+            err => err.kind == .InvalidPath
+        }
+        assert rejected
+    }
+}
+
+test "execute_windows_bundle dry run writes layout and plans WiX NSIS argv" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("build")?
+        std.sys.Fs.write("build/demo.exe", std.bytes.of_str("EXE"))?
+        let config = windows_bundle_config(WindowsBundleInput {
+            product_name: "Bloody Demo"
+            manufacturer: "Bloody Inc"
+            version: "2.3.4"
+            upgrade_code: "{12345678-1234-1234-1234-1234567890ab}"
+            binary_path: "build/demo.exe"
+        })
+        let execution = execute_windows_bundle(config, "out/win", true)?
+        assert execution.dry_run
+        assert !execution.executed
+        assert execution.working_dir == "out/win"
+        assert execution.wixobj_path == "out/win/installer.wixobj"
+        assert execution.msi_path == "out/win/installer.msi"
+        assert execution.setup_path == "out/win/installer.exe"
+        assert execution.commands.len() == 3
+        assert execution.commands[0].len() == 4
+        assert execution.commands[0][0] == "candle.exe"
+        assert execution.commands[0][1] == "out/win/installer.wxs"
+        assert execution.commands[0][2] == "-out"
+        assert execution.commands[0][3] == "out/win/installer.wixobj"
+        assert execution.commands[1].len() == 4
+        assert execution.commands[1][0] == "light.exe"
+        assert execution.commands[1][1] == "out/win/installer.wixobj"
+        assert execution.commands[1][2] == "-out"
+        assert execution.commands[1][3] == "out/win/installer.msi"
+        assert execution.commands[2].len() == 2
+        assert execution.commands[2][0] == "makensis.exe"
+        assert execution.commands[2][1] == "out/win/installer.nsi"
+        assert std.sys.Fs.exists(execution.layout.wix_path)?
+        assert std.sys.Fs.exists(execution.layout.nsis_path)?
+        assert std.sys.Fs.exists(execution.layout.payload_path)?
+        assert std.sys.Fs.read_text(execution.layout.payload_path)? == "EXE"
+    }
+}
+
+test "execute_windows_bundle invokes planned commands outside dry run" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("build")?
+        std.sys.Fs.write("build/demo.exe", std.bytes.of_str("EXE"))?
+        let config = windows_bundle_config(WindowsBundleInput {
+            product_name: "Bloody Demo"
+            manufacturer: "Bloody Inc"
+            version: "2.3.4"
+            upgrade_code: "{12345678-1234-1234-1234-1234567890ab}"
+            binary_path: "build/demo.exe"
+        })
+        let execution = execute_windows_bundle(config, "out/win", false)?
+        assert !execution.dry_run
+        assert execution.executed
+        assert execution.commands.len() == 3
+        assert std.sys.Fs.exists("out/win/installer.wxs")?
+        assert std.sys.Fs.exists("out/win/installer.nsi")?
+    }
+}

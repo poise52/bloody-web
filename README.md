@@ -8,13 +8,33 @@
 
 `bloody-web` is a clean-architecture alternative to Tauri, Wails, and Electron built in Blood `0.0.26`. Frontends use any standard web stack (React, Vue, Svelte, Solid, Vanilla TS/HTML) rendered by the OS system WebView (`WKWebView`, `WebKit2GTK 4.1`, `WebView2`), while the backend runs compiled Blood code with linear handle safety (`linear struct`), algebraic effects (`service`/`layer`), and compile-time capability gates (`needs` + manifest `caps`/`Grant`).
 
+## Documentation Index
+
+| Document | Description |
+| --- | --- |
+| [docs/getting-started.md](docs/getting-started.md) | Install Blood, scaffold a project, run the dev loop, and build your first app |
+| [docs/configuration.md](docs/configuration.md) | `bloody-web.json` schema, windows, security, bundle, and plugin settings |
+| [docs/ipc-and-capabilities.md](docs/ipc-and-capabilities.md) | JSON-RPC and binary IPC lanes, `CommandRegistry`, ACL/CSP, and capabilities |
+| [docs/plugins.md](docs/plugins.md) | Built-in plugin packages, service/layer/stub contracts, and capability matrix |
+| [docs/frontends.md](docs/frontends.md) | Connector guide for Vanilla TS, React 19, Vue 3, Svelte 5, SolidJS, Nuxt 4, SvelteKit, Next.js, Astro, Angular, Qwik, HTMX, and WASM/Trunk |
+| [docs/packaging-and-distribution.md](docs/packaging-and-distribution.md) | End-to-end macOS, Linux, Windows, Homebrew, Docker, GitHub Action, npm OIDC, and `blood pkg`/`blood.so` distribution |
+| [docs/migration-from-tauri.md](docs/migration-from-tauri.md) | Side-by-side Tauri v2 → `bloody-web` cheatsheet with measured size and IPC advantages |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Clean architecture boundaries, `bw_abi.h` contract, dual-lane IPC, capability model, platform shims |
+| [docs/benchmarks.md](docs/benchmarks.md) | Measured Apple Silicon benchmark report, methodology, and reference comparisons |
+| [docs/upgrading.md](docs/upgrading.md) | Blood toolchain upgrade workflow and v0.1 → v1.0.0 migration checklist |
+| [docs/PLAN.md](docs/PLAN.md) | Phase 0–8 roadmap and wave verification gates |
+| [docs/frontends.md](docs/frontends.md) | Legacy flat-config frontend recipes retained for older projects |
+| [docs/packaging-and-distribution.md](docs/packaging-and-distribution.md) | Extended packaging reference with additional manifest examples |
+| [CHANGELOG.md](CHANGELOG.md) | Keep a Changelog release history |
+| [SECURITY.md](SECURITY.md) | Security boundaries and vulnerability reporting |
+
 ## Architecture Overview
 
 - **Headless core (`web_core/`)** — pure Blood with `caps: []` and zero FFI: typed errors, window models, streaming JSON-RPC router (`std.json.Cursor`), 16-byte binary IPC frame codec, asset registry with `std.compress` variants, CSP/origin/path ACL, event bus, and the `WebView` service plus pure-Blood `WebViewStub`.
 - **Native host (`web_host/`)** — flat C23 ABI in `web_host/native/bw_abi.h` (`bw_*` symbols) behind Objective-C ARC (`bw_macos.m`), GTK3 + WebKit2GTK 4.1 (`bw_linux.c`), and pure C23 COM WebView2 (`bw_windows.c`). Opaque `u64` handles are wrapped in linear structs (`WebWindow`) with `defer`/`errdefer` cleanup and the `WebHostLive` layer.
 - **Capability plugins (`web_plugins/*`)** — separate workspace packages with explicit manifest `caps`, `service` contracts, `Live` layers, and deterministic pure-Blood `Stub` implementations for headless CI.
 - **Hybrid interop (`web_hybrid/`)** — child WebView overlays attached to native `NSView` / `GtkFixed` / `HWND` parents for `blood-ui` and `bloody-metal` viewports.
-- **Developer tooling (`cli/`, `sdk/`, `templates/`)** — Blood CLI for project init/dev/build/codegen, packaging planners, and signed update verification; zero-dependency strict TypeScript SDK; Vite templates for React, Vue 3, and Vanilla TypeScript.
+- **Developer tooling (`cli/`, `sdk/`, `templates/`)** — Blood CLI for project init/dev/build/codegen, packaging planners, and signed update verification; zero-dependency strict TypeScript SDK; Vite templates for React, Vue 3, Svelte 5, SolidJS, and Vanilla TypeScript.
 - **Benchmarks (`bench/`)** — standalone Python 3 harness kept outside `workspace.blood`; measures real local binary size, test latency, and IPC microbenchmarks.
 
 ### Workspace Packages
@@ -30,7 +50,7 @@
 | `web_plugins/web_shell/` | Yes | Scoped process execution and safe HTTP plugin (`caps: [.Process, .Net]`) with OS TLS delegation policy |
 | `cli/` | Yes | `bloody-web` CLI (`init`, `dev`, `build`, `codegen`), macOS `.app`/`.dmg`, Linux `.deb`/AppImage, Windows WiX/NSIS planners, Ed25519 signed updater |
 | `sdk/` | No | `@bloody-web/api` strict TypeScript SDK: JSON-RPC client, binary frame codec, event bridge, window controls |
-| `templates/` | No | Minimal strict-CSP Vite templates: `react/`, `vue/`, `vanilla/` |
+| `templates/` | No | Minimal strict-CSP Vite templates: `react/`, `vue/`, `svelte/`, `solid/`, `vanilla/` |
 | `examples/hello_mac/` | Yes | macOS hello-world example serving embedded HTML/CSS/JS over `bloody://localhost` with live `ping` IPC |
 | `bench/` | No | Reproducible benchmark runner (`bench/run.py`), quick/full modes, Markdown/JSON reports outside the workspace |
 
@@ -103,13 +123,6 @@ git config --local core.hooksPath .githooks
 
 Hooks enforce the 1–3 line English top-of-file `//` comment rule, zero inline comments, C23/Obj-C syntax checks, `blood check && blood lint`, optional `gitleaks`, home-path guards, and Conventional Commits without AI attribution.
 
-## Documentation
+## Project Policies
 
-| Document | Description |
-| --- | --- |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Clean architecture boundaries, `bw_abi.h` contract, dual-lane IPC, capability model, platform shims |
-| [docs/PLAN.md](docs/PLAN.md) | Phase 0–8 roadmap and wave verification gates |
-| [docs/benchmarks.md](docs/benchmarks.md) | Measured Apple Silicon benchmark report, methodology, and reference comparisons |
-| [docs/upgrading.md](docs/upgrading.md) | Blood toolchain upgrade workflow and v0.1 → v1.0.0 migration checklist |
-| [CHANGELOG.md](CHANGELOG.md) | Keep a Changelog release history |
-| [SECURITY.md](SECURITY.md) | Security boundaries and vulnerability reporting |
+See the [Documentation Index](#documentation-index) above for all guides, plus [CHANGELOG.md](CHANGELOG.md) for release history and [SECURITY.md](SECURITY.md) for security boundaries and vulnerability reporting.

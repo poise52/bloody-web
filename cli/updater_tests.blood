@@ -256,3 +256,92 @@ test "evaluate_update rejects untrusted signer and invalid signature" {
         assert evaluate_rejects("1.0.0", untrusted, non_hex_key, .InvalidKeyId)
     }
 }
+
+test "verify_update_bytes accepts matching payload digest and rejects tampering" {
+    let payload = std.bytes.of_str("bloody-update-payload-2.4.0")
+    let digest = std.enc.hex_32(std.crypto.sha256(payload.view_of()))
+    let manifest = UpdateManifest {
+        version: Semver { major: 2, minor: 4, patch: 0 }
+        url: "https://releases.example.com/bloody-web/v2.4.0.tar.gz"
+        sha256_hex: digest
+        signature_hex: repeated_hex("b", 128)
+        pub_key_id: repeated_hex("c", 64)
+    }
+    verify_update_bytes(manifest, payload)?
+    let tampered = try {
+        verify_update_bytes(manifest, b"tampered-update-payload")?
+        false
+    } catch {
+        err => err.kind == .HashMismatch
+    }
+    assert tampered
+    manifest.sha256_hex = "abc"
+    let malformed = try {
+        verify_update_bytes(manifest, payload)?
+        false
+    } catch {
+        err => err.kind == .InvalidHashFormat
+    }
+    assert malformed
+}
+
+test "atomic_replace_binary swaps staged binary and preserves target on failure" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("bin")?
+        std.sys.Fs.make_dir_all("staging")?
+        std.sys.Fs.write("bin/app", std.bytes.of_str("old-binary"))?
+        std.sys.Fs.write("staging/app.new", std.bytes.of_str("new-binary"))?
+        atomic_replace_binary("staging/app.new", "bin/app")?
+        assert std.sys.Fs.read_text("bin/app")? == "new-binary"
+        assert !std.sys.Fs.exists("staging/app.new")?
+        std.sys.Fs.write("staging/app.new", std.bytes.of_str("fresh-binary"))?
+        atomic_replace_binary("staging/app.new", "bin/created")?
+        assert std.sys.Fs.read_text("bin/created")? == "fresh-binary"
+        std.sys.Fs.write("bin/stable", std.bytes.of_str("keep-binary"))?
+        let missing_rejected = try {
+            atomic_replace_binary("staging/missing", "bin/stable")?
+            false
+        } catch {
+            err => err.kind == .IoFailed
+        }
+        assert missing_rejected
+        assert std.sys.Fs.read_text("bin/stable")? == "keep-binary"
+        let unsafe_rejected = try {
+            atomic_replace_binary("../outside", "bin/stable")?
+            false
+        } catch {
+            err => err.kind == .InvalidPath
+        }
+        assert unsafe_rejected
+        let same_rejected = try {
+            atomic_replace_binary("bin/stable", "bin/stable")?
+            false
+        } catch {
+            err => err.kind == .InvalidPath
+        }
+        assert same_rejected
+        assert std.sys.Fs.read_text("bin/stable")? == "keep-binary"
+    }
+}
+
+test "verified update payload stages and atomically replaces installed binary" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("bin")?
+        std.sys.Fs.make_dir_all("staging")?
+        std.sys.Fs.write("bin/bloody-web", std.bytes.of_str("v1-binary"))?
+        let payload = std.bytes.of_str("v2-binary")
+        let digest = std.enc.hex_32(std.crypto.sha256(payload.view_of()))
+        let manifest = UpdateManifest {
+            version: Semver { major: 2, minor: 0, patch: 0 }
+            url: "https://releases.example.com/bloody-web/v2.0.0.bin"
+            sha256_hex: digest
+            signature_hex: repeated_hex("d", 128)
+            pub_key_id: repeated_hex("e", 64)
+        }
+        verify_update_bytes(manifest, payload)?
+        std.sys.Fs.write("staging/bloody-web.new", payload)?
+        atomic_replace_binary("staging/bloody-web.new", "bin/bloody-web")?
+        assert std.sys.Fs.read_text("bin/bloody-web")? == "v2-binary"
+        assert !std.sys.Fs.exists("staging/bloody-web.new")?
+    }
+}

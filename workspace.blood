@@ -22,5 +22,6 @@ Workspace {
         "cli",
         "examples/hello_mac",
         "examples/hybrid_metal",
+        "examples/react_desktop/src-blood",
     ]
 }

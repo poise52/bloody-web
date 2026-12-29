@@ -2,7 +2,7 @@ import { defineConfig, devices } from "@playwright/test";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-type TemplateName = "vanilla" | "react" | "vue";
+type TemplateName = "vanilla" | "react" | "vue" | "svelte" | "solid";
 
 interface TemplateServer {
   readonly name: TemplateName;
@@ -13,6 +13,8 @@ const TEMPLATE_SERVERS: readonly TemplateServer[] = [
   { name: "vanilla", port: 4310 },
   { name: "react", port: 4311 },
   { name: "vue", port: 4312 },
+  { name: "svelte", port: 4313 },
+  { name: "solid", port: 4314 },
 ];
 
 const HOST = "127.0.0.1";

@@ -276,3 +276,83 @@ test "bundle planner rejects invalid configs and missing inputs" {
         }
     }
 }
+
+test "execute_macos_bundle dry run lays out bundle and plans explicit argv" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("build")?
+        std.sys.Fs.write("build/hello_mac", std.bytes.of_str("BIN"))?
+        let config = MacBundleConfig {
+            app_name: "Hello Mac"
+            bundle_id: "com.example.hellomac"
+            version: "1.2.3"
+            binary_path: "build/hello_mac"
+            icon_path: ""
+            out_dir: "dist"
+            codesign_identity: "Developer ID Application: Example Corp (TEAM123456)"
+            create_dmg: true
+        }
+        let execution = execute_macos_bundle(config, true)?
+        assert execution.dry_run
+        assert !execution.executed
+        assert execution.commands.len() == 2
+        assert execution.commands[0].len() == 6
+        assert execution.commands[0][0] == "codesign"
+        assert execution.commands[0][4] == "Developer ID Application: Example Corp (TEAM123456)"
+        assert execution.commands[0][5] == "dist/Hello Mac.app"
+        assert execution.commands[1].len() == 10
+        assert execution.commands[1][0] == "hdiutil"
+        assert execution.commands[1][3] == "Hello Mac"
+        assert execution.commands[1][9] == "dist/Hello Mac.dmg"
+        assert std.sys.Fs.exists(execution.plan.info_plist_path)?
+        assert std.sys.Fs.exists(execution.plan.pkg_info_path)?
+        assert std.sys.Fs.exists(execution.plan.executable_path)?
+        assert std.sys.Fs.read_text(execution.plan.pkg_info_path)? == "APPL????"
+    }
+}
+
+test "execute_macos_bundle dry run omits dmg command for ad hoc app only" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("build")?
+        std.sys.Fs.write("build/hello_mac", std.bytes.of_str("BIN"))?
+        let config = MacBundleConfig {
+            app_name: "Hello Mac"
+            bundle_id: "com.example.hellomac"
+            version: "1.2.3"
+            binary_path: "build/hello_mac"
+            icon_path: ""
+            out_dir: "dist"
+            codesign_identity: ""
+            create_dmg: false
+        }
+        let execution = execute_macos_bundle(config, true)?
+        assert execution.commands.len() == 1
+        assert execution.commands[0][4] == "-"
+        assert execution.plan.dmg_path == ""
+        assert !execution.executed
+        assert std.sys.Fs.exists("dist/Hello Mac.app/Contents/MacOS/hello_mac")?
+    }
+}
+
+test "execute_macos_bundle invokes planned commands outside dry run" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("build")?
+        std.sys.Fs.write("build/hello_mac", std.bytes.of_str("BIN"))?
+        let config = MacBundleConfig {
+            app_name: "Hello Mac"
+            bundle_id: "com.example.hellomac"
+            version: "1.2.3"
+            binary_path: "build/hello_mac"
+            icon_path: ""
+            out_dir: "dist"
+            codesign_identity: ""
+            create_dmg: true
+        }
+        let execution = execute_macos_bundle(config, false)?
+        assert !execution.dry_run
+        assert execution.executed
+        assert execution.commands.len() == 2
+        assert execution.commands[0][0] == "codesign"
+        assert execution.commands[1][0] == "hdiutil"
+        assert std.sys.Fs.exists(execution.plan.info_plist_path)?
+    }
+}

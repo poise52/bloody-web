@@ -12,6 +12,7 @@ pub enum WindowsBundleErrorKind {
     InvalidBinaryName
     InvalidPath
     IoFailed
+    ProcessFailed
 }
 
 @derive(Eq, Show)
@@ -47,6 +48,18 @@ pub struct WindowsBundleLayout {
     pub wix_path: str
     pub nsis_path: str
     pub payload_path: str
+}
+
+@derive(Eq, Show)
+pub struct WindowsBundleExecution {
+    pub layout: WindowsBundleLayout
+    pub wixobj_path: str
+    pub msi_path: str
+    pub setup_path: str
+    pub working_dir: str
+    pub dry_run: bool
+    pub executed: bool
+    pub commands: Vec<Vec<str>>
 }
 
 priv fn windows_err(kind: WindowsBundleErrorKind, detail: str) -> WindowsBundleError {
@@ -527,5 +540,100 @@ priv fn build_windows_bundle_layout(config: WindowsBundleConfig, root: str) -> W
         wix_path: wix_path
         nsis_path: nsis_path
         payload_path: payload_path
+    }
+}
+
+priv fn windows_candle_argv(layout: WindowsBundleLayout, wixobj_path: str) -> Vec<str> {
+    let argv = Vec.new<str>()
+    argv.push("candle.exe")
+    argv.push(layout.wix_path.clone())
+    argv.push("-out")
+    argv.push(wixobj_path.clone())
+    argv
+}
+
+priv fn windows_light_argv(wixobj_path: str, msi_path: str) -> Vec<str> {
+    let argv = Vec.new<str>()
+    argv.push("light.exe")
+    argv.push(wixobj_path.clone())
+    argv.push("-out")
+    argv.push(msi_path.clone())
+    argv
+}
+
+priv fn windows_makensis_argv(nsis_path: str) -> Vec<str> {
+    let argv = Vec.new<str>()
+    argv.push("makensis.exe")
+    argv.push(nsis_path.clone())
+    argv
+}
+
+priv fn windows_check_process_status(out: std.sys.Output) -> () fails { WindowsBundleError } {
+    if out.timed_out {
+        fail windows_err(.ProcessFailed, "Windows bundle command timed out")
+    }
+    match out.status {
+        .Code { code } => {
+            if code != 0 {
+                fail windows_err(.ProcessFailed, "Windows bundle command exited with a non-zero status")
+            }
+        }
+        .Signal { .. } => fail windows_err(.ProcessFailed, "Windows bundle command terminated by a signal")
+        .Unknown => fail windows_err(.ProcessFailed, "Windows bundle command ended with an unknown status")
+    }
+}
+
+priv fn windows_run_argv(move argv: Vec<str>, cwd: str) -> () needs { std.sys.Process } fails { WindowsBundleError } {
+    if argv.len() == 0 {
+        fail windows_err(.ProcessFailed, "Windows bundle command argv must not be empty")
+    }
+    let cmd = std.sys.argv_command(argv)
+    if cwd.len() > 0 {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(value) => value
+        .Err(_) => fail windows_err(.ProcessFailed, "failed to spawn Windows bundle command")
+    }
+    windows_check_process_status(out)?
+}
+
+priv fn execute_windows_bundle(
+    config: WindowsBundleConfig,
+    out_dir: str,
+    dry_run: bool,
+) -> WindowsBundleExecution needs { std.sys.Fs, std.sys.Process } fails { WindowsBundleError } {
+    if !windows_is_safe_path(out_dir) {
+        fail windows_err(.InvalidPath, "Windows bundle output directory must be a safe path")
+    }
+    validate_windows_bundle_config(config)?
+    let layout = build_windows_bundle_layout(config, out_dir)?
+    let working_dir = layout.root.clone()
+    let wixobj_path = std.path.join(out_dir, "installer.wixobj")
+    let msi_path = std.path.join(out_dir, "installer.msi")
+    let setup_path = std.path.join(out_dir, "installer.exe")
+    let candle = windows_candle_argv(layout, wixobj_path)
+    let light = windows_light_argv(wixobj_path, msi_path)
+    let nsis = windows_makensis_argv(layout.nsis_path)
+    let commands: Vec<Vec<str>> = Vec.new()
+    commands.push(candle.clone())
+    commands.push(light.clone())
+    commands.push(nsis.clone())
+    let executed = false
+    if !dry_run {
+        windows_run_argv(candle, working_dir)?
+        windows_run_argv(light, working_dir)?
+        windows_run_argv(nsis, working_dir)?
+        executed = true
+    }
+    WindowsBundleExecution {
+        layout: layout
+        wixobj_path: wixobj_path
+        msi_path: msi_path
+        setup_path: setup_path
+        working_dir: working_dir
+        dry_run: dry_run
+        executed: executed
+        commands: commands
     }
 }

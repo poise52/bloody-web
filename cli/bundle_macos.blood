@@ -2,7 +2,7 @@
 namespace cli
 
 @derive(Copy, Eq, Show)
-priv enum MacBundleErrorKind {
+pub enum MacBundleErrorKind {
     InvalidAppName
     InvalidBundleId
     InvalidVersion
@@ -11,10 +11,11 @@ priv enum MacBundleErrorKind {
     MissingBinary
     MissingIcon
     IoFailed
+    ProcessFailed
 }
 
 @derive(Eq, Show)
-priv struct MacBundleError {
+pub struct MacBundleError {
     pub kind: MacBundleErrorKind
     pub detail: str
 }
@@ -24,7 +25,7 @@ priv fn mac_bundle_err(kind: MacBundleErrorKind, detail: str) -> MacBundleError 
 }
 
 @derive(Eq, Show)
-priv struct MacBundleConfig {
+pub struct MacBundleConfig {
     pub app_name: str
     pub bundle_id: str
     pub version: str
@@ -36,7 +37,7 @@ priv struct MacBundleConfig {
 }
 
 @derive(Eq, Show)
-priv struct MacBundlePlan {
+pub struct MacBundlePlan {
     pub app_name: str
     pub app_dir: str
     pub app_path: str
@@ -52,6 +53,14 @@ priv struct MacBundlePlan {
     pub pkg_info: str
     pub codesign_argv: Vec<str>
     pub dmg_argv: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct MacBundleExecution {
+    pub plan: MacBundlePlan
+    pub dry_run: bool
+    pub executed: bool
+    pub commands: Vec<Vec<str>>
 }
 
 priv fn is_valid_app_name(name: str) -> bool {
@@ -523,5 +532,56 @@ priv fn bundle_macos_app(config: MacBundleConfig) -> MacBundlePlan needs { std.s
         pkg_info: pkg_info
         codesign_argv: sign_argv
         dmg_argv: dmg_cmd
+    }
+}
+
+priv fn mac_check_process_status(out: std.sys.Output) -> () fails { MacBundleError } {
+    if out.timed_out {
+        fail mac_bundle_err(.ProcessFailed, "macOS bundle command timed out")
+    }
+    match out.status {
+        .Code { code } => {
+            if code != 0 {
+                fail mac_bundle_err(.ProcessFailed, "macOS bundle command exited with a non-zero status")
+            }
+        }
+        .Signal { .. } => fail mac_bundle_err(.ProcessFailed, "macOS bundle command terminated by a signal")
+        .Unknown => fail mac_bundle_err(.ProcessFailed, "macOS bundle command ended with an unknown status")
+    }
+}
+
+priv fn mac_run_argv(move argv: Vec<str>) -> () needs { std.sys.Process } fails { MacBundleError } {
+    if argv.len() == 0 {
+        fail mac_bundle_err(.ProcessFailed, "macOS bundle command argv must not be empty")
+    }
+    let cmd = std.sys.argv_command(argv)
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(value) => value
+        .Err(_) => fail mac_bundle_err(.ProcessFailed, "failed to spawn macOS bundle command")
+    }
+    mac_check_process_status(out)?
+}
+
+priv fn execute_macos_bundle(config: MacBundleConfig, dry_run: bool) -> MacBundleExecution needs { std.sys.Fs, std.sys.Process } fails { MacBundleError } {
+    let plan = bundle_macos_app(config)?
+    let commands: Vec<Vec<str>> = Vec.new()
+    commands.push(plan.codesign_argv.clone())
+    if plan.dmg_argv.len() > 0 {
+        commands.push(plan.dmg_argv.clone())
+    }
+    let executed = false
+    if !dry_run {
+        let i: u64 = 0
+        while i < commands.len() {
+            mac_run_argv(commands[i].clone())?
+            i += 1
+        }
+        executed = true
+    }
+    MacBundleExecution {
+        plan: plan
+        dry_run: dry_run
+        executed: executed
+        commands: commands
     }
 }

@@ -1,12 +1,20 @@
-// Command-line argument parser, init/dev/build subcommand dispatch, and headless tests.
+// Command-line argument parser, real subcommand dispatch, stdout/stderr wiring, and headless tests.
 namespace cli
+
+pub const CLI_VERSION: str = "0.1.0"
+pub const BLOOD_VERSION: str = "0.0.26"
 
 @derive(Copy, Eq, Show)
 pub enum Subcommand {
     Init
     Dev
     Build
+    Bundle
     Codegen
+    Icon
+    Info
+    Signer
+    Completions
     Help
     Version
 }
@@ -17,12 +25,15 @@ pub enum CliErrorKind {
     UnknownFlag
     UnknownArgument
     MissingValue
+    MissingArgument
     InvalidPort
     InvalidOpt
     InvalidLto
     InvalidName
     InvalidDir
     AlreadyExists
+    InvalidTarget
+    InvalidShell
     IoFailed
 }
 
@@ -77,6 +88,37 @@ pub struct CliArgs {
     pub release: bool
     pub opt: OptLevel
     pub lto: LtoMode
+    pub plan_only: bool
+    pub exec_build: bool
+    pub bundle_target: str
+    pub bundle_id: str
+    pub version: str
+    pub binary: str
+    pub app_name: str
+    pub source: str
+    pub shell: str
+    pub codesign_identity: str
+    pub output_set: bool
+    pub assets_set: bool
+    pub url_set: bool
+    pub app_name_set: bool
+    pub bundle_id_set: bool
+    pub version_set: bool
+    pub binary_set: bool
+    pub signer_args: Vec<str>
+}
+
+priv fn host_bundle_target() -> str {
+    match std.os.target() {
+        .MacOs => "macos"
+        .Windows => "windows"
+        .Linux => "linux"
+        .Wasm => "macos"
+    }
+}
+
+priv fn bundle_target_valid(value: str) -> bool {
+    value == "macos" || value == "linux" || value == "windows"
 }
 
 priv fn default_args(command: Subcommand) -> CliArgs {
@@ -94,17 +136,40 @@ priv fn default_args(command: Subcommand) -> CliArgs {
         release: true
         opt: .Oz
         lto: .Thin
+        plan_only: false
+        exec_build: false
+        bundle_target: host_bundle_target()
+        bundle_id: "com.example.bloodyweb"
+        version: "0.1.0"
+        binary: "build/app"
+        app_name: "Bloody App"
+        source: ""
+        shell: ""
+        codesign_identity: ""
+        output_set: false
+        assets_set: false
+        url_set: false
+        app_name_set: false
+        bundle_id_set: false
+        version_set: false
+        binary_set: false
+        signer_args: Vec.new()
     }
 }
 
 pub fn usage_text() -> str {
     let out = ""
-    out.push("bloody-web <command> [options]\n")
+    out.push("bloody-web ${CLI_VERSION}\n")
     out.push("\nCommands:\n")
     out.push("  init [dir] [--name NAME] [--dir DIR] [--force]\n")
-    out.push("  dev [url] [--url URL] [--port PORT] [--allow-remote]\n")
-    out.push("  build [entry] [--entry ENTRY] [--out OUT] [--assets DIR] [--opt z] [--lto thin] [--dev]\n")
+    out.push("  dev [url] [--url URL] [--port PORT] [--allow-remote] [--plan-only]\n")
+    out.push("  build [entry] [--entry ENTRY] [--out OUT] [--assets DIR] [--opt z] [--lto thin] [--dev] [--plan-only] [--exec]\n")
+    out.push("  bundle [--target macos|linux|windows] [--app-name NAME] [--bundle-id ID] [--version VER] [--binary PATH] [--out DIR]\n")
     out.push("  codegen <source.blood>\n")
+    out.push("  icon <source.png> [--out DIR]\n")
+    out.push("  info\n")
+    out.push("  signer <manifest-args>\n")
+    out.push("  completions <bash|zsh|fish|pwsh>\n")
     out.push("  help | --help | --version\n")
     out
 }
@@ -149,10 +214,20 @@ pub fn parse_args(args: Vec<str>) -> CliArgs fails { CliError } {
         .Dev
     } else if first == "build" {
         .Build
+    } else if first == "bundle" {
+        .Bundle
     } else if first == "codegen" {
         .Codegen
+    } else if first == "icon" {
+        .Icon
+    } else if first == "info" {
+        .Info
+    } else if first == "signer" {
+        .Signer
+    } else if first == "completions" {
+        .Completions
     } else {
-        fail cli_err(.UnknownCommand, "unknown command; expected init, dev, build, or codegen")
+        fail cli_err(.UnknownCommand, "unknown command; run bloody-web --help for usage")
     }
     let out = default_args(command)
     let positionals: u64 = 0
@@ -166,6 +241,10 @@ pub fn parse_args(args: Vec<str>) -> CliArgs fails { CliError } {
         if token == "--help" || token == "-h" {
             out.command = .Help
             break
+        }
+        if command == .Signer {
+            out.signer_args.push(token)
+            continue(i + 1)
         }
         if token.starts_with("-") {
             if token == "--name" {
@@ -203,6 +282,7 @@ pub fn parse_args(args: Vec<str>) -> CliArgs fails { CliError } {
                     fail cli_err(.MissingValue, "--url requires a value")
                 }
                 out.url = args[i + 1].clone()
+                out.url_set = true
                 continue(i + 2)
             }
             if token == "--port" {
@@ -222,6 +302,20 @@ pub fn parse_args(args: Vec<str>) -> CliArgs fails { CliError } {
                 out.allow_remote = true
                 continue(i + 1)
             }
+            if token == "--plan-only" {
+                if command != .Dev && command != .Build {
+                    fail cli_err(.UnknownFlag, "--plan-only is only valid for dev or build")
+                }
+                out.plan_only = true
+                continue(i + 1)
+            }
+            if token == "--exec" {
+                if command != .Build {
+                    fail cli_err(.UnknownFlag, "--exec is only valid for build")
+                }
+                out.exec_build = true
+                continue(i + 1)
+            }
             if token == "--entry" {
                 if command != .Build {
                     fail cli_err(.UnknownFlag, "--entry is only valid for build")
@@ -233,13 +327,14 @@ pub fn parse_args(args: Vec<str>) -> CliArgs fails { CliError } {
                 continue(i + 2)
             }
             if token == "--out" || token == "-o" || token == "--output" {
-                if command != .Build {
-                    fail cli_err(.UnknownFlag, "--out is only valid for build")
+                if command != .Build && command != .Bundle && command != .Icon {
+                    fail cli_err(.UnknownFlag, "--out is only valid for build, bundle, or icon")
                 }
                 if i + 1 >= args.len() {
                     fail cli_err(.MissingValue, "--out requires a value")
                 }
                 out.output = args[i + 1].clone()
+                out.output_set = true
                 continue(i + 2)
             }
             if token == "--assets" {
@@ -250,6 +345,7 @@ pub fn parse_args(args: Vec<str>) -> CliArgs fails { CliError } {
                     fail cli_err(.MissingValue, "--assets requires a value")
                 }
                 out.assets_dir = args[i + 1].clone()
+                out.assets_set = true
                 continue(i + 2)
             }
             if token == "--opt" {
@@ -298,6 +394,84 @@ pub fn parse_args(args: Vec<str>) -> CliArgs fails { CliError } {
                 out.release = true
                 continue(i + 1)
             }
+            if token == "--target" {
+                if command != .Bundle {
+                    fail cli_err(.UnknownFlag, "--target is only valid for bundle")
+                }
+                if i + 1 >= args.len() {
+                    fail cli_err(.MissingValue, "--target requires a value")
+                }
+                let raw = args[i + 1].clone()
+                if !bundle_target_valid(raw) {
+                    fail cli_err(.InvalidTarget, "--target must be one of macos, linux, or windows")
+                }
+                out.bundle_target = raw
+                continue(i + 2)
+            }
+            if token == "--app-name" {
+                if command != .Bundle {
+                    fail cli_err(.UnknownFlag, "--app-name is only valid for bundle")
+                }
+                if i + 1 >= args.len() {
+                    fail cli_err(.MissingValue, "--app-name requires a value")
+                }
+                out.app_name = args[i + 1].clone()
+                out.app_name_set = true
+                continue(i + 2)
+            }
+            if token == "--bundle-id" {
+                if command != .Bundle {
+                    fail cli_err(.UnknownFlag, "--bundle-id is only valid for bundle")
+                }
+                if i + 1 >= args.len() {
+                    fail cli_err(.MissingValue, "--bundle-id requires a value")
+                }
+                out.bundle_id = args[i + 1].clone()
+                out.bundle_id_set = true
+                continue(i + 2)
+            }
+            if token == "--version" {
+                if command != .Bundle {
+                    fail cli_err(.UnknownFlag, "--version is only valid for bundle")
+                }
+                if i + 1 >= args.len() {
+                    fail cli_err(.MissingValue, "--version requires a value")
+                }
+                out.version = args[i + 1].clone()
+                out.version_set = true
+                continue(i + 2)
+            }
+            if token == "--binary" {
+                if command != .Bundle {
+                    fail cli_err(.UnknownFlag, "--binary is only valid for bundle")
+                }
+                if i + 1 >= args.len() {
+                    fail cli_err(.MissingValue, "--binary requires a value")
+                }
+                out.binary = args[i + 1].clone()
+                out.binary_set = true
+                continue(i + 2)
+            }
+            if token == "--sign" {
+                if command != .Bundle {
+                    fail cli_err(.UnknownFlag, "--sign is only valid for bundle")
+                }
+                if i + 1 >= args.len() {
+                    fail cli_err(.MissingValue, "--sign requires a value")
+                }
+                out.codesign_identity = args[i + 1].clone()
+                continue(i + 2)
+            }
+            if token == "--source" {
+                if command != .Icon {
+                    fail cli_err(.UnknownFlag, "--source is only valid for icon")
+                }
+                if i + 1 >= args.len() {
+                    fail cli_err(.MissingValue, "--source requires a value")
+                }
+                out.source = args[i + 1].clone()
+                continue(i + 2)
+            }
             fail cli_err(.UnknownFlag, "unknown flag; run bloody-web --help for usage")
         }
         if command == .Init {
@@ -310,6 +484,7 @@ pub fn parse_args(args: Vec<str>) -> CliArgs fails { CliError } {
         } else if command == .Dev {
             if positionals == 0 {
                 out.url = token
+                out.url_set = true
                 positionals = 1
             } else {
                 fail cli_err(.UnknownArgument, "dev accepts at most one dev server URL")
@@ -321,6 +496,25 @@ pub fn parse_args(args: Vec<str>) -> CliArgs fails { CliError } {
             } else {
                 fail cli_err(.UnknownArgument, "codegen accepts at most one source file path")
             }
+        } else if command == .Icon {
+            if positionals == 0 {
+                out.source = token
+                positionals = 1
+            } else {
+                fail cli_err(.UnknownArgument, "icon accepts at most one source PNG path")
+            }
+        } else if command == .Completions {
+            if positionals == 0 {
+                if comp_parse_shell_kind(token) is .None {
+                    fail cli_err(.InvalidShell, "completions shell must be bash, zsh, fish, or pwsh")
+                }
+                out.shell = token
+                positionals = 1
+            } else {
+                fail cli_err(.UnknownArgument, "completions accepts exactly one shell name")
+            }
+        } else if command == .Bundle || command == .Info {
+            fail cli_err(.UnknownArgument, "this command does not accept positional arguments")
         } else {
             if positionals == 0 {
                 out.entry = token
@@ -330,6 +524,9 @@ pub fn parse_args(args: Vec<str>) -> CliArgs fails { CliError } {
             }
         }
         continue(i + 1)
+    }
+    if out.command == .Completions && out.shell.len() == 0 {
+        fail cli_err(.MissingArgument, "completions requires a shell: bash, zsh, fish, or pwsh")
     }
     if command == .Build && !out.release {
         if !opt_set {
@@ -386,7 +583,13 @@ priv fn dir_is_safe(dir: str) -> bool {
 pub fn init_config_text(name: str) -> str {
     let out = "{\n"
     out.push("  \"name\": \"${name}\",\n")
+    out.push("  \"version\": \"0.1.0\",\n")
+    out.push("  \"identifier\": \"com.bloodyweb.app\",\n")
     out.push("  \"entry\": \"app.main\",\n")
+    out.push("  \"build\": {\n")
+    out.push("    \"devUrl\": \"http://localhost:5173\",\n")
+    out.push("    \"frontendDist\": \"dist\"\n")
+    out.push("  },\n")
     out.push("  \"dev\": {\n")
     out.push("    \"url\": \"http://localhost:5173\",\n")
     out.push("    \"allowed_origins\": [\"bloody://localhost\", \"https://bloody.localhost\", \"http://localhost:5173\"]\n")
@@ -439,31 +642,82 @@ pub fn run_init_command(args: CliArgs) -> CliOutput needs { std.sys.Fs } {
     }
 }
 
-pub fn run_dev_command(args: CliArgs) -> CliOutput {
-    match try configure_dev_proxy(args.url, args.port, args.allow_remote) {
-        .Ok(config) => CliOutput {
-            exit_code: 0
-            text: render_dev_config(config)
+pub fn run_dev_command(args: CliArgs) -> CliOutput needs { std.sys.Fs, std.sys.Process } {
+    let url = args.url.clone()
+    let before_command = ""
+    let config_exists = match try std.sys.Fs.exists("bloody-web.json") {
+        .Ok(value) => value
+        .Err(_) => false
+    }
+    if config_exists {
+        match try load_config("bloody-web.json") {
+            .Ok(config) => {
+                if !args.url_set && config.build.dev_url.len() > 0 {
+                    url = config.build.dev_url.clone()
+                }
+                before_command = config.build.before_dev_command.clone()
+            }
+            .Err(err) => return CliOutput {
+                exit_code: 1
+                text: "error: ${err.detail}\n"
+            }
         }
-        .Err(err) => CliOutput {
+    }
+    let config = match try configure_dev_proxy(url, args.port, args.allow_remote) {
+        .Ok(value) => value
+        .Err(err) => return CliOutput {
             exit_code: 1
             text: "error: ${err.detail}\n"
         }
     }
+    let out = render_dev_config(config)
+    if args.plan_only || !config_exists {
+        return CliOutput { exit_code: 0, text: out }
+    }
+    if before_command.len() > 0 {
+        let result = dev_run_before_command(before_command)
+        if !result.ok {
+            let msg = out.clone()
+            msg.push("error: ${result.detail}\n")
+            return CliOutput { exit_code: 1, text: msg }
+        }
+        out.push("dev_command=ok\n")
+    }
+    CliOutput { exit_code: 0, text: out }
 }
 
-pub fn run_build_command(args: CliArgs) -> CliOutput needs { std.sys.Fs } {
-    let plan = if args.release && args.opt == .Oz && args.lto == .Thin {
-        release_plan(args.entry, args.output, args.assets_dir)
-    } else {
-        build_plan_with(args.entry, args.output, args.assets_dir, args.release, args.opt, args.lto)
+pub fn run_build_command(args: CliArgs) -> CliOutput needs { std.sys.Fs, std.sys.Process } {
+    let entry = args.entry.clone()
+    let output = args.output.clone()
+    let assets_dir = args.assets_dir.clone()
+    let config_exists = match try std.sys.Fs.exists("bloody-web.json") {
+        .Ok(value) => value
+        .Err(_) => false
     }
-    let exists = match try std.sys.Fs.exists(args.assets_dir) {
+    if config_exists {
+        match try load_config("bloody-web.json") {
+            .Ok(config) => {
+                if !args.assets_set && config.build.frontend_dist.len() > 0 {
+                    assets_dir = config.build.frontend_dist.clone()
+                }
+            }
+            .Err(err) => return CliOutput {
+                exit_code: 1
+                text: "error: ${err.detail}\n"
+            }
+        }
+    }
+    let plan = if args.release && args.opt == .Oz && args.lto == .Thin {
+        release_plan(entry, output, assets_dir)
+    } else {
+        build_plan_with(entry, output, assets_dir, args.release, args.opt, args.lto)
+    }
+    let exists = match try std.sys.Fs.exists(plan.assets_dir) {
         .Ok(value) => value
         .Err(_) => return CliOutput { exit_code: 1, text: "error: failed to inspect assets directory\n" }
     }
     let assets: Vec<AssetEntry> = if exists {
-        match try collect_assets(args.assets_dir) {
+        match try collect_assets(plan.assets_dir) {
             .Ok(value) => value
             .Err(_) => return CliOutput { exit_code: 1, text: "error: failed to collect assets\n" }
         }
@@ -475,9 +729,511 @@ pub fn run_build_command(args: CliArgs) -> CliOutput needs { std.sys.Fs } {
     out.push("assets_count=${assets.len()}\n")
     out.push("manifest:\n")
     out.push(manifest)
+    let should_exec = !args.plan_only && (args.exec_build || config_exists)
+    if !should_exec {
+        return CliOutput { exit_code: 0, text: out }
+    }
+    let executed = execute_build(plan)
+    out.push(executed.text)
     CliOutput {
-        exit_code: 0
+        exit_code: executed.exit_code
         text: out
+    }
+}
+
+priv fn bundle_package_name(app_name: str) -> str {
+    let out = ""
+    let last_dash = false
+    let i: u64 = 0
+    while i < app_name.len() {
+        let b = app_name.byte(i)
+        if b < 128 {
+            if std.text.is_ascii_alnum(b) {
+                out.push_byte(std.text.ascii_lower(b))
+                last_dash = false
+            } else if !last_dash && out.len() > 0 {
+                out.push_byte('-')
+                last_dash = true
+            }
+        } else if !last_dash && out.len() > 0 {
+            out.push_byte('-')
+            last_dash = true
+        }
+        i += 1
+    }
+    while out.len() > 0 && out.byte(out.len() - 1) == '-' {
+        out = out[0..(out.len() - 1)].clone()
+    }
+    if out.len() < 2 {
+        return "bloody-app"
+    }
+    if out.len() > 64 {
+        let cut = out[0..64].clone()
+        let trimmed = cut.trim()
+        return trimmed.trim().clone()
+    }
+    out
+}
+
+priv fn bundle_linux_arch() -> str {
+    match std.os.host_cpu() {
+        .X86_64 => "amd64"
+        .Aarch64 => "arm64"
+    }
+}
+
+pub fn run_bundle_command(args: CliArgs) -> CliOutput needs { std.sys.Fs } {
+    let app_name = args.app_name.clone()
+    let bundle_id = args.bundle_id.clone()
+    let version = args.version.clone()
+    let binary = args.binary.clone()
+    let config_exists = match try std.sys.Fs.exists("bloody-web.json") {
+        .Ok(value) => value
+        .Err(_) => false
+    }
+    if config_exists {
+        match try load_config("bloody-web.json") {
+            .Ok(config) => {
+                if !args.app_name_set {
+                    app_name = config.product_name.clone()
+                }
+                if !args.bundle_id_set {
+                    bundle_id = config.identifier.clone()
+                }
+                if !args.version_set {
+                    version = config.version.clone()
+                }
+                if !args.binary_set {
+                    binary = "build/${config.main_binary_name}"
+                }
+            }
+            .Err(err) => return CliOutput {
+                exit_code: 1
+                text: "error: ${err.detail}\n"
+            }
+        }
+    }
+    let out_dir = if args.output_set {
+        args.output.clone()
+    } else {
+        "build/bundle"
+    }
+    if args.bundle_target == "macos" {
+        let config = MacBundleConfig {
+            app_name: app_name
+            bundle_id: bundle_id
+            version: version
+            binary_path: binary
+            icon_path: ""
+            out_dir: out_dir.clone()
+            codesign_identity: args.codesign_identity.clone()
+            create_dmg: false
+        }
+        match try bundle_macos_app(config) {
+            .Ok(plan) => {
+                let out = "bundle_target=macos\n"
+                out.push("app_dir=${plan.app_dir}\n")
+                out.push("info_plist=${plan.info_plist_path}\n")
+                out.push("executable=${plan.executable_path}\n")
+                out.push("bundle_ok=true\n")
+                CliOutput { exit_code: 0, text: out }
+            }
+            .Err(err) => CliOutput { exit_code: 1, text: "error: ${err.detail}\n" }
+        }
+    } else if args.bundle_target == "linux" {
+        let pkg_name = bundle_package_name(app_name)
+        let description = app_name.clone()
+        let input = LinuxBundleInput {
+            package_name: pkg_name
+            app_name: app_name
+            version: version
+            arch: bundle_linux_arch()
+            maintainer: "bloody-web <noreply@bloodyweb.dev>"
+            description: description
+            binary_path: binary
+        }
+        let config = linux_bundle_config(input)
+        let deb_root = std.path.join(out_dir, "deb")
+        let appdir = std.path.join(out_dir, "AppDir")
+        let deb = match try stage_debian_package(config, deb_root) {
+            .Ok(value) => value
+            .Err(err) => return CliOutput { exit_code: 1, text: "error: ${err.detail}\n" }
+        }
+        let staged = match try build_appimage_appdir(config, appdir) {
+            .Ok(value) => value
+            .Err(err) => return CliOutput { exit_code: 1, text: "error: ${err.detail}\n" }
+        }
+        let out = "bundle_target=linux\n"
+        out.push("deb_root=${deb.root}\n")
+        out.push("deb_control=${deb.control_path}\n")
+        out.push("deb_binary=${deb.binary_path}\n")
+        out.push("appdir=${staged.root}\n")
+        out.push("apprun=${staged.apprun_path}\n")
+        out.push("bundle_ok=true\n")
+        CliOutput { exit_code: 0, text: out }
+    } else if args.bundle_target == "windows" {
+        let input = WindowsBundleInput {
+            product_name: app_name
+            manufacturer: "bloody-web"
+            version: version
+            upgrade_code: "12345678-1234-5678-9abc-def012345678"
+            binary_path: binary
+        }
+        let config = windows_bundle_config(input)
+        match try build_windows_bundle_layout(config, out_dir) {
+            .Ok(layout) => {
+                let out = "bundle_target=windows\n"
+                out.push("wix=${layout.wix_path}\n")
+                out.push("nsis=${layout.nsis_path}\n")
+                out.push("payload=${layout.payload_path}\n")
+                out.push("bundle_ok=true\n")
+                CliOutput { exit_code: 0, text: out }
+            }
+            .Err(err) => CliOutput { exit_code: 1, text: "error: ${err.detail}\n" }
+        }
+    } else {
+        CliOutput { exit_code: 1, text: "error: unsupported bundle target\n" }
+    }
+}
+
+pub fn run_icon_command(args: CliArgs) -> CliOutput needs { std.sys.Fs, std.sys.Process } {
+    if args.source.len() == 0 {
+        return CliOutput { exit_code: 1, text: "error: icon requires a source PNG path\n" }
+    }
+    if !dir_is_safe(args.source) {
+        return CliOutput { exit_code: 1, text: "error: unsafe icon source path\n" }
+    }
+    let bytes = match try std.sys.Fs.read(args.source) {
+        .Ok(value) => value
+        .Err(_) => return CliOutput { exit_code: 1, text: "error: failed to read icon source\n" }
+    }
+    let info = match try read_png_dimensions(bytes.view_of()) {
+        .Ok(value) => value
+        .Err(err) => return CliOutput { exit_code: 1, text: "error: ${err.detail}\n" }
+    }
+    let plan = icon_full_plan(args.source)
+    let out = "icon_source=${args.source}\n"
+    out.push("icon_width=${info.width}\n")
+    out.push("icon_height=${info.height}\n")
+    out.push(icon_render_plan(plan))
+    let out_dir = if args.output_set {
+        args.output.clone()
+    } else {
+        "build/icons"
+    }
+    out.push("icon_out_dir=${out_dir}\n")
+    if std.os.target() is .MacOs {
+        if icon_tools_available() {
+            let iconset_dir = std.path.join(out_dir, "App.iconset")
+            let out_icns = std.path.join(out_dir, "App.icns")
+            match try std.sys.Fs.make_dir_all(iconset_dir) {
+                .Ok(_) => {}
+                .Err(_) => return CliOutput { exit_code: 1, text: "error: failed to create iconset directory\n" }
+            }
+            let commands = icon_macos_commands(icon_macos_plan(args.source), iconset_dir, out_icns, true)
+            let failed = false
+            for command in commands {
+                let cmd = std.sys.command(command.tool)
+                for arg in command.argv {
+                    std.sys.arg(mut cmd, arg)
+                }
+                match try std.sys.Process.run_status(cmd) {
+                    .Ok(result) => {
+                        match result.status {
+                            .Code { code } => {
+                                if code != 0 {
+                                    failed = true
+                                }
+                            }
+                            .Signal { .. } => failed = true
+                            .Unknown => failed = true
+                        }
+                    }
+                    .Err(_) => failed = true
+                }
+            }
+            if failed {
+                out.push("icon_render=warning\n")
+            } else {
+                out.push("icon_render=macos\n")
+            }
+        } else {
+            out.push("icon_render=plan\n")
+        }
+    } else {
+        out.push("icon_render=plan\n")
+    }
+    CliOutput { exit_code: 0, text: out }
+}
+
+priv fn info_workspace_packages() -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    let exists = match try std.sys.Fs.exists("workspace.blood") {
+        .Ok(value) => value
+        .Err(_) => false
+    }
+    if !exists {
+        return out
+    }
+    let text_opt: Option<str> = try std.sys.Fs.read_text("workspace.blood")
+    let text = match text_opt {
+        .Some(value) => value
+        .None => return out
+    }
+    let marker = "members"
+    let n = text.len()
+    let idx: u64 = 0
+    let found = false
+    while idx + marker.len() <= n {
+        let same = true
+        let k: u64 = 0
+        while k < marker.len() {
+            if text.byte(idx + k) != marker.byte(k) {
+                same = false
+                break
+            }
+            k += 1
+        }
+        if same {
+            found = true
+            break
+        }
+        idx += 1
+    }
+    if !found {
+        return out
+    }
+    let i = idx + marker.len()
+    while i < n && text.byte(i) != '[' {
+        i += 1
+    }
+    if i >= n {
+        return out
+    }
+    i += 1
+    while i < n {
+        let b = text.byte(i)
+        if b == ']' {
+            break
+        }
+        if b == '"' {
+            i += 1
+            let item = ""
+            while i < n && text.byte(i) != '"' {
+                let cb = text.byte(i)
+                if cb < 128 {
+                    item.push_byte(cb)
+                }
+                i += 1
+            }
+            if item.len() > 0 {
+                out.push(item)
+            }
+            if i < n {
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn run_info_command(_args: CliArgs) -> CliOutput needs { std.sys.Fs } {
+    let os_name = match std.os.target() {
+        .MacOs => "macos"
+        .Windows => "windows"
+        .Linux => "linux"
+        .Wasm => "wasm"
+    }
+    let arch = match std.os.host_cpu() {
+        .X86_64 => "x86_64"
+        .Aarch64 => "aarch64"
+    }
+    let config_exists = match try std.sys.Fs.exists("bloody-web.json") {
+        .Ok(value) => value
+        .Err(_) => false
+    }
+    let config_valid = false
+    if config_exists {
+        match try load_config("bloody-web.json") {
+            .Ok(_) => {
+                config_valid = true
+            }
+            .Err(_) => {
+                config_valid = false
+            }
+        }
+    }
+    let packages = info_workspace_packages()
+    let rendered = render_info_report(os_name, arch, BLOOD_VERSION, config_valid, packages)
+    CliOutput { exit_code: 0, text: rendered }
+}
+
+pub fn run_signer_command(args: CliArgs) -> CliOutput needs { std.sys.Fs } {
+    let raw = args.signer_args
+    let hash_path = ""
+    let manifest_path = ""
+    let version = ""
+    let url = ""
+    let sha_hex = ""
+    let signature_hex = ""
+    let key_id = ""
+    let key_hex = ""
+    let secret_hex = ""
+    let positional = ""
+    let i: u64 = 0
+    while i < raw.len() {
+        let token = raw[i].clone()
+        if token == "--hash" {
+            if i + 1 >= raw.len() {
+                return CliOutput { exit_code: 2, text: "error: --hash requires a value\n" }
+            }
+            hash_path = raw[i + 1].clone()
+            i += 2
+        } else if token == "--manifest" {
+            if i + 1 >= raw.len() {
+                return CliOutput { exit_code: 2, text: "error: --manifest requires a value\n" }
+            }
+            manifest_path = raw[i + 1].clone()
+            i += 2
+        } else if token == "--version" {
+            if i + 1 >= raw.len() {
+                return CliOutput { exit_code: 2, text: "error: --version requires a value\n" }
+            }
+            version = raw[i + 1].clone()
+            i += 2
+        } else if token == "--url" {
+            if i + 1 >= raw.len() {
+                return CliOutput { exit_code: 2, text: "error: --url requires a value\n" }
+            }
+            url = raw[i + 1].clone()
+            i += 2
+        } else if token == "--sha256" {
+            if i + 1 >= raw.len() {
+                return CliOutput { exit_code: 2, text: "error: --sha256 requires a value\n" }
+            }
+            sha_hex = raw[i + 1].clone()
+            i += 2
+        } else if token == "--signature" {
+            if i + 1 >= raw.len() {
+                return CliOutput { exit_code: 2, text: "error: --signature requires a value\n" }
+            }
+            signature_hex = raw[i + 1].clone()
+            i += 2
+        } else if token == "--key-id" {
+            if i + 1 >= raw.len() {
+                return CliOutput { exit_code: 2, text: "error: --key-id requires a value\n" }
+            }
+            key_id = raw[i + 1].clone()
+            i += 2
+        } else if token == "--key" {
+            if i + 1 >= raw.len() {
+                return CliOutput { exit_code: 2, text: "error: --key requires a value\n" }
+            }
+            key_hex = raw[i + 1].clone()
+            i += 2
+        } else if token == "--secret-key" {
+            if i + 1 >= raw.len() {
+                return CliOutput { exit_code: 2, text: "error: --secret-key requires a value\n" }
+            }
+            secret_hex = raw[i + 1].clone()
+            i += 2
+        } else if token.starts_with("-") {
+            return CliOutput { exit_code: 2, text: "error: unknown signer flag ${token}\n" }
+        } else if positional.len() == 0 && (token == "hash" || token == "manifest") {
+            positional = token
+            i += 1
+        } else if positional == "hash" && hash_path.len() == 0 {
+            hash_path = token
+            i += 1
+        } else if positional == "manifest" && manifest_path.len() == 0 {
+            manifest_path = token
+            i += 1
+        } else if positional.len() == 0 && manifest_path.len() == 0 && hash_path.len() == 0 {
+            positional = "hash"
+            hash_path = token
+            i += 1
+        } else {
+            return CliOutput { exit_code: 2, text: "error: unexpected signer argument ${token}\n" }
+        }
+    }
+    if hash_path.len() > 0 {
+        if !dir_is_safe(hash_path) {
+            return CliOutput { exit_code: 1, text: "error: unsafe hash input path\n" }
+        }
+        match try sign_hash_file_sha256_hex(hash_path) {
+            .Ok(digest) => return CliOutput { exit_code: 0, text: "${digest}\n" }
+            .Err(err) => return CliOutput { exit_code: 1, text: "error: ${err.detail}\n" }
+        }
+    }
+    if manifest_path.len() > 0 {
+        if !dir_is_safe(manifest_path) {
+            return CliOutput { exit_code: 1, text: "error: unsafe manifest path\n" }
+        }
+        let text_opt: Option<str> = try std.sys.Fs.read_text(manifest_path)
+        let text = match text_opt {
+            .Some(value) => value
+            .None => return CliOutput { exit_code: 1, text: "error: failed to read manifest\n" }
+        }
+        match try parse_update_manifest(text) {
+            .Ok(manifest) => {
+                let fields = UpdateManifestFields {
+                    version: format_semver(manifest.version)
+                    url: manifest.url.clone()
+                    sha256_hex: manifest.sha256_hex.clone()
+                    signature_hex: manifest.signature_hex.clone()
+                    pub_key_id: manifest.pub_key_id.clone()
+                }
+                match try build_update_manifest_json(fields) {
+                    .Ok(json) => {
+                        let out = "${json}\n"
+                        return CliOutput { exit_code: 0, text: out }
+                    }
+                    .Err(err) => return CliOutput { exit_code: 1, text: "error: ${err.detail}\n" }
+                }
+            }
+            .Err(err) => return CliOutput { exit_code: 1, text: "error: ${err.detail}\n" }
+        }
+    }
+    if version.len() > 0 || url.len() > 0 || sha_hex.len() > 0 || signature_hex.len() > 0 || key_id.len() > 0 {
+        let fields = UpdateManifestFields {
+            version: version.clone()
+            url: url.clone()
+            sha256_hex: sha_hex.clone()
+            signature_hex: signature_hex.clone()
+            pub_key_id: key_id.clone()
+        }
+        match try build_update_manifest_json(fields) {
+            .Ok(json) => {
+                let out = "${json}\n"
+                return CliOutput { exit_code: 0, text: out }
+            }
+            .Err(err) => return CliOutput { exit_code: 1, text: "error: ${err.detail}\n" }
+        }
+    }
+    if key_hex.len() > 0 || secret_hex.len() > 0 {
+        let valid = if secret_hex.len() > 0 {
+            sign_config_valid(SignerConfig {
+                public_key_hex: key_hex.clone()
+                secret_key_hex: secret_hex.clone()
+                pub_key_id: key_id.clone()
+            })
+        } else {
+            sign_public_key_valid(key_hex) && (key_id.len() == 0 || sign_key_id_valid(key_id))
+        }
+        if valid {
+            return CliOutput { exit_code: 0, text: "signer_key=valid\n" }
+        }
+        return CliOutput { exit_code: 1, text: "error: invalid signer key material\n" }
+    }
+    CliOutput { exit_code: 2, text: "error: signer requires --hash, --manifest, or manifest fields\n" }
+}
+
+pub fn run_completions_command(args: CliArgs) -> CliOutput {
+    match comp_parse_shell_kind(args.shell) {
+        .Some(kind) => CliOutput { exit_code: 0, text: generate_completions(kind) }
+        .None => CliOutput { exit_code: 1, text: "error: unsupported shell; expected bash, zsh, fish, or pwsh\n" }
     }
 }
 
@@ -502,7 +1258,7 @@ pub fn run_codegen_command(args: CliArgs) -> CliOutput needs { std.sys.Fs } {
     }
 }
 
-pub fn dispatch(args: Vec<str>) -> CliOutput needs { std.sys.Fs } {
+pub fn dispatch(args: Vec<str>) -> CliOutput needs { std.sys.Fs, std.sys.Process } {
     let parsed = match try parse_args(args) {
         .Ok(value) => value
         .Err(err) => return CliOutput {
@@ -512,16 +1268,34 @@ pub fn dispatch(args: Vec<str>) -> CliOutput needs { std.sys.Fs } {
     }
     match parsed.command {
         .Help => CliOutput { exit_code: 0, text: usage_text() }
-        .Version => CliOutput { exit_code: 0, text: "bloody-web 0.1.0\n" }
+        .Version => CliOutput { exit_code: 0, text: "bloody-web ${CLI_VERSION}\n" }
         .Init => run_init_command(parsed)
         .Dev => run_dev_command(parsed)
         .Build => run_build_command(parsed)
+        .Bundle => run_bundle_command(parsed)
         .Codegen => run_codegen_command(parsed)
+        .Icon => run_icon_command(parsed)
+        .Info => run_info_command(parsed)
+        .Signer => run_signer_command(parsed)
+        .Completions => run_completions_command(parsed)
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Fs } {
-    let outcome = dispatch(Vec.new())
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let args = std.os.args()
+    let outcome = dispatch(args)
+    let bytes = std.bytes.of_str(outcome.text)
+    if outcome.exit_code == 0 {
+        match try std.sys.Stdio.write_out(bytes.view_of()) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    } else {
+        match try std.sys.Stdio.write_err_bytes(bytes.view_of()) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
     outcome.exit_code
 }
 
@@ -581,14 +1355,56 @@ test "parse_args defaults build to release opt z lto thin" {
     }
 }
 
+test "parse_args covers bundle icon signer completions and plan flags" {
+    let bundle = parse_args(["bundle", "--target", "linux", "--app-name", "Demo App", "--bundle-id", "com.example.demo", "--version", "1.2.3", "--binary", "build/demo", "--out", "out"])?
+    assert bundle.command == .Bundle
+    assert bundle.bundle_target == "linux"
+    assert bundle.app_name == "Demo App"
+    assert bundle.bundle_id == "com.example.demo"
+    assert bundle.version == "1.2.3"
+    assert bundle.binary == "build/demo"
+    assert bundle.output == "out"
+    let bad_target = try parse_args(["bundle", "--target", "solaris"])
+    match bad_target {
+        .Ok(_) => assert false
+        .Err(err) => assert err.kind == .InvalidTarget
+    }
+    let dev = parse_args(["dev", "--plan-only"])?
+    assert dev.command == .Dev
+    assert dev.plan_only
+    let build = parse_args(["build", "--plan-only", "--exec"])?
+    assert build.plan_only
+    assert build.exec_build
+    let icon = parse_args(["icon", "icon.png", "--out", "icons"])?
+    assert icon.command == .Icon
+    assert icon.source == "icon.png"
+    assert icon.output == "icons"
+    assert icon.output_set
+    let signer = parse_args(["signer", "--version", "1.2.3", "--url", "https://example.com/a"])?
+    assert signer.command == .Signer
+    assert signer.signer_args.len() == 4
+    let comp = parse_args(["completions", "zsh"])?
+    assert comp.command == .Completions
+    assert comp.shell == "zsh"
+    let bad_shell = try parse_args(["completions", "tcsh"])
+    match bad_shell {
+        .Ok(_) => assert false
+        .Err(err) => assert err.kind == .InvalidShell
+    }
+    let info = parse_args(["info"])?
+    assert info.command == .Info
+}
+
 test "init command scaffolds config through dispatch" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
         let created = dispatch(["init", "demo-app", "--name", "demo_app"])
         assert created.exit_code == 0
         assert created.text.contains("demo-app/bloody-web.json")
         let config = std.sys.Fs.read_text("demo-app/bloody-web.json")?
         assert config.contains("\"name\": \"demo_app\"")
         assert config.contains("\"allowed_origins\"")
+        let parsed = parse_config(config)?
+        assert parsed.product_name == "demo_app"
         let duplicate = dispatch(["init", "demo-app", "--name", "demo_app"])
         assert duplicate.exit_code == 1
         assert duplicate.text.contains("already exists")
@@ -600,7 +1416,7 @@ test "init command scaffolds config through dispatch" {
 }
 
 test "dev command rejects non-localhost and accepts localhost" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
         let rejected = dispatch(["dev", "http://192.168.1.20:5173"])
         assert rejected.exit_code == 1
         assert rejected.text.contains("localhost")
@@ -611,11 +1427,13 @@ test "dev command rejects non-localhost and accepts localhost" {
         let remote = dispatch(["dev", "http://192.168.1.20:5173", "--allow-remote"])
         assert remote.exit_code == 0
         assert remote.text.contains("dev_proxy_target=http://192.168.1.20:5173")
+        let planned = dispatch(["dev", "http://localhost:5173", "--plan-only"])
+        assert planned.exit_code == 0
     }
 }
 
 test "build command emits release plan and asset manifest" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
         std.sys.Fs.make_dir_all("dist/assets")?
         std.sys.Fs.write("dist/index.html", std.bytes.of_str("<html>"))?
         std.sys.Fs.write("dist/assets/app.js", std.bytes.of_str("x"))?
@@ -627,5 +1445,73 @@ test "build command emits release plan and asset manifest" {
         assert built.text.contains("assets_count=2")
         assert built.text.contains("assets/app.js\t1\ttext/javascript; charset=utf-8\n")
         assert built.text.contains("index.html\t6\ttext/html; charset=utf-8\n")
+    }
+}
+
+test "completions info and signer commands work through dispatch" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let zsh = dispatch(["completions", "zsh"])
+        assert zsh.exit_code == 0
+        assert zsh.text.starts_with("#compdef bloody-web\n")
+        let info = dispatch(["info"])
+        assert info.exit_code == 0
+        assert info.text.starts_with("bloody-web info\n")
+        assert info.text.contains("    os: ")
+        std.sys.Fs.write("artifact.bin", std.bytes.of_str("abc"))?
+        let hashed = dispatch(["signer", "--hash", "artifact.bin"])
+        assert hashed.exit_code == 0
+        assert hashed.text == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n"
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let sig = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let key = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        let manifest = dispatch(["signer", "--version", "2.4.0", "--url", "https://releases.example.com/app.tar.gz", "--sha256", sha, "--signature", sig, "--key-id", key])
+        assert manifest.exit_code == 0
+        assert manifest.text.contains("\"version\":\"2.4.0\"")
+    }
+}
+
+test "icon and bundle commands produce plans and layouts through dispatch" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let png: Vec<u8> = Vec.new()
+        png.push_byte(137)
+        png.push_byte(80)
+        png.push_byte(78)
+        png.push_byte(71)
+        png.push_byte(13)
+        png.push_byte(10)
+        png.push_byte(26)
+        png.push_byte(10)
+        png.push_u32_be(13)
+        png.push_byte(73)
+        png.push_byte(72)
+        png.push_byte(68)
+        png.push_byte(82)
+        png.push_u32_be(512)
+        png.push_u32_be(512)
+        png.push_byte(8)
+        png.push_byte(6)
+        png.push_byte(0)
+        png.push_byte(0)
+        png.push_byte(0)
+        png.push_u32_be(0)
+        std.sys.Fs.write("icon.png", png)?
+        let icons = dispatch(["icon", "icon.png", "--out", "icons"])
+        assert icons.exit_code == 0
+        assert icons.text.contains("icon_width=512\n")
+        assert icons.text.contains("macos\t16\t1\ticon_16x16.png\n")
+        std.sys.Fs.make_dir_all("build")?
+        std.sys.Fs.write("build/demo", std.bytes.of_str("BIN"))?
+        let mac = dispatch(["bundle", "--target", "macos", "--app-name", "Demo App", "--bundle-id", "com.example.demo", "--version", "1.2.3", "--binary", "build/demo", "--out", "dist"])
+        assert mac.exit_code == 0
+        assert mac.text.contains("bundle_target=macos\n")
+        assert mac.text.contains("dist/Demo App.app/Contents/Info.plist\n")
+        let linux = dispatch(["bundle", "--target", "linux", "--app-name", "Demo App", "--version", "1.2.3", "--binary", "build/demo", "--out", "dist-linux"])
+        assert linux.exit_code == 0
+        assert linux.text.contains("bundle_target=linux\n")
+        assert linux.text.contains("dist-linux/deb/DEBIAN/control\n")
+        let windows = dispatch(["bundle", "--target", "windows", "--app-name", "Demo App", "--version", "1.2.3", "--binary", "build/demo", "--out", "dist-win"])
+        assert windows.exit_code == 0
+        assert windows.text.contains("bundle_target=windows\n")
+        assert windows.text.contains("dist-win/installer.wxs\n")
     }
 }

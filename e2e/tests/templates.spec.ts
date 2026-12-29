@@ -2,7 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-type TemplateName = "vanilla" | "react" | "vue";
+type TemplateName = "vanilla" | "react" | "vue" | "svelte" | "solid";
 
 interface RecordedEnvelope {
   readonly id?: unknown;
@@ -10,7 +10,7 @@ interface RecordedEnvelope {
   readonly params?: unknown;
 }
 
-const TEMPLATE_NAMES: readonly TemplateName[] = ["vanilla", "react", "vue"];
+const TEMPLATE_NAMES: readonly TemplateName[] = ["vanilla", "react", "vue", "svelte", "solid"];
 
 function resolveTemplateName(projectName: string): TemplateName {
   const matched = TEMPLATE_NAMES.find((name) => name === projectName);
@@ -115,7 +115,9 @@ test.describe("starter templates", () => {
     await expect(messageInput).toBeVisible();
     await expect(messageInput).toHaveValue("hello");
     await expect(page.getByRole("textbox", { name: "Message" })).toHaveAttribute("aria-describedby", "ping-hint");
-    await expect(page.getByRole("button", { name: "Ping backend" })).toBeEnabled();
+    const submitButton = page.getByRole("button", { name: "Ping backend" });
+    await expect(submitButton).toBeVisible();
+    await expect(submitButton).toBeEnabled();
 
     const status = page.getByRole("status");
     await expect(status).toBeVisible();
@@ -137,6 +139,7 @@ test.describe("starter templates", () => {
     await page.getByRole("button", { name: "Ping backend" }).click();
 
     await expect(pingButton(page)).toBeDisabled();
+    await expect(page.locator("form")).toHaveAttribute("aria-busy", "true");
     const status = page.getByRole("status");
     await expect(status).toHaveText("Pinging backend…");
     const reply = replyOutput(page);
@@ -146,6 +149,7 @@ test.describe("starter templates", () => {
     expect(await resolvePendingPing(page)).toBe(true);
 
     await expect(pingButton(page)).toBeEnabled();
+    await expect(page.locator("form")).not.toHaveAttribute("aria-busy", "true");
     await expect(status).toHaveText("Reply received from the Blood backend.");
     await expect(reply).toHaveAttribute("data-source", "native");
     await expect(reply).toContainText('"pong": true');

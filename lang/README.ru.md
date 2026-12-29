@@ -8,13 +8,33 @@
 
 `bloody-web` — альтернатива Tauri, Wails и Electron с чистой архитектурой, написанная на Blood `0.0.26`. Фронтенд использует любой стандартный веб-стек (React, Vue, Svelte, Solid, Vanilla TS/HTML) и отображается системным WebView ОС (`WKWebView`, `WebKit2GTK 4.1`, `WebView2`), а бэкенд работает на скомпилированном Blood с линейной безопасностью дескрипторов (`linear struct`), алгебраическими эффектами (`service`/`layer`) и проверкой возможностей на этапе компиляции (`needs` + манифест `caps`/`Grant`).
 
+## Индекс документации
+
+| Документ | Описание |
+| --- | --- |
+| [docs/getting-started.md](../docs/getting-started.md) | Установка Blood, создание проекта, цикл разработки и первая сборка |
+| [docs/configuration.md](../docs/configuration.md) | Схема `bloody-web.json`: окна, безопасность, сборка, плагины |
+| [docs/ipc-and-capabilities.md](../docs/ipc-and-capabilities.md) | Каналы JSON-RPC и бинарного IPC, `CommandRegistry`, ACL/CSP и возможности |
+| [docs/plugins.md](../docs/plugins.md) | Встроенные пакеты плагинов, контракты service/layer/stub и матрица возможностей |
+| [docs/frontends.md](../docs/frontends.md) | Руководство по подключению Vanilla TS, React 19, Vue 3, Svelte 5, SolidJS, Nuxt 4, SvelteKit, Next.js, Astro, Angular, Qwik, HTMX и WASM/Trunk |
+| [docs/packaging-and-distribution.md](../docs/packaging-and-distribution.md) | Полный цикл упаковки и распространения: macOS, Linux, Windows, Homebrew, Docker, GitHub Action, npm OIDC, `blood pkg`/`blood.so` |
+| [docs/migration-from-tauri.md](../docs/migration-from-tauri.md) | Сравнительная шпаргалка миграции с Tauri v2 и измеренные преимущества по размеру и IPC |
+| [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) | Границы архитектуры, контракт `bw_abi.h`, двухканальный IPC, модель возможностей, платформенные шимы |
+| [docs/benchmarks.md](../docs/benchmarks.md) | Измеренный отчёт бенчмарков на Apple Silicon, методология и справочные сравнения |
+| [docs/upgrading.md](../docs/upgrading.md) | Порядок обновления тулчейна Blood и чек-лист миграции v0.1 → v1.0.0 |
+| [docs/PLAN.md](../docs/PLAN.md) | Дорожная карта фаз 0–8 и контрольные проверки волн |
+| [docs/FRAMEWORKS.md](../docs/frontends.md) | Старые рецепты фронтендов с плоским конфигом для прежних проектов |
+| [docs/PACKAGING.md](../docs/packaging-and-distribution.md) | Расширенный справочник по упаковке с дополнительными примерами манифестов |
+| [CHANGELOG.md](../CHANGELOG.md) | История релизов в формате Keep a Changelog |
+| [SECURITY.md](../SECURITY.md) | Границы безопасности и порядок сообщения об уязвимостях |
+
 ## Обзор архитектуры
 
 - **Ядро без UI (headless), `web_core/`** — чистый Blood с `caps: []` и без FFI: типизированные ошибки, модели окон, потоковый JSON-RPC роутер (`std.json.Cursor`), 16-байтовый бинарный кодек IPC-кадров, реестр ассетов с вариантами `std.compress`, ACL для CSP/источников/путей, шина событий и сервис `WebView` с чистым Blood-стабом `WebViewStub`.
 - **Нативный хост (`web_host/`)** — плоский C23 ABI в `web_host/native/bw_abi.h` (символы `bw_*`) поверх Objective-C ARC (`bw_macos.m`), GTK3 + WebKit2GTK 4.1 (`bw_linux.c`) и чистого C23 COM WebView2 (`bw_windows.c`). Непрозрачные дескрипторы `u64` обёрнуты в линейные структуры (`WebWindow`) с очисткой через `defer`/`errdefer` и слоем `WebHostLive`.
 - **Плагины возможностей (`web_plugins/*`)** — отдельные пакеты рабочего пространства с явными `caps` в манифесте, контрактами `service`, слоями `Live` и детерминированными чистыми Blood-стабами `Stub` для тестов без UI (headless) в CI.
 - **Гибридная интеграция (`web_hybrid/`)** — дочерние WebView-оверлеи, встраиваемые в нативные родительские представления `NSView` / `GtkFixed` / `HWND` для вьюпортов `blood-ui` и `bloody-metal`.
-- **Инструменты разработчика (`cli/`, `sdk/`, `templates/`)** — Blood CLI для `init`/`dev`/`build`/`codegen`, планировщики упаковки и проверки подписанных обновлений; строгий TypeScript SDK без зависимостей; шаблоны Vite для React, Vue 3 и Vanilla TypeScript.
+- **Инструменты разработчика (`cli/`, `sdk/`, `templates/`)** — Blood CLI для `init`/`dev`/`build`/`codegen`, планировщики упаковки и проверки подписанных обновлений; строгий TypeScript SDK без зависимостей; шаблоны Vite для React, Vue 3, Svelte 5, SolidJS и Vanilla TypeScript.
 - **Бенчмарки (`bench/`)** — автономный набор тестов на Python 3 вне `workspace.blood`; измеряет реальный размер локального бинарника, время тестов и микробенчмарки IPC.
 
 ### Пакеты рабочего пространства
@@ -30,7 +50,7 @@
 | `web_plugins/web_shell/` | Да | Плагин ограниченного запуска процессов и безопасного HTTP (`caps: [.Process, .Net]`) с политикой делегирования TLS ОС |
 | `cli/` | Да | CLI `bloody-web` (`init`, `dev`, `build`, `codegen`), планировщики macOS `.app`/`.dmg`, Linux `.deb`/AppImage, Windows WiX/NSIS, подписанный Ed25519 апдейтер |
 | `sdk/` | Нет | Строгий TypeScript SDK `@bloody-web/api`: JSON-RPC клиент, бинарный кодек кадров, мост событий, управление окном |
-| `templates/` | Нет | Минимальные Vite-шаблоны со строгим CSP: `react/`, `vue/`, `vanilla/` |
+| `templates/` | Нет | Минимальные Vite-шаблоны со строгим CSP: `react/`, `vue/`, `svelte/`, `solid/`, `vanilla/` |
 | `examples/hello_mac/` | Да | Пример для macOS со встроенными HTML/CSS/JS, отдаваемыми через `bloody://localhost`, и живым IPC `ping` |
 | `bench/` | Нет | Воспроизводимый запуск бенчмарков (`bench/run.py`), режимы quick/full, отчёты Markdown/JSON вне workspace |
 
@@ -103,13 +123,6 @@ git config --local core.hooksPath .githooks
 
 Хуки проверяют правило «1–3 строки английского комментария `//` в начале файла», отсутствие строчных комментариев, синтаксис C23/Obj-C, `blood check && blood lint`, опционально `gitleaks`, отсутствие домашних путей и Conventional Commits без AI-атрибуции.
 
-## Документация
+## Политика проекта
 
-| Документ | Описание |
-| --- | --- |
-| [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) | Границы архитектуры, контракт `bw_abi.h`, двухканальный IPC, модель возможностей, платформенные шимы |
-| [docs/PLAN.md](../docs/PLAN.md) | Дорожная карта фаз 0–8 и контрольные проверки волн |
-| [docs/benchmarks.md](../docs/benchmarks.md) | Измеренный отчёт бенчмарков на Apple Silicon, методология и справочные сравнения |
-| [docs/upgrading.md](../docs/upgrading.md) | Порядок обновления тулчейна Blood и чек-лист миграции v0.1 → v1.0.0 |
-| [CHANGELOG.md](../CHANGELOG.md) | История релизов в формате Keep a Changelog |
-| [SECURITY.md](../SECURITY.md) | Границы безопасности и порядок сообщения об уязвимостях |
+Полный список руководств — в [Индексе документации](#индекс-документации) выше; история релизов — в [CHANGELOG.md](../CHANGELOG.md), границы безопасности и порядок сообщения об уязвимостях — в [SECURITY.md](../SECURITY.md).
