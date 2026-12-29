@@ -44,6 +44,10 @@ priv fn config_test_capabilities_json() -> str {
     "{\"productName\":\"App\",\"version\":\"1.0.0\",\"identifier\":\"com.example.app\",\"app\":{\"security\":{\"capabilities\":[\"fs.read\",\"net.http\"]}}}"
 }
 
+priv fn config_test_build_json(build: str) -> str {
+    "{\"productName\":\"App\",\"version\":\"1.0.0\",\"identifier\":\"com.example.app\",\"build\":${build}}"
+}
+
 priv fn config_test_full_json() -> str {
     let out = "{"
     out.push("\"productName\":\"Bloody Demo\",")
@@ -200,6 +204,39 @@ test "minimal config synthesizes a default window and legacy name alias" {
     let legacy = parse_config("{\"name\":\"Legacy\",\"version\":\"1.0.0\",\"identifier\":\"com.legacy.app\"}")?
     assert legacy.product_name == "Legacy"
     assert legacy.main_binary_name == "Legacy"
+}
+
+test "accepts CommandConfig strings and objects for before commands" {
+    let object_cfg = parse_config(config_test_build_json("{\"beforeDevCommand\":{\"script\":\"npm run dev\",\"cwd\":\"web\",\"wait\":false},\"beforeBuildCommand\":{\"script\":\"npm run build\"}}"))?
+    assert object_cfg.build.before_dev_command == "npm run dev"
+    assert object_cfg.build.before_dev_cwd == "web"
+    assert !object_cfg.build.before_dev_wait
+    assert object_cfg.build.before_build_command == "npm run build"
+    assert object_cfg.build.before_build_cwd == ""
+    assert object_cfg.build.before_build_wait
+    let string_cfg = parse_config(config_test_build_json("{\"beforeDevCommand\":\"npm run dev\",\"beforeBuildCommand\":\"npm run build\"}"))?
+    assert string_cfg.build.before_dev_command == "npm run dev"
+    assert string_cfg.build.before_dev_cwd == ""
+    assert string_cfg.build.before_dev_wait
+    assert string_cfg.build.before_build_command == "npm run build"
+    assert string_cfg.build.before_build_cwd == ""
+    assert string_cfg.build.before_build_wait
+    let fallback_cfg = parse_config(config_test_build_json("{}"))?
+    assert fallback_cfg.build.before_dev_command == ""
+    assert fallback_cfg.build.before_dev_cwd == ""
+    assert fallback_cfg.build.before_dev_wait
+    assert fallback_cfg.build.before_build_command == ""
+    assert fallback_cfg.build.before_build_cwd == ""
+    assert fallback_cfg.build.before_build_wait
+}
+
+test "rejects invalid CommandConfig object forms" {
+    assert config_test_parse_fails_with(config_test_build_json("{\"beforeDevCommand\":{\"cwd\":\"web\"}}"), .MissingField)
+    assert config_test_parse_fails_with(config_test_build_json("{\"beforeDevCommand\":{\"script\":123}}"), .InvalidType)
+    assert config_test_parse_fails_with(config_test_build_json("{\"beforeDevCommand\":{\"script\":\"npm run dev\",\"cwd\":1}}"), .InvalidType)
+    assert config_test_parse_fails_with(config_test_build_json("{\"beforeDevCommand\":{\"script\":\"npm run dev\",\"wait\":\"yes\"}}"), .InvalidType)
+    assert config_test_parse_fails_with(config_test_build_json("{\"beforeDevCommand\":42}"), .InvalidType)
+    assert config_test_parse_fails_with(config_test_build_json("{\"beforeBuildCommand\":[1]}"), .InvalidType)
 }
 
 test "window label validation is zero allocation on the valid path" {

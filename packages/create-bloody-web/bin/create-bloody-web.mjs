@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// Node CLI that scaffolds bloody-web projects from bundled frontend templates.
 import {
   existsSync,
   mkdirSync,
@@ -25,7 +26,7 @@ const TEMPLATE_META = Object.freeze({
     entry: "/src/main.ts",
     dependencies: {},
     devDependencies: {
-      typescript: "^7.1.2",
+      typescript: "^5.9.3",
       vite: "^8.4.6",
     },
     typecheck: "tsc --noEmit",
@@ -42,7 +43,7 @@ const TEMPLATE_META = Object.freeze({
       "@types/react": "^19.3.4",
       "@types/react-dom": "^19.3.0",
       "@vitejs/plugin-react": "^6.4.0",
-      typescript: "^7.1.2",
+      typescript: "^5.9.3",
       vite: "^8.4.6",
     },
     typecheck: "tsc --noEmit",
@@ -67,12 +68,11 @@ const TEMPLATE_META = Object.freeze({
     label: "Svelte 5",
     entry: "/src/main.ts",
     dependencies: {
-      svelte: "^5.35.0",
+      svelte: "^5.63.0",
     },
     devDependencies: {
-      "@sveltejs/vite-plugin-svelte": "^6.0.0",
-      "@tsconfig/svelte": "^5.0.5",
-      "svelte-check": "^4.3.0",
+      "@sveltejs/vite-plugin-svelte": "^7.4.0",
+      "svelte-check": "^4.8.2",
       typescript: "^5.9.3",
       vite: "^8.4.6",
     },
@@ -83,12 +83,12 @@ const TEMPLATE_META = Object.freeze({
     label: "Solid",
     entry: "/src/main.tsx",
     dependencies: {
-      "solid-js": "^1.9.5",
+      "solid-js": "^1.9.21",
     },
     devDependencies: {
       typescript: "^5.9.3",
       vite: "^8.4.6",
-      "vite-plugin-solid": "^2.11.6",
+      "vite-plugin-solid": "^2.11.17",
     },
     typecheck: "tsc --noEmit",
     build: "tsc --noEmit && vite build",
@@ -125,7 +125,6 @@ function readOwnVersion() {
       return manifest.version;
     }
   } catch {
-    // Fall back to the last known release version.
   }
   return "0.1.0";
 }

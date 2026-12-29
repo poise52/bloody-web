@@ -23,8 +23,6 @@
 | [docs/benchmarks.md](../docs/benchmarks.md) | Измеренный отчёт бенчмарков на Apple Silicon, методология и справочные сравнения |
 | [docs/upgrading.md](../docs/upgrading.md) | Порядок обновления тулчейна Blood и чек-лист миграции v0.1 → v1.0.0 |
 | [docs/PLAN.md](../docs/PLAN.md) | Дорожная карта фаз 0–8 и контрольные проверки волн |
-| [docs/FRAMEWORKS.md](../docs/frontends.md) | Старые рецепты фронтендов с плоским конфигом для прежних проектов |
-| [docs/PACKAGING.md](../docs/packaging-and-distribution.md) | Расширенный справочник по упаковке с дополнительными примерами манифестов |
 | [CHANGELOG.md](../CHANGELOG.md) | История релизов в формате Keep a Changelog |
 | [SECURITY.md](../SECURITY.md) | Границы безопасности и порядок сообщения об уязвимостях |
 

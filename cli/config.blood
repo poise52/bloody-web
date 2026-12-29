@@ -31,9 +31,19 @@ pub struct ConfigError {
     pub detail: str
 }
 
+pub struct CommandConfig {
+    pub script: str
+    pub cwd: str
+    pub wait: bool
+}
+
 pub struct BuildConfig {
     pub before_dev_command: str
+    pub before_dev_cwd: str
+    pub before_dev_wait: bool
     pub before_build_command: str
+    pub before_build_cwd: str
+    pub before_build_wait: bool
     pub dev_url: str
     pub frontend_dist: str
     pub with_global_bloody: bool
@@ -171,6 +181,36 @@ priv fn cfg_str_or(node: std.json.Cursor, camel: str, snake: str, fallback: str)
         .Some(value) => value
         .None => fallback.clone()
     }
+}
+
+priv fn cfg_command_or(node: std.json.Cursor, camel: str, snake: str) -> CommandConfig fails { ConfigError } {
+    let found = cfg_field(node, camel, snake)?
+    let .Some(field) = found else {
+        return CommandConfig { script: "", cwd: "", wait: true }
+    }
+    let kind = try {
+        field.kind()?
+    } catch {
+        std.json.Bad { .. } => fail config_err(.InvalidJson, "malformed JSON while reading command field"),
+    }
+    if kind is .Null {
+        return CommandConfig { script: "", cwd: "", wait: true }
+    }
+    if kind is .Str {
+        let text = try {
+            field.as_str()?
+        } catch {
+            std.json.Bad { .. } => fail config_err(.InvalidType, "expected a command string or object"),
+        }
+        return CommandConfig { script: text, cwd: "", wait: true }
+    }
+    if !(kind is .Object) {
+        fail config_err(.InvalidType, "expected a command string or object")
+    }
+    let script = cfg_req_str(field, "script", "script")?
+    let cwd = cfg_str_or(field, "cwd", "cwd", "")?
+    let wait = cfg_bool_or(field, "wait", "wait", true)?
+    CommandConfig { script: script, cwd: cwd, wait: wait }
 }
 
 priv fn cfg_bool_or(node: std.json.Cursor, camel: str, snake: str, fallback: bool) -> bool fails { ConfigError } {
@@ -655,21 +695,29 @@ priv fn config_parse_build(root: std.json.Cursor) -> BuildConfig fails { ConfigE
     let .Some(build) = maybe else {
         return BuildConfig {
             before_dev_command: ""
+            before_dev_cwd: ""
+            before_dev_wait: true
             before_build_command: ""
+            before_build_cwd: ""
+            before_build_wait: true
             dev_url: ""
             frontend_dist: ""
             with_global_bloody: false
         }
     }
-    let before_dev_command = cfg_str_or(build, "beforeDevCommand", "before_dev_command", "")?
-    let before_build_command = cfg_str_or(build, "beforeBuildCommand", "before_build_command", "")?
+    let before_dev = cfg_command_or(build, "beforeDevCommand", "before_dev_command")?
+    let before_build = cfg_command_or(build, "beforeBuildCommand", "before_build_command")?
     let dev_url = cfg_str_or(build, "devUrl", "dev_url", "")?
     let frontend_dist = cfg_str_or(build, "frontendDist", "frontend_dist", "")?
     let with_global_bloody = cfg_bool_or(build, "withGlobalTauri", "with_global_bloody", false)?
     config_validate_dev_url(dev_url)?
     BuildConfig {
-        before_dev_command: before_dev_command
-        before_build_command: before_build_command
+        before_dev_command: before_dev.script
+        before_dev_cwd: before_dev.cwd
+        before_dev_wait: before_dev.wait
+        before_build_command: before_build.script
+        before_build_cwd: before_build.cwd
+        before_build_wait: before_build.wait
         dev_url: dev_url
         frontend_dist: frontend_dist
         with_global_bloody: with_global_bloody

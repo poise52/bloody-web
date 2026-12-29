@@ -552,6 +552,58 @@ test "SidecarSession fail enqueues error and stops running" {
     assert session.pending() == 0
 }
 
+test "sidecar poll queues stdout and stderr together before exit drain" {
+    let session = SidecarSession.new(101)
+    let out_buf = std.bytes.Bytes.with_capacity(8)
+    out_buf.push_bytes(b"out")
+    let err_buf = std.bytes.Bytes.with_capacity(8)
+    err_buf.push_bytes(b"err")
+    let first = sidecar_queue_poll(mut session, 3, 3, false, 0, move out_buf, move err_buf)
+    match first {
+        .Some(SidecarEvent.Stdout(data)) => {
+            assert data.len() == 3
+            assert data[0] == 'o'
+        }
+        _ => assert false
+    }
+    assert session.running
+    assert session.pending() == 1
+    match sidecar_queue_poll(mut session, 0, 0, false, 0, std.bytes.Bytes.with_capacity(0), std.bytes.Bytes.with_capacity(0)) {
+        .Some(SidecarEvent.Stderr(data)) => {
+            assert data.len() == 3
+            assert data[0] == 'e'
+        }
+        _ => assert false
+    }
+    assert session.pending() == 0
+    assert session.running
+    assert sidecar_queue_poll(mut session, 0, 0, false, 0, std.bytes.Bytes.with_capacity(0), std.bytes.Bytes.with_capacity(0)).is_none()
+    let live = SidecarSession.new(102)
+    let live_out = std.bytes.Bytes.with_capacity(8)
+    live_out.push_bytes(b"out")
+    let live_err = std.bytes.Bytes.with_capacity(8)
+    live_err.push_bytes(b"err")
+    let live_first = sidecar_queue_poll(mut live, 3, 3, true, 7, move live_out, move live_err)
+    match live_first {
+        .Some(SidecarEvent.Stdout(data)) => assert data.len() == 3
+        _ => assert false
+    }
+    assert live.running
+    assert live.pending() == 1
+    match SidecarSession.poll(mut live) {
+        .Some(SidecarEvent.Stderr(data)) => assert data.len() == 3
+        _ => assert false
+    }
+    assert live.pending() == 0
+    assert live.running
+    match sidecar_queue_poll(mut live, 0, 0, false, 0, std.bytes.Bytes.with_capacity(0), std.bytes.Bytes.with_capacity(0)) {
+        .Some(SidecarEvent.Exit(code)) => assert code == 7
+        _ => assert false
+    }
+    assert !live.running
+    assert live.pending() == 0
+}
+
 test "TransferProgress clamps advancement and enforces completion" {
     let progress = TransferProgress.new(100)
     assert progress.transferred_bytes == 0

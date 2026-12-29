@@ -79,14 +79,58 @@ pub fn arch_name(cpu: std.os.CpuArch) -> str {
     }
 }
 
-priv fn os_live_arch_name() -> str {
+priv fn os_live_arch_name() -> str needs { std.sys.Env } {
     if std.os.target() is .Wasm {
         return "wasm32"
+    }
+    if os_env_arch("BLOODY_WEB_ARCH") is .Some(v) {
+        return v
+    }
+    if os_env_arch("PROCESSOR_ARCHITECTURE") is .Some(v) {
+        return v
+    }
+    if os_env_arch("HOSTTYPE") is .Some(v) {
+        return v
     }
     if std.cpu.has_aes() {
         return "x86_64"
     }
-    "aarch64"
+    "unknown"
+}
+
+priv fn os_env_arch(key: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(key) {
+        .Some(raw) => os_normalize_arch(raw)
+        .None => .None
+    }
+}
+
+priv fn os_normalize_arch(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0 || trimmed.len() > 32 {
+        return .None
+    }
+    let lower = std.bytes.Bytes.with_capacity(trimmed.len())
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if !os_ascii_alnum(b) && b != '_' && b != '-' {
+            return .None
+        }
+        lower.push_byte(os_ascii_lower(b))
+        i += 1
+    }
+    let s = lower.to_str() ?? ""
+    if s == "x86_64" || s == "amd64" || s == "x64" {
+        return .Some("x86_64")
+    }
+    if s == "aarch64" || s == "arm64" {
+        return .Some("aarch64")
+    }
+    if s == "wasm32" || s == "wasm" {
+        return .Some("wasm32")
+    }
+    .None
 }
 
 pub service OsInfo {

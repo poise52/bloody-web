@@ -31,6 +31,7 @@ pub struct SidecarSession {
     priv child_handle: u64 = 0
     priv pid: u32 = 0
     priv exit_code: i32 = 0
+    priv exited: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -383,6 +384,32 @@ priv fn sidecar_resolved_path(spec: SidecarSpec) -> str fails { web_core.WebErro
     }
 }
 
+priv fn sidecar_queue_poll(
+    mut session: SidecarSession,
+    out_got: u64,
+    err_got: u64,
+    exited: bool,
+    exit_code: i32,
+    move out_buf: std.bytes.Bytes,
+    move err_buf: std.bytes.Bytes,
+) -> Option<SidecarEvent> {
+    if out_got > 0 {
+        session.output.push(SidecarEvent.Stdout(std.bytes.Bytes.into_vec(move out_buf)))
+    }
+    if err_got > 0 {
+        session.output.push(SidecarEvent.Stderr(std.bytes.Bytes.into_vec(move err_buf)))
+    }
+    if exited {
+        session.exited = true
+        session.exit_code = exit_code
+    }
+    if session.exited && out_got == 0 && err_got == 0 {
+        session.running = false
+        session.output.push(SidecarEvent.Exit(session.exit_code))
+    }
+    SidecarSession.next_event(mut session)
+}
+
 priv fn sidecar_live_poll(mut session: SidecarSession) -> Option<SidecarEvent> {
     if session.output.len() > 0 {
         return SidecarSession.next_event(mut session)
@@ -399,8 +426,8 @@ priv fn sidecar_live_poll(mut session: SidecarSession) -> Option<SidecarEvent> {
     let err_buf = std.bytes.Bytes.with_capacity(SIDECAR_READ_CHUNK)
     let out_got: u64 = 0
     let err_got: u64 = 0
-    let exited = false
-    let exit_code: i32 = 0
+    let exited = session.exited
+    let exit_code: i32 = session.exit_code
     let io_failed = false
     let io_error: std.sys.IoError = std.sys.IoError { kind: .Other { code: 0 }, path: "" }
     let active = std.hot.try_with_box_mut<std.sys.IoChild, ()>(session.child_handle, |mut child: std.sys.IoChild| {
@@ -458,29 +485,7 @@ priv fn sidecar_live_poll(mut session: SidecarSession) -> Option<SidecarEvent> {
         session.output.push(SidecarEvent.Error(sidecar_io_detail(io_error)))
         return SidecarSession.next_event(mut session)
     }
-    if exited {
-        session.running = false
-        session.exit_code = exit_code
-    }
-    if out_got > 0 {
-        session.output.push(SidecarEvent.Stdout(std.bytes.Bytes.into_vec(move out_buf)))
-        if exited {
-            session.output.push(SidecarEvent.Exit(exit_code))
-        }
-        return SidecarSession.next_event(mut session)
-    }
-    if err_got > 0 {
-        session.output.push(SidecarEvent.Stderr(std.bytes.Bytes.into_vec(move err_buf)))
-        if exited {
-            session.output.push(SidecarEvent.Exit(exit_code))
-        }
-        return SidecarSession.next_event(mut session)
-    }
-    if exited {
-        session.output.push(SidecarEvent.Exit(exit_code))
-        return SidecarSession.next_event(mut session)
-    }
-    .None
+    sidecar_queue_poll(mut session, out_got, err_got, exited, exit_code, move out_buf, move err_buf)
 }
 
 priv fn sidecar_io_detail(e: std.sys.IoError) -> str {

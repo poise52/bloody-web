@@ -219,6 +219,14 @@ priv fn iso_trim_end(s: str, start: u64, end: u64) -> u64 {
     e
 }
 
+priv fn iso_ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        b + 32
+    } else {
+        b
+    }
+}
+
 priv fn iso_directive_is_frame(s: str, start: u64, end: u64) -> bool {
     let i = start
     while i < end && s.byte(i) != 32 && s.byte(i) != 9 {
@@ -227,7 +235,15 @@ priv fn iso_directive_is_frame(s: str, start: u64, end: u64) -> bool {
     if i - start != 9 {
         return false
     }
-    iso_const_eq_str(s[start..i], "frame-src")
+    let target = "frame-src"
+    let k: u64 = 0
+    while k < 9 {
+        if iso_ascii_lower(s.byte(start + k)) != target.byte(k) {
+            return false
+        }
+        k = k + 1
+    }
+    true
 }
 
 pub fn build_isolation_csp(base_csp: str, iframe_origin: str) -> Option<str> {

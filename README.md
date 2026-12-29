@@ -23,8 +23,6 @@
 | [docs/benchmarks.md](docs/benchmarks.md) | Measured Apple Silicon benchmark report, methodology, and reference comparisons |
 | [docs/upgrading.md](docs/upgrading.md) | Blood toolchain upgrade workflow and v0.1 → v1.0.0 migration checklist |
 | [docs/PLAN.md](docs/PLAN.md) | Phase 0–8 roadmap and wave verification gates |
-| [docs/frontends.md](docs/frontends.md) | Legacy flat-config frontend recipes retained for older projects |
-| [docs/packaging-and-distribution.md](docs/packaging-and-distribution.md) | Extended packaging reference with additional manifest examples |
 | [CHANGELOG.md](CHANGELOG.md) | Keep a Changelog release history |
 | [SECURITY.md](SECURITY.md) | Security boundaries and vulnerability reporting |
 

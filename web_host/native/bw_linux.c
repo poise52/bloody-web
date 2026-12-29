@@ -583,7 +583,7 @@ static int bw_is_local_host(const char *host, size_t len) {
     if (host == NULL || len == 0u || len >= sizeof(buf)) return 0;
     for (size_t i = 0u; i < len; ++i) buf[i] = bw_lower(host[i]);
     buf[len] = '\0';
-    if (strcmp(buf, "localhost") == 0 || strcmp(buf, "127.0.0.1") == 0 || strcmp(buf, "::1") == 0) return 1;
+    if (strcmp(buf, "localhost") == 0 || strcmp(buf, "127.0.0.1") == 0 || strcmp(buf, "::1") == 0 || strcmp(buf, "[::1]") == 0) return 1;
     size_t suffix = 10u;
     if (len > suffix && strcmp(buf + len - suffix, ".localhost") == 0) return 1;
     return 0;
@@ -611,7 +611,14 @@ static int bw_is_allowed_url(const char *url) {
         const char *host = sep + 3;
         if (strstr(host, "\\") != NULL) return 0;
         const char *end = host;
-        while (*end != '\0' && *end != '/' && *end != ':' && *end != '?' && *end != '#') ++end;
+        if (*host == '[') {
+            const char *close = strchr(host, ']');
+            if (close == NULL) return 0;
+            end = close + 1;
+            if (*end != '\0' && *end != '/' && *end != '?' && *end != '#' && *end != ':') return 0;
+        } else {
+            while (*end != '\0' && *end != '/' && *end != ':' && *end != '?' && *end != '#') ++end;
+        }
         return bw_is_local_host(host, (size_t)(end - host));
     }
     return 0;
@@ -632,12 +639,22 @@ static int bw_origin_from_uri(const char *uri, uint8_t *dst, uint64_t cap, uint6
     while (*tail != '\0' && *tail != '/' && *tail != '?' && *tail != '#') ++tail;
     const char *port = NULL;
     const char *host_end = tail;
-    for (const char *p = host; p < tail; ++p) {
-        if (*p == ':') {
-            if (p + 1 < tail && *(p + 1) == ':') continue;
-            port = p;
-            host_end = p;
-            break;
+    if (*host == '[') {
+        const char *close = strchr(host, ']');
+        if (close == NULL || close >= tail) return 0;
+        host_end = close + 1;
+        if (host_end < tail) {
+            if (*host_end != ':') return 0;
+            port = host_end;
+        }
+    } else {
+        for (const char *p = host; p < tail; ++p) {
+            if (*p == ':') {
+                if (p + 1 < tail && *(p + 1) == ':') continue;
+                port = p;
+                host_end = p;
+                break;
+            }
         }
     }
     size_t hlen = (size_t)(host_end - host);
@@ -1143,21 +1160,34 @@ static int32_t bw_send_ipc_reply(BwWindow *w, const char *doc_nonce, uint64_t js
     }
     size_t pos = (size_t)n;
     static const char hex[] = "0123456789abcdef";
-    for (uint64_t i = 0u; i < body_len; ++i) {
+    uint64_t i = 0u;
+    while (i < body_len) {
         uint8_t b = body[i];
         if (b == '\\' || b == '"') {
             script[pos] = '\\';
             script[pos + 1u] = (char)b;
             pos += 2u;
-        } else if (b >= 0x20u && b < 0x7fu) {
-            script[pos] = (char)b;
-            pos += 1u;
-        } else {
+            i += 1u;
+        } else if (b < 0x20u || b == 0x7fu) {
             script[pos] = '\\';
             script[pos + 1u] = 'x';
             script[pos + 2u] = hex[(b >> 4u) & 0x0fu];
             script[pos + 3u] = hex[b & 0x0fu];
             pos += 4u;
+            i += 1u;
+        } else if (b == 0xe2u && i + 2u < body_len && body[i + 1u] == 0x80u && (body[i + 2u] == 0xa8u || body[i + 2u] == 0xa9u)) {
+            script[pos] = '\\';
+            script[pos + 1u] = 'u';
+            script[pos + 2u] = '2';
+            script[pos + 3u] = '0';
+            script[pos + 4u] = '2';
+            script[pos + 5u] = body[i + 2u] == 0xa8u ? '8' : '9';
+            pos += 6u;
+            i += 3u;
+        } else {
+            script[pos] = (char)b;
+            pos += 1u;
+            i += 1u;
         }
     }
     const char *suffix = "\");}})()";

@@ -175,3 +175,14 @@ test "isolation CSP replaces frame-src with authenticated iframe origin" {
     let empty_base = build_isolation_csp("", "isolation://localhost")
     assert empty_base is .None
 }
+
+test "isolation CSP strips frame-src case variants" {
+    let csp = build_isolation_csp(
+        "default-src 'self'; Frame-Src *; FRAME-SRC https://evil.example",
+        "isolation://localhost",
+    ) ?? ""
+    assert csp == "default-src 'self'; frame-src 'self' isolation://localhost"
+    assert !csp.contains("Frame-Src")
+    assert !csp.contains("FRAME-SRC")
+    assert !csp.contains("evil.example")
+}

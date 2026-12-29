@@ -6,7 +6,7 @@ This guide is the practical connector reference for every supported frontend:
 
 [Vanilla TypeScript](#vanilla-typescript) · [React 19](#react-19) · [Vue 3](#vue-3) · [Svelte 5](#svelte-5) · [SolidJS](#solidjs) · [Nuxt 4](#nuxt-4) · [SvelteKit](#sveltekit) · [Next.js static export](#nextjs-static-export) · [Astro](#astro) · [Angular](#angular) · [Qwik](#qwik) · [HTMX](#htmx) · [WASM / Trunk](#wasm--trunk)
 
-The repository also ships ready-made starter directories under `templates/` (`react/`, `vue/`, `svelte/`, `solid/`, `vanilla/`), and `docs/FRAMEWORKS.md` keeps the older flat `bloody-web.json` recipes for legacy projects.
+The repository also ships ready-made starter directories under `templates/` (`react/`, `vue/`, `svelte/`, `solid/`, `vanilla/`).
 
 ## Shared conventions
 
@@ -991,4 +991,4 @@ Use a Trunk `[[hooks]]` `copy-dir` stage or your JS bundler to place the built `
 - `invoke` calls use typed wrappers and handle `BloodyRpcError` codes (`PermissionDenied`, `InvalidParams`, `TransportUnavailable`).
 - Browser preview still renders without native transport by checking `isNativeAvailable()` or handling the `TransportUnavailable` error.
 
-For IPC envelope details and capability rules, see `docs/ARCHITECTURE.md`; for packaging the resulting binary, see `docs/PACKAGING.md` and the distribution guide.
+For IPC envelope details and capability rules, see `docs/ARCHITECTURE.md`; for packaging the resulting binary, see `docs/packaging-and-distribution.md`.

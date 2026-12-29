@@ -1,3 +1,4 @@
+// Node test suite covering create-bloody-web argument helpers and scaffolded outputs.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
@@ -28,6 +29,9 @@ const BIN_PATH = fileURLToPath(new URL("../bin/create-bloody-web.mjs", import.me
 const PACKAGE_JSON_PATH = fileURLToPath(new URL("../package.json", import.meta.url));
 const REPO_SCHEMA_PATH = fileURLToPath(
   new URL("../../../schema/bloody-web.schema.json", import.meta.url),
+);
+const REPO_TEMPLATES_PATH = fileURLToPath(
+  new URL("../../../templates/", import.meta.url),
 );
 
 const tempDirs = [];
@@ -233,6 +237,23 @@ test("scaffolds every template with valid manifest, Blood backend, and frontend 
         typeof manifest.dependencies[frameworkDependency],
         "string",
         `${template} must depend on ${frameworkDependency}`,
+      );
+    }
+    if (template === "solid") {
+      assert.equal(manifest.dependencies["solid-js"], "^1.9.21");
+    }
+    const templateManifestPath = join(REPO_TEMPLATES_PATH, template, "package.json");
+    if (existsSync(templateManifestPath)) {
+      const templateManifest = readJson(templateManifestPath);
+      assert.deepEqual(
+        manifest.dependencies,
+        templateManifest.dependencies,
+        `${template} dependencies must match templates/${template}/package.json`,
+      );
+      assert.deepEqual(
+        manifest.devDependencies,
+        templateManifest.devDependencies,
+        `${template} devDependencies must match templates/${template}/package.json`,
       );
     }
 

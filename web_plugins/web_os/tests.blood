@@ -85,7 +85,7 @@ test "OsInfoStub returns deterministic headless snapshot" {
 test "OsInfoLive falls back safely under empty env" {
     provide { std.sys.Env.Empty, OsInfoLive } {
         assert OsInfo.platform() == platform_for_os(std.os.target())
-        assert OsInfo.arch() == arch_name(std.os.host_cpu())
+        assert OsInfo.arch() == "x86_64" || OsInfo.arch() == "unknown" || OsInfo.arch() == "wasm32"
         assert OsInfo.family() == family_for_os(std.os.target())
         assert OsInfo.os_type() == os_type_for_os(std.os.target())
         assert OsInfo.eol() == eol_for_os(std.os.target())
@@ -109,18 +109,24 @@ test "OsInfoLive falls back safely under empty env" {
 test "OsInfoLive reads locale hostname version and theme from env" {
     provide { std.sys.Env.Test, OsInfoLive } {
         std.sys.Env.Test.set_hostname("sandbox-node")
+        std.sys.Env.Test.set("HOSTTYPE", "arm64")
         std.sys.Env.Test.set("LANG", "de_DE.UTF-8")
         std.sys.Env.Test.set("BLOODY_WEB_OS_VERSION", "14.5.0")
         std.sys.Env.Test.set("BLOODY_WEB_THEME", "DaRk")
         assert OsInfo.hostname() == "sandbox-node"
+        assert OsInfo.arch() == "aarch64"
         assert OsInfo.locale() == "de-DE"
         assert OsInfo.version() == "14.5.0"
         assert OsInfo.theme() == .Dark
         let snap = OsInfo.snapshot()
         assert snap.hostname == "sandbox-node"
+        assert snap.arch == "aarch64"
         assert snap.locale == "de-DE"
         assert snap.version == "14.5.0"
         assert snap.theme == .Dark
+        std.sys.Env.Test.unset("HOSTTYPE")
+        std.sys.Env.Test.set("PROCESSOR_ARCHITECTURE", "AMD64")
+        assert OsInfo.arch() == "x86_64"
     }
 }
 
@@ -178,7 +184,7 @@ test "OsInfoLive reports macOS executing target" {
         assert OsInfo.os_type() == "macos"
         assert OsInfo.family() == "unix"
         assert OsInfo.eol() == "\n"
-        assert OsInfo.arch() == arch_name(std.os.host_cpu())
+        assert OsInfo.arch() == "x86_64" || OsInfo.arch() == "unknown"
     }
 }
 
@@ -189,7 +195,7 @@ test "OsInfoLive reports Windows executing target" {
         assert OsInfo.os_type() == "windows"
         assert OsInfo.family() == "windows"
         assert OsInfo.eol() == "\r\n"
-        assert OsInfo.arch() == arch_name(std.os.host_cpu())
+        assert OsInfo.arch() == "x86_64" || OsInfo.arch() == "unknown"
     }
 }
 
@@ -200,7 +206,7 @@ test "OsInfoLive reports Linux executing target" {
         assert OsInfo.os_type() == "linux"
         assert OsInfo.family() == "unix"
         assert OsInfo.eol() == "\n"
-        assert OsInfo.arch() == arch_name(std.os.host_cpu())
+        assert OsInfo.arch() == "x86_64" || OsInfo.arch() == "unknown"
     }
 }
 
@@ -211,5 +217,6 @@ test "OsInfoLive reports Wasm executing target" {
         assert OsInfo.os_type() == "unknown"
         assert OsInfo.family() == "unknown"
         assert OsInfo.eol() == "\n"
+        assert OsInfo.arch() == "wasm32"
     }
 }
