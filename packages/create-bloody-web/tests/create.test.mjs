@@ -257,6 +257,25 @@ test("scaffolds every template with valid manifest, Blood backend, and frontend 
       );
     }
 
+    const tsconfig = readJson(join(target, "tsconfig.json"));
+    if (typeof tsconfig.extends === "string" && !tsconfig.extends.startsWith(".")) {
+      const pkgName = tsconfig.extends.startsWith("@")
+        ? tsconfig.extends.split("/").slice(0, 2).join("/")
+        : tsconfig.extends.split("/")[0];
+      assert.ok(
+        pkgName in manifest.devDependencies || pkgName in manifest.dependencies,
+        `${template} tsconfig.json extends missing package ${pkgName}`,
+      );
+    }
+    const templateTsconfigPath = join(REPO_TEMPLATES_PATH, template, "tsconfig.json");
+    if (existsSync(templateTsconfigPath)) {
+      assert.deepEqual(
+        tsconfig,
+        readJson(templateTsconfigPath),
+        `${template} tsconfig.json must match templates/${template}/tsconfig.json`,
+      );
+    }
+
     const config = readJson(join(target, "bloody-web.json"));
     assert.match(config.$schema, /bloody-web\.schema\.json$/);
     assert.equal(config.productName, "My App");
