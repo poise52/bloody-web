@@ -8,6 +8,9 @@
 
 `bloody-web` — альтернатива Tauri, Wails и Electron с чистой архитектурой, написанная на Blood `0.0.26`. Фронтенд использует любой стандартный веб-стек (React, Vue, Svelte, Solid, Vanilla TS/HTML) и отображается системным WebView ОС (`WKWebView`, `WebKit2GTK 4.1`, `WebView2`), а бэкенд работает на скомпилированном Blood с линейной безопасностью дескрипторов (`linear struct`), алгебраическими эффектами (`service`/`layer`) и проверкой возможностей на этапе компиляции (`needs` + манифест `caps`/`Grant`).
 
+> [!NOTE]
+> **Статус публикации:** сейчас `bloody-web` доступен только из исходников на GitHub и **пока не опубликован** во внешних пакетных реестрах и каталогах (`npm`-пакеты `@bloody-web/api`, `@bloody-web/cli`, `create-bloody-web`; релизные теги GitHub Releases / `blood.so`; Homebrew tap; Arch AUR; WinGet / Scoop / Chocolatey; NixOS FlakeHub / nixpkgs; Flathub / Snapcraft; SchemaStore; GitHub Marketplace). До первого публичного релиза клонируйте репозиторий, подключайте `sdk/` и `packages/cli/` локально через `file:` в `package.json` или собирайте напрямую через `blood`.
+
 ## Индекс документации
 
 | Документ | Описание |
