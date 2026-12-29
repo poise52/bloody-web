@@ -2,6 +2,77 @@
 // Non-Windows hosts compile the portable fallback in the #else branch below.
 
 #include "bw_abi.h"
+
+#ifndef BW_FEAT_WINDOW_V2
+#define BW_FEAT_WINDOW_V2      1u
+#define BW_FEAT_DESKTOP_NATIVE 2u
+#define BW_FEAT_WAKE           4u
+#define BW_FEAT_FILE_DROP      8u
+#define BW_EVENT_CLOSE_REQUESTED 6u
+#define BW_EVENT_FILE_DROP       7u
+#define BW_EVENT_THEME_CHANGED   8u
+#define BW_EVENT_TRAY_CLICK      9u
+#define BW_THEME_SYSTEM 0u
+#define BW_THEME_LIGHT  1u
+#define BW_THEME_DARK   2u
+#define BW_DIALOG_INFO    0u
+#define BW_DIALOG_WARNING 1u
+#define BW_DIALOG_ERROR   2u
+
+typedef struct bw_rect {
+    int32_t x;
+    int32_t y;
+    uint32_t width;
+    uint32_t height;
+} bw_rect;
+
+typedef struct bw_monitor_info {
+    int32_t x;
+    int32_t y;
+    uint32_t width;
+    uint32_t height;
+    uint32_t scale_x100;
+    uint32_t is_primary;
+} bw_monitor_info;
+
+uint32_t bw_abi_features(void);
+int32_t bw_window_show(bw_handle win);
+int32_t bw_window_hide(bw_handle win);
+int32_t bw_window_focus(bw_handle win);
+int32_t bw_window_minimize(bw_handle win);
+int32_t bw_window_unminimize(bw_handle win);
+int32_t bw_window_maximize(bw_handle win);
+int32_t bw_window_unmaximize(bw_handle win);
+int32_t bw_window_set_fullscreen(bw_handle win, uint32_t enabled);
+int32_t bw_window_center(bw_handle win);
+int32_t bw_window_set_size(bw_handle win, uint32_t width, uint32_t height);
+int32_t bw_window_set_position(bw_handle win, int32_t x, int32_t y);
+int32_t bw_window_set_min_size(bw_handle win, uint32_t width, uint32_t height);
+int32_t bw_window_set_max_size(bw_handle win, uint32_t width, uint32_t height);
+int32_t bw_window_set_resizable(bw_handle win, uint32_t enabled);
+int32_t bw_window_set_decorations(bw_handle win, uint32_t enabled);
+int32_t bw_window_set_always_on_top(bw_handle win, uint32_t enabled);
+int32_t bw_window_set_skip_taskbar(bw_handle win, uint32_t enabled);
+int32_t bw_window_set_shadow(bw_handle win, uint32_t enabled);
+int32_t bw_window_set_theme(bw_handle win, uint32_t theme);
+int32_t bw_window_start_dragging(bw_handle win);
+int32_t bw_window_open_devtools(bw_handle win);
+int32_t bw_window_get_rect(bw_handle win, bw_rect *out);
+uint32_t bw_window_get_scale_x100(bw_handle win);
+uint32_t bw_window_get_theme(bw_handle win);
+uint32_t bw_window_monitor_count(bw_handle win);
+int32_t bw_window_get_monitor(bw_handle win, uint32_t index, bw_monitor_info *out);
+int32_t bw_window_set_close_intercept(bw_handle win, uint32_t enabled);
+int32_t bw_window_wake(bw_handle win);
+int32_t bw_dialog_open_file(bw_handle win, const uint8_t *title, uint64_t title_len, uint32_t multiple, uint32_t directory, uint8_t *out_buf, uint64_t out_cap, uint64_t *out_len);
+int32_t bw_dialog_save_file(bw_handle win, const uint8_t *title, uint64_t title_len, const uint8_t *default_name, uint64_t default_name_len, uint8_t *out_buf, uint64_t out_cap, uint64_t *out_len);
+int32_t bw_dialog_message(bw_handle win, const uint8_t *title, uint64_t title_len, const uint8_t *body, uint64_t body_len, uint32_t kind);
+int32_t bw_clipboard_read(uint8_t *out_buf, uint64_t out_cap, uint64_t *out_len);
+int32_t bw_clipboard_write(const uint8_t *text, uint64_t text_len);
+int32_t bw_notify_send(const uint8_t *title, uint64_t title_len, const uint8_t *body, uint64_t body_len);
+int32_t bw_tray_set(bw_handle win, const uint8_t *tooltip, uint64_t tooltip_len, const uint8_t *menu_json, uint64_t menu_json_len);
+#endif
+
 #include <stddef.h>
 
 #ifdef _WIN32
@@ -18,6 +89,10 @@
 #include <windows.h>
 #include <objbase.h>
 #include <WebView2.h>
+#include <shellapi.h>
+#include <commdlg.h>
+#include <shlobj.h>
+#include <dwmapi.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,6 +111,8 @@
 #define BW_MAX_CSP_BYTES 8192u
 #define BW_MAX_BODY_BYTES 33554432u
 #define BW_MAX_ORIGIN_BYTES 1024u
+#define BW_DIALOG_PATH_CHARS 32768u
+#define BW_TRAY_CALLBACK_MSG (WM_APP + 2u)
 
 typedef struct BwEventRing {
     bw_event slots[BW_EVENT_RING_CAP];
@@ -91,6 +168,19 @@ typedef struct BwWindow {
     void *protocol_ctx;
     bw_ipc_callback ipc_cb;
     void *ipc_ctx;
+    int close_intercept;
+    int theme;
+    int is_fullscreen;
+    DWORD saved_style;
+    DWORD saved_ex_style;
+    WINDOWPLACEMENT saved_placement;
+    int has_saved_placement;
+    uint32_t min_width;
+    uint32_t min_height;
+    uint32_t max_width;
+    uint32_t max_height;
+    NOTIFYICONDATAW tray_nid;
+    int tray_active;
 } BwWindow;
 
 static uint64_t bw_window_id_counter = 0u;
@@ -883,6 +973,194 @@ static void bw_clear_ipc(BwPendingIpc *slot) {
     slot->delivered = 0;
 }
 
+static void bw_copy_wide_bounded(wchar_t *dst, size_t dst_cap, const wchar_t *src) {
+    if (dst == NULL || dst_cap == 0u) {
+        return;
+    }
+    dst[0] = L'\0';
+    if (src == NULL) {
+        return;
+    }
+    size_t n = 0u;
+    while (n + 1u < dst_cap && src[n] != L'\0') {
+        dst[n] = src[n];
+        n++;
+    }
+    dst[n] = L'\0';
+}
+
+static int32_t bw_write_out_bytes(const uint8_t *data, uint64_t len, uint8_t *out_buf, uint64_t out_cap, uint64_t *out_len) {
+    if (out_len == NULL) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    *out_len = len;
+    if (len > out_cap) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    if (len > 0u) {
+        if (out_buf == NULL) {
+            return BW_ERR_INVALID_PAYLOAD;
+        }
+        memcpy(out_buf, data, (size_t)len);
+    }
+    return BW_OK;
+}
+
+static uint32_t bw_system_theme_value(void) {
+    DWORD value = 1u;
+    DWORD size = (DWORD)sizeof(value);
+    HKEY key = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 0u, KEY_READ, &key) == ERROR_SUCCESS && key != NULL) {
+        DWORD type = 0u;
+        if (RegQueryValueExW(key, L"AppsUseLightTheme", NULL, &type, (LPBYTE)&value, &size) != ERROR_SUCCESS || type != REG_DWORD) {
+            value = 1u;
+        }
+        RegCloseKey(key);
+    }
+    return value == 0u ? BW_THEME_DARK : BW_THEME_LIGHT;
+}
+
+static void bw_apply_dark_title(HWND hwnd, uint32_t resolved) {
+    if (hwnd == NULL) {
+        return;
+    }
+    BOOL dark = resolved == BW_THEME_DARK ? TRUE : FALSE;
+    DwmSetWindowAttribute(hwnd, 20u, &dark, (DWORD)sizeof(dark));
+    DwmSetWindowAttribute(hwnd, 19u, &dark, (DWORD)sizeof(dark));
+}
+
+typedef HRESULT (WINAPI *bw_get_dpi_for_monitor_fn)(HMONITOR, int, UINT *, UINT *);
+
+static uint32_t bw_monitor_scale_x100(HMONITOR mon) {
+    HMODULE shcore = GetModuleHandleW(L"shcore.dll");
+    int loaded = 0;
+    if (shcore == NULL) {
+        shcore = LoadLibraryW(L"shcore.dll");
+        loaded = 1;
+    }
+    if (shcore == NULL) {
+        return 100u;
+    }
+    uint32_t scale = 100u;
+    FARPROC proc = GetProcAddress(shcore, "GetDpiForMonitor");
+    if (proc != NULL) {
+        bw_get_dpi_for_monitor_fn fn = NULL;
+        memcpy(&fn, &proc, sizeof(fn));
+        UINT dx = 0u;
+        UINT dy = 0u;
+        if (SUCCEEDED(fn(mon, 0, &dx, &dy)) && dx > 0u) {
+            uint64_t scaled = ((uint64_t)dx * 100u + 48u) / 96u;
+            if (scaled < 25u) {
+                scaled = 25u;
+            }
+            if (scaled > 1000u) {
+                scaled = 1000u;
+            }
+            scale = (uint32_t)scaled;
+        }
+    }
+    if (loaded != 0) {
+        FreeLibrary(shcore);
+    }
+    return scale;
+}
+
+typedef struct BwMonitorEnumCtx {
+    uint32_t count;
+    uint32_t target;
+    int found;
+    int32_t x;
+    int32_t y;
+    uint32_t width;
+    uint32_t height;
+    uint32_t scale_x100;
+    uint32_t is_primary;
+} BwMonitorEnumCtx;
+
+static BOOL CALLBACK bw_monitor_enum_cb(HMONITOR mon, HDC hdc, LPRECT rect, LPARAM lparam) {
+    (void)hdc;
+    (void)rect;
+    BwMonitorEnumCtx *ctx = (BwMonitorEnumCtx *)(uintptr_t)lparam;
+    if (ctx == NULL) {
+        return TRUE;
+    }
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = (DWORD)sizeof(mi);
+    if (GetMonitorInfoW(mon, &mi) == 0) {
+        ctx->count += 1u;
+        return TRUE;
+    }
+    if (ctx->target == ctx->count) {
+        int64_t w = (int64_t)mi.rcMonitor.right - (int64_t)mi.rcMonitor.left;
+        int64_t h = (int64_t)mi.rcMonitor.bottom - (int64_t)mi.rcMonitor.top;
+        ctx->x = (int32_t)mi.rcMonitor.left;
+        ctx->y = (int32_t)mi.rcMonitor.top;
+        ctx->width = w > 0 ? (uint32_t)w : 0u;
+        ctx->height = h > 0 ? (uint32_t)h : 0u;
+        ctx->scale_x100 = bw_monitor_scale_x100(mon);
+        ctx->is_primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0 ? 1u : 0u;
+        ctx->found = 1;
+    }
+    ctx->count += 1u;
+    return ctx->found != 0 ? FALSE : TRUE;
+}
+
+static int bw_open_result_to_utf8(wchar_t *filebuf, uint32_t max_chars, uint8_t **out_utf8, uint64_t *out_len) {
+    if (filebuf == NULL || out_utf8 == NULL || out_len == NULL) {
+        return 0;
+    }
+    *out_utf8 = NULL;
+    *out_len = 0u;
+    size_t first = wcslen(filebuf);
+    if (first + 1u >= (size_t)max_chars || filebuf[first + 1u] == L'\0') {
+        return bw_wide_to_utf8_alloc(filebuf, out_utf8, out_len);
+    }
+    size_t dir_len = first;
+    size_t total = 0u;
+    size_t pos = dir_len + 1u;
+    uint32_t count = 0u;
+    while (pos < (size_t)max_chars && filebuf[pos] != L'\0') {
+        size_t n = wcslen(filebuf + pos);
+        if (n == 0u) {
+            break;
+        }
+        total += (count > 0u ? 1u : 0u) + dir_len + 1u + n;
+        count++;
+        pos += n + 1u;
+    }
+    if (count == 0u) {
+        return bw_wide_to_utf8_alloc(filebuf, out_utf8, out_len);
+    }
+    wchar_t *joined = (wchar_t *)malloc((total + 1u) * sizeof(wchar_t));
+    if (joined == NULL) {
+        return 0;
+    }
+    size_t jpos = 0u;
+    pos = dir_len + 1u;
+    uint32_t idx = 0u;
+    while (pos < (size_t)max_chars && filebuf[pos] != L'\0') {
+        size_t n = wcslen(filebuf + pos);
+        if (n == 0u) {
+            break;
+        }
+        if (idx > 0u) {
+            joined[jpos++] = L'\n';
+        }
+        memcpy(joined + jpos, filebuf, dir_len * sizeof(wchar_t));
+        jpos += dir_len;
+        joined[jpos++] = L'\\';
+        memcpy(joined + jpos, filebuf + pos, n * sizeof(wchar_t));
+        jpos += n;
+        idx++;
+        pos += n + 1u;
+    }
+    joined[jpos] = L'\0';
+    int ok = bw_wide_to_utf8_alloc(joined, out_utf8, out_len);
+    free(joined);
+    return ok;
+}
+
 static LRESULT CALLBACK bw_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     BwWindow *win = NULL;
     if (msg == WM_NCCREATE) {
@@ -919,6 +1197,43 @@ static LRESULT CALLBACK bw_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
         case WM_KILLFOCUS:
             bw_push_event(win, BW_EVENT_FOCUS, 0u, 0u, 0u, 0u);
             return 0;
+        case WM_GETMINMAXINFO: {
+            MINMAXINFO *mmi = (MINMAXINFO *)(uintptr_t)lparam;
+            if (mmi != NULL) {
+                if (win->min_width > 0u) {
+                    mmi->ptMinTrackSize.x = (LONG)win->min_width;
+                }
+                if (win->min_height > 0u) {
+                    mmi->ptMinTrackSize.y = (LONG)win->min_height;
+                }
+                if (win->max_width > 0u) {
+                    mmi->ptMaxTrackSize.x = (LONG)win->max_width;
+                }
+                if (win->max_height > 0u) {
+                    mmi->ptMaxTrackSize.y = (LONG)win->max_height;
+                }
+            }
+            return 0;
+        }
+        case WM_SETTINGCHANGE: {
+            if (win->theme == (int)BW_THEME_SYSTEM && lparam != 0) {
+                const wchar_t *area = (const wchar_t *)(uintptr_t)lparam;
+                if (wcscmp(area, L"ImmersiveColorSet") == 0) {
+                    uint32_t resolved = bw_system_theme_value();
+                    bw_apply_dark_title(hwnd, resolved);
+                    bw_push_event(win, BW_EVENT_THEME_CHANGED, resolved, 0u, 0u, 0u);
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        case BW_TRAY_CALLBACK_MSG: {
+            UINT ev = (UINT)lparam;
+            if (ev == WM_LBUTTONUP || ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU || ev == NIN_SELECT) {
+                uint32_t flags = (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) ? 2u : 1u;
+                bw_push_event(win, BW_EVENT_TRAY_CLICK, flags, 0u, 0u, 0u);
+            }
+            return 0;
+        }
         case WM_CLOSE: {
             if (win->closing == 0) {
                 RECT rc;
@@ -927,6 +1242,10 @@ static LRESULT CALLBACK bw_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
                 if (win->hwnd != NULL && GetClientRect(win->hwnd, &rc) != 0) {
                     cw = rc.right > rc.left ? (uint32_t)(rc.right - rc.left) : 0u;
                     ch = rc.bottom > rc.top ? (uint32_t)(rc.bottom - rc.top) : 0u;
+                }
+                if (win->close_intercept != 0) {
+                    bw_push_event(win, BW_EVENT_CLOSE_REQUESTED, 0u, cw, ch, 0u);
+                    return 0;
                 }
                 bw_push_event(win, BW_EVENT_CLOSE, 0u, cw, ch, 0u);
                 win->closing = 1;
@@ -1566,6 +1885,11 @@ static void bw_window_teardown(BwWindow *win) {
     }
     free(win->pending_url);
     win->pending_url = NULL;
+    if (win->tray_active != 0) {
+        Shell_NotifyIconW(NIM_DELETE, &win->tray_nid);
+        memset(&win->tray_nid, 0, sizeof(win->tray_nid));
+        win->tray_active = 0;
+    }
     if (win->controller != NULL) {
         ICoreWebView2Controller_Close(win->controller);
         ICoreWebView2Controller_Release(win->controller);
@@ -2026,6 +2350,864 @@ int32_t bw_window_respond_ipc(bw_handle win_handle, uint64_t call_id, uint32_t o
     return rc;
 }
 
+uint32_t bw_abi_features(void) {
+    return BW_FEAT_WINDOW_V2 | BW_FEAT_DESKTOP_NATIVE | BW_FEAT_WAKE;
+}
+
+int32_t bw_window_show(bw_handle win_handle) {
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (win->hwnd == NULL) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    ShowWindow(win->hwnd, SW_SHOW);
+    return BW_OK;
+}
+
+int32_t bw_window_hide(bw_handle win_handle) {
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (win->hwnd == NULL) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    ShowWindow(win->hwnd, SW_HIDE);
+    return BW_OK;
+}
+
+int32_t bw_window_focus(bw_handle win_handle) {
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (win->hwnd == NULL) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    if (IsIconic(win->hwnd) != 0) {
+        ShowWindow(win->hwnd, SW_RESTORE);
+    }
+    SetForegroundWindow(win->hwnd);
+    return BW_OK;
+}
+
+int32_t bw_window_minimize(bw_handle win_handle) {
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (win->hwnd == NULL) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    ShowWindow(win->hwnd, SW_MINIMIZE);
+    return BW_OK;
+}
+
+int32_t bw_window_unminimize(bw_handle win_handle) {
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (win->hwnd == NULL) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    ShowWindow(win->hwnd, SW_RESTORE);
+    return BW_OK;
+}
+
+int32_t bw_window_maximize(bw_handle win_handle) {
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (win->hwnd == NULL) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    ShowWindow(win->hwnd, SW_MAXIMIZE);
+    return BW_OK;
+}
+
+int32_t bw_window_unmaximize(bw_handle win_handle) {
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (win->hwnd == NULL) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    ShowWindow(win->hwnd, SW_RESTORE);
+    return BW_OK;
+}
+
+int32_t bw_window_set_fullscreen(bw_handle win_handle, uint32_t enabled) {
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (win->hwnd == NULL) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    HWND hwnd = win->hwnd;
+    if (enabled != 0u) {
+        if (win->is_fullscreen != 0) {
+            return BW_OK;
+        }
+        win->saved_style = (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE);
+        win->saved_ex_style = (DWORD)GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        win->saved_placement.length = (UINT)sizeof(WINDOWPLACEMENT);
+        win->has_saved_placement = GetWindowPlacement(hwnd, &win->saved_placement) != 0 ? 1 : 0;
+        MONITORINFO mi;
+        memset(&mi, 0, sizeof(mi));
+        mi.cbSize = (DWORD)sizeof(mi);
+        HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if (mon == NULL || GetMonitorInfoW(mon, &mi) == 0) {
+            return BW_ERR_WINDOW_FAILED;
+        }
+        LONG_PTR style = (LONG_PTR)win->saved_style;
+        style &= ~(LONG_PTR)(WS_OVERLAPPEDWINDOW | WS_POPUP);
+        style |= (LONG_PTR)(WS_POPUP | WS_VISIBLE);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+        SetWindowPos(hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
+        win->is_fullscreen = 1;
+        return BW_OK;
+    }
+    if (win->is_fullscreen == 0) {
+        return BW_OK;
+    }
+    SetWindowLongPtrW(hwnd, GWL_STYLE, (LONG_PTR)win->saved_style);
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (LONG_PTR)win->saved_ex_style);
+    if (win->has_saved_placement != 0) {
+        SetWindowPlacement(hwnd, &win->saved_placement);
+    }
+    SetWindowPos(hwnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    win->is_fullscreen = 0;
+    win->has_saved_placement = 0;
+    return BW_OK;
+}
+
+int32_t bw_window_center(bw_handle win_handle) {
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (win->hwnd == NULL) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    RECT rc;
+    if (GetWindowRect(win->hwnd, &rc) == 0) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    HMONITOR mon = MonitorFromWindow(win->hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = (DWORD)sizeof(mi);
+    if (mon == NULL || GetMonitorInfoW(mon, &mi) == 0) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    int32_t ww = (int32_t)(rc.right - rc.left);
+    int32_t wh = (int32_t)(rc.bottom - rc.top);
+    int32_t work_w = (int32_t)(mi.rcWork.right - mi.rcWork.left);
+    int32_t work_h = (int32_t)(mi.rcWork.bottom - mi.rcWork.top);
+    int32_t x = (int32_t)mi.rcWork.left + (work_w - ww) / 2;
+    int32_t y = (int32_t)mi.rcWork.top + (work_h - wh) / 2;
+    if (SetWindowPos(win->hwnd, NULL, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) == 0) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    return BW_OK;
+}
+
+int32_t bw_window_set_size(bw_handle win_handle, uint32_t width, uint32_t height) {
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (width == 0u || height == 0u || width > 65535u || height > 65535u) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    if (win->hwnd == NULL) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    if (SetWindowPos(win->hwnd, NULL, 0, 0, (int)width, (int)height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) == 0) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    return BW_OK;
+}
+
+int32_t bw_window_set_position(bw_handle win_handle, int32_t x, int32_t y) {
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (win->hwnd == NULL) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    if (SetWindowPos(win->hwnd, NULL, (int)x, (int)y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) == 0) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    return BW_OK;
+}
+
+int32_t bw_window_set_min_size(bw_handle win_handle, uint32_t width, uint32_t height) {
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (width > 1000000u || height > 1000000u) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    win->min_width = width;
+    win->min_height = height;
+    return BW_OK;
+}
+
+int32_t bw_window_set_max_size(bw_handle win_handle, uint32_t width, uint32_t height) {
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (width > 1000000u || height > 1000000u) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    win->max_width = width;
+    win->max_height = height;
+    return BW_OK;
+}
+
+int32_t bw_window_set_resizable(bw_handle win_handle, uint32_t enabled) {
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (win->hwnd == NULL) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    LONG_PTR style = GetWindowLongPtrW(win->hwnd, GWL_STYLE);
+    if (enabled != 0u) {
+        style |= (LONG_PTR)(WS_THICKFRAME | WS_MAXIMIZEBOX);
+    } else {
+        style &= ~(LONG_PTR)(WS_THICKFRAME | WS_MAXIMIZEBOX);
+    }
+    SetWindowLongPtrW(win->hwnd, GWL_STYLE, style);
+    SetWindowPos(win->hwnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    return BW_OK;
+}
+
+int32_t bw_window_set_decorations(bw_handle win_handle, uint32_t enabled) {
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (win->hwnd == NULL) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    LONG_PTR style = GetWindowLongPtrW(win->hwnd, GWL_STYLE);
+    LONG_PTR frame = (LONG_PTR)(WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME);
+    if (enabled != 0u) {
+        style |= frame;
+    } else {
+        style &= ~frame;
+    }
+    SetWindowLongPtrW(win->hwnd, GWL_STYLE, style);
+    SetWindowPos(win->hwnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    return BW_OK;
+}
+
+int32_t bw_window_set_always_on_top(bw_handle win_handle, uint32_t enabled) {
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (win->hwnd == NULL) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    HWND after = enabled != 0u ? HWND_TOPMOST : HWND_NOTOPMOST;
+    if (SetWindowPos(win->hwnd, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) == 0) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    return BW_OK;
+}
+
+int32_t bw_window_set_skip_taskbar(bw_handle win_handle, uint32_t enabled) {
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (win->hwnd == NULL) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    LONG_PTR ex = GetWindowLongPtrW(win->hwnd, GWL_EXSTYLE);
+    if (enabled != 0u) {
+        ex |= (LONG_PTR)WS_EX_TOOLWINDOW;
+        ex &= ~(LONG_PTR)WS_EX_APPWINDOW;
+    } else {
+        ex &= ~(LONG_PTR)WS_EX_TOOLWINDOW;
+        ex |= (LONG_PTR)WS_EX_APPWINDOW;
+    }
+    SetWindowLongPtrW(win->hwnd, GWL_EXSTYLE, ex);
+    SetWindowPos(win->hwnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    return BW_OK;
+}
+
+int32_t bw_window_set_shadow(bw_handle win_handle, uint32_t enabled) {
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (win->hwnd == NULL) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    DWMNCRENDERINGPOLICY policy = enabled != 0u ? DWMNCRP_ENABLED : DWMNCRP_DISABLED;
+    HRESULT hr = DwmSetWindowAttribute(win->hwnd, DWMWA_NCRENDERING_POLICY, &policy, (DWORD)sizeof(policy));
+    if (FAILED(hr)) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    return BW_OK;
+}
+
+int32_t bw_window_set_theme(bw_handle win_handle, uint32_t theme) {
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (theme > BW_THEME_DARK) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    win->theme = (int)theme;
+    if (win->hwnd == NULL) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    uint32_t resolved = theme == BW_THEME_SYSTEM ? bw_system_theme_value() : theme;
+    bw_apply_dark_title(win->hwnd, resolved);
+    return BW_OK;
+}
+
+int32_t bw_window_start_dragging(bw_handle win_handle) {
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (win->hwnd == NULL) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    ReleaseCapture();
+    SendMessageW(win->hwnd, WM_NCLBUTTONDOWN, (WPARAM)HTCAPTION, 0);
+    return BW_OK;
+}
+
+int32_t bw_window_open_devtools(bw_handle win_handle) {
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (win->webview == NULL) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    HRESULT hr = ICoreWebView2_OpenDevToolsWindow(win->webview);
+    return SUCCEEDED(hr) ? BW_OK : BW_ERR_WINDOW_FAILED;
+}
+
+int32_t bw_window_get_rect(bw_handle win_handle, bw_rect *out) {
+    if (out == NULL) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    memset(out, 0, sizeof(*out));
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (win->hwnd == NULL) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    RECT rc;
+    if (GetWindowRect(win->hwnd, &rc) == 0) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    int64_t w = (int64_t)rc.right - (int64_t)rc.left;
+    int64_t h = (int64_t)rc.bottom - (int64_t)rc.top;
+    out->x = (int32_t)rc.left;
+    out->y = (int32_t)rc.top;
+    out->width = w > 0 ? (uint32_t)w : 0u;
+    out->height = h > 0 ? (uint32_t)h : 0u;
+    return BW_OK;
+}
+
+uint32_t bw_window_get_scale_x100(bw_handle win_handle) {
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL || win->hwnd == NULL) {
+        return 0u;
+    }
+    UINT dpi = GetDpiForWindow(win->hwnd);
+    if (dpi == 0u) {
+        dpi = 96u;
+    }
+    uint64_t scaled = ((uint64_t)dpi * 100u + 48u) / 96u;
+    if (scaled == 0u) {
+        return 100u;
+    }
+    return (uint32_t)scaled;
+}
+
+uint32_t bw_window_get_theme(bw_handle win_handle) {
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return 0u;
+    }
+    return (uint32_t)win->theme;
+}
+
+uint32_t bw_window_monitor_count(bw_handle win_handle) {
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return 0u;
+    }
+    BwMonitorEnumCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.target = UINT32_MAX;
+    EnumDisplayMonitors(NULL, NULL, bw_monitor_enum_cb, (LPARAM)(uintptr_t)&ctx);
+    return ctx.count;
+}
+
+int32_t bw_window_get_monitor(bw_handle win_handle, uint32_t index, bw_monitor_info *out) {
+    if (out == NULL) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    memset(out, 0, sizeof(*out));
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    BwMonitorEnumCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.target = index;
+    EnumDisplayMonitors(NULL, NULL, bw_monitor_enum_cb, (LPARAM)(uintptr_t)&ctx);
+    if (ctx.found == 0) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    out->x = ctx.x;
+    out->y = ctx.y;
+    out->width = ctx.width;
+    out->height = ctx.height;
+    out->scale_x100 = ctx.scale_x100;
+    out->is_primary = ctx.is_primary;
+    return BW_OK;
+}
+
+int32_t bw_window_set_close_intercept(bw_handle win_handle, uint32_t enabled) {
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    win->close_intercept = enabled != 0u ? 1 : 0;
+    return BW_OK;
+}
+
+int32_t bw_window_wake(bw_handle win_handle) {
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (win->hwnd == NULL) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    if (PostMessageW(win->hwnd, WM_NULL, 0, 0) == 0) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    return BW_OK;
+}
+
+int32_t bw_dialog_open_file(bw_handle win_handle, const uint8_t *title, uint64_t title_len, uint32_t multiple, uint32_t directory, uint8_t *out_buf, uint64_t out_cap, uint64_t *out_len) {
+    if (out_len == NULL) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    *out_len = 0u;
+    if (out_buf == NULL && out_cap > 0u) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    if (title == NULL && title_len > 0u) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    if (title_len > BW_MAX_TITLE_BYTES) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    wchar_t *title_w = NULL;
+    if (title_len > 0u && bw_utf8_to_wide_alloc(title, title_len, &title_w, NULL) == 0) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    if (directory != 0u) {
+        BROWSEINFOW bi;
+        memset(&bi, 0, sizeof(bi));
+        bi.hwndOwner = win->hwnd;
+        bi.lpszTitle = title_w != NULL ? title_w : L"Select Folder";
+        bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+        PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+        free(title_w);
+        if (pidl == NULL) {
+            return BW_OK;
+        }
+        wchar_t *folder = (wchar_t *)calloc((size_t)BW_DIALOG_PATH_CHARS, sizeof(wchar_t));
+        if (folder == NULL) {
+            CoTaskMemFree(pidl);
+            return BW_ERR_WINDOW_FAILED;
+        }
+        BOOL got = SHGetPathFromIDListW(pidl, folder);
+        CoTaskMemFree(pidl);
+        if (got == 0) {
+            free(folder);
+            return BW_ERR_WINDOW_FAILED;
+        }
+        uint8_t *utf8 = NULL;
+        uint64_t utf8_len = 0u;
+        if (bw_wide_to_utf8_alloc(folder, &utf8, &utf8_len) == 0) {
+            free(folder);
+            return BW_ERR_WINDOW_FAILED;
+        }
+        free(folder);
+        int32_t rc = bw_write_out_bytes(utf8, utf8_len, out_buf, out_cap, out_len);
+        free(utf8);
+        return rc;
+    }
+    wchar_t *filebuf = (wchar_t *)calloc((size_t)BW_DIALOG_PATH_CHARS + 2u, sizeof(wchar_t));
+    if (filebuf == NULL) {
+        free(title_w);
+        return BW_ERR_WINDOW_FAILED;
+    }
+    OPENFILENAMEW ofn;
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = (DWORD)sizeof(ofn);
+    ofn.hwndOwner = win->hwnd;
+    ofn.lpstrFilter = L"All Files\0*.*\0\0";
+    ofn.lpstrFile = filebuf;
+    ofn.nMaxFile = BW_DIALOG_PATH_CHARS;
+    ofn.lpstrTitle = title_w != NULL ? title_w : L"Open";
+    ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (multiple != 0u) {
+        ofn.Flags |= OFN_ALLOWMULTISELECT;
+    }
+    BOOL ok = GetOpenFileNameW(&ofn);
+    free(title_w);
+    if (ok == 0) {
+        DWORD err = CommDlgExtendedError();
+        free(filebuf);
+        if (err == 0u) {
+            return BW_OK;
+        }
+        return BW_ERR_WINDOW_FAILED;
+    }
+    uint8_t *utf8 = NULL;
+    uint64_t utf8_len = 0u;
+    if (bw_open_result_to_utf8(filebuf, BW_DIALOG_PATH_CHARS, &utf8, &utf8_len) == 0) {
+        free(filebuf);
+        return BW_ERR_WINDOW_FAILED;
+    }
+    free(filebuf);
+    int32_t rc = bw_write_out_bytes(utf8, utf8_len, out_buf, out_cap, out_len);
+    free(utf8);
+    return rc;
+}
+
+int32_t bw_dialog_save_file(bw_handle win_handle, const uint8_t *title, uint64_t title_len, const uint8_t *default_name, uint64_t default_name_len, uint8_t *out_buf, uint64_t out_cap, uint64_t *out_len) {
+    if (out_len == NULL) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    *out_len = 0u;
+    if (out_buf == NULL && out_cap > 0u) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    if ((title == NULL && title_len > 0u) || (default_name == NULL && default_name_len > 0u)) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    if (title_len > BW_MAX_TITLE_BYTES || default_name_len > BW_MAX_TITLE_BYTES) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    wchar_t *title_w = NULL;
+    if (title_len > 0u && bw_utf8_to_wide_alloc(title, title_len, &title_w, NULL) == 0) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    wchar_t *name_w = NULL;
+    if (default_name_len > 0u && bw_utf8_to_wide_alloc(default_name, default_name_len, &name_w, NULL) == 0) {
+        free(title_w);
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    wchar_t *filebuf = (wchar_t *)calloc((size_t)BW_DIALOG_PATH_CHARS + 2u, sizeof(wchar_t));
+    if (filebuf == NULL) {
+        free(title_w);
+        free(name_w);
+        return BW_ERR_WINDOW_FAILED;
+    }
+    if (name_w != NULL) {
+        size_t nlen = wcslen(name_w);
+        if (nlen >= (size_t)BW_DIALOG_PATH_CHARS) {
+            free(title_w);
+            free(name_w);
+            free(filebuf);
+            return BW_ERR_INVALID_PAYLOAD;
+        }
+        memcpy(filebuf, name_w, (nlen + 1u) * sizeof(wchar_t));
+    }
+    free(name_w);
+    OPENFILENAMEW ofn;
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = (DWORD)sizeof(ofn);
+    ofn.hwndOwner = win->hwnd;
+    ofn.lpstrFilter = L"All Files\0*.*\0\0";
+    ofn.lpstrFile = filebuf;
+    ofn.nMaxFile = BW_DIALOG_PATH_CHARS;
+    ofn.lpstrTitle = title_w != NULL ? title_w : L"Save";
+    ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    BOOL ok = GetSaveFileNameW(&ofn);
+    free(title_w);
+    if (ok == 0) {
+        DWORD err = CommDlgExtendedError();
+        free(filebuf);
+        if (err == 0u) {
+            return BW_OK;
+        }
+        return BW_ERR_WINDOW_FAILED;
+    }
+    uint8_t *utf8 = NULL;
+    uint64_t utf8_len = 0u;
+    if (bw_wide_to_utf8_alloc(filebuf, &utf8, &utf8_len) == 0) {
+        free(filebuf);
+        return BW_ERR_WINDOW_FAILED;
+    }
+    free(filebuf);
+    int32_t rc = bw_write_out_bytes(utf8, utf8_len, out_buf, out_cap, out_len);
+    free(utf8);
+    return rc;
+}
+
+int32_t bw_dialog_message(bw_handle win_handle, const uint8_t *title, uint64_t title_len, const uint8_t *body, uint64_t body_len, uint32_t kind) {
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if ((title == NULL && title_len > 0u) || (body == NULL && body_len > 0u)) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    if (title_len > BW_MAX_TITLE_BYTES || body_len > BW_MAX_BODY_BYTES) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    UINT flags = MB_OK | MB_SETFOREGROUND;
+    if (kind == BW_DIALOG_INFO) {
+        flags |= MB_ICONINFORMATION;
+    } else if (kind == BW_DIALOG_WARNING) {
+        flags |= MB_ICONWARNING;
+    } else if (kind == BW_DIALOG_ERROR) {
+        flags |= MB_ICONERROR;
+    } else {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    wchar_t *title_w = NULL;
+    if (title_len > 0u && bw_utf8_to_wide_alloc(title, title_len, &title_w, NULL) == 0) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    wchar_t *body_w = NULL;
+    if (body_len > 0u && bw_utf8_to_wide_alloc(body, body_len, &body_w, NULL) == 0) {
+        free(title_w);
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    int r = MessageBoxW(win->hwnd, body_w != NULL ? body_w : L"", title_w != NULL ? title_w : L"", flags);
+    free(title_w);
+    free(body_w);
+    if (r == 0) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    return BW_OK;
+}
+
+int32_t bw_clipboard_read(uint8_t *out_buf, uint64_t out_cap, uint64_t *out_len) {
+    if (out_len == NULL) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    *out_len = 0u;
+    if (out_buf == NULL && out_cap > 0u) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    if (OpenClipboard(NULL) == 0) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    HGLOBAL mem = (HGLOBAL)GetClipboardData(CF_UNICODETEXT);
+    if (mem == NULL) {
+        CloseClipboard();
+        return BW_OK;
+    }
+    wchar_t *w = (wchar_t *)GlobalLock(mem);
+    if (w == NULL) {
+        CloseClipboard();
+        return BW_ERR_WINDOW_FAILED;
+    }
+    uint8_t *utf8 = NULL;
+    uint64_t utf8_len = 0u;
+    int ok = bw_wide_to_utf8_alloc(w, &utf8, &utf8_len);
+    GlobalUnlock(mem);
+    CloseClipboard();
+    if (ok == 0) {
+        free(utf8);
+        return BW_ERR_WINDOW_FAILED;
+    }
+    int32_t rc = bw_write_out_bytes(utf8, utf8_len, out_buf, out_cap, out_len);
+    free(utf8);
+    return rc;
+}
+
+int32_t bw_clipboard_write(const uint8_t *text, uint64_t text_len) {
+    if (text == NULL && text_len > 0u) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    if (text_len > 16u * 1024u * 1024u) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    wchar_t *wide = NULL;
+    int wlen = 0;
+    if (bw_utf8_to_wide_alloc(text, text_len, &wide, &wlen) == 0) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    if (OpenClipboard(NULL) == 0) {
+        free(wide);
+        return BW_ERR_WINDOW_FAILED;
+    }
+    int32_t rc = BW_OK;
+    if (EmptyClipboard() == 0) {
+        rc = BW_ERR_WINDOW_FAILED;
+    } else {
+        SIZE_T bytes = ((SIZE_T)wlen + 1u) * sizeof(wchar_t);
+        HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if (mem == NULL) {
+            rc = BW_ERR_WINDOW_FAILED;
+        } else {
+            void *dst = GlobalLock(mem);
+            if (dst == NULL) {
+                GlobalFree(mem);
+                rc = BW_ERR_WINDOW_FAILED;
+            } else {
+                memcpy(dst, wide, (size_t)bytes);
+                GlobalUnlock(mem);
+                if (SetClipboardData(CF_UNICODETEXT, mem) == NULL) {
+                    GlobalFree(mem);
+                    rc = BW_ERR_WINDOW_FAILED;
+                }
+            }
+        }
+    }
+    CloseClipboard();
+    free(wide);
+    return rc;
+}
+
+int32_t bw_notify_send(const uint8_t *title, uint64_t title_len, const uint8_t *body, uint64_t body_len) {
+    if ((title == NULL && title_len > 0u) || (body == NULL && body_len > 0u)) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    if (title_len > 4096u || body_len > 65535u) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    wchar_t *title_w = NULL;
+    if (title_len > 0u && bw_utf8_to_wide_alloc(title, title_len, &title_w, NULL) == 0) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    wchar_t *body_w = NULL;
+    if (body_len > 0u && bw_utf8_to_wide_alloc(body, body_len, &body_w, NULL) == 0) {
+        free(title_w);
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    NOTIFYICONDATAW nid;
+    memset(&nid, 0, sizeof(nid));
+    nid.cbSize = (DWORD)sizeof(nid);
+    nid.hWnd = GetForegroundWindow();
+    if (nid.hWnd == NULL) {
+        nid.hWnd = GetDesktopWindow();
+    }
+    nid.uID = 0x4257u;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO;
+    nid.uTimeout = 5000u;
+    bw_copy_wide_bounded(nid.szInfoTitle, 64u, title_w);
+    bw_copy_wide_bounded(nid.szInfo, 256u, body_w);
+    free(title_w);
+    free(body_w);
+    BOOL ok = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    if (ok == 0) {
+        ok = Shell_NotifyIconW(NIM_ADD, &nid);
+    }
+    if (ok == 0) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    return BW_OK;
+}
+
+int32_t bw_tray_set(bw_handle win_handle, const uint8_t *tooltip, uint64_t tooltip_len, const uint8_t *menu_json, uint64_t menu_json_len) {
+    BwWindow *win = bw_handle_to_window(win_handle);
+    if (win == NULL) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if ((tooltip == NULL && tooltip_len > 0u) || (menu_json == NULL && menu_json_len > 0u)) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    if (tooltip_len > BW_MAX_TITLE_BYTES || menu_json_len > 65536u) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    if (win->hwnd == NULL) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    if (tooltip_len == 0u && menu_json_len == 0u) {
+        if (win->tray_active != 0) {
+            Shell_NotifyIconW(NIM_DELETE, &win->tray_nid);
+            memset(&win->tray_nid, 0, sizeof(win->tray_nid));
+            win->tray_active = 0;
+        }
+        return BW_OK;
+    }
+    wchar_t *tip_w = NULL;
+    if (tooltip_len > 0u) {
+        if (bw_utf8_to_wide_alloc(tooltip, tooltip_len, &tip_w, NULL) == 0) {
+            return BW_ERR_INVALID_PAYLOAD;
+        }
+    }
+    if (menu_json_len > 0u && bw_check_text_utf8(menu_json, menu_json_len) == 0) {
+        free(tip_w);
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    NOTIFYICONDATAW nid;
+    memset(&nid, 0, sizeof(nid));
+    nid.cbSize = (DWORD)sizeof(nid);
+    nid.hWnd = win->hwnd;
+    nid.uID = 1u;
+    nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
+    nid.uCallbackMessage = BW_TRAY_CALLBACK_MSG;
+    nid.hIcon = LoadIconW(NULL, IDI_APPLICATION);
+    if (tip_w != NULL) {
+        bw_copy_wide_bounded(nid.szTip, 128u, tip_w);
+    } else {
+        bw_copy_wide_bounded(nid.szTip, 128u, L"bloody-web");
+    }
+    free(tip_w);
+    BOOL ok = 0;
+    if (win->tray_active != 0) {
+        ok = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        if (ok == 0) {
+            ok = Shell_NotifyIconW(NIM_ADD, &nid);
+        }
+    } else {
+        ok = Shell_NotifyIconW(NIM_ADD, &nid);
+    }
+    if (ok == 0) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    win->tray_nid = nid;
+    win->tray_active = 1;
+    return BW_OK;
+}
+
 #else
 
 uint32_t bw_abi_version(void) {
@@ -2156,6 +3338,251 @@ int32_t bw_window_respond_ipc(bw_handle win, uint64_t call_id, uint32_t ok, cons
     (void)body;
     (void)body_len;
     return BW_ERR_INVALID_HANDLE;
+}
+
+uint32_t bw_abi_features(void) {
+    return 0u;
+}
+
+int32_t bw_window_show(bw_handle win) {
+    (void)win;
+    return BW_ERR_INVALID_HANDLE;
+}
+
+int32_t bw_window_hide(bw_handle win) {
+    (void)win;
+    return BW_ERR_INVALID_HANDLE;
+}
+
+int32_t bw_window_focus(bw_handle win) {
+    (void)win;
+    return BW_ERR_INVALID_HANDLE;
+}
+
+int32_t bw_window_minimize(bw_handle win) {
+    (void)win;
+    return BW_ERR_INVALID_HANDLE;
+}
+
+int32_t bw_window_unminimize(bw_handle win) {
+    (void)win;
+    return BW_ERR_INVALID_HANDLE;
+}
+
+int32_t bw_window_maximize(bw_handle win) {
+    (void)win;
+    return BW_ERR_INVALID_HANDLE;
+}
+
+int32_t bw_window_unmaximize(bw_handle win) {
+    (void)win;
+    return BW_ERR_INVALID_HANDLE;
+}
+
+int32_t bw_window_set_fullscreen(bw_handle win, uint32_t enabled) {
+    (void)win;
+    (void)enabled;
+    return BW_ERR_INVALID_HANDLE;
+}
+
+int32_t bw_window_center(bw_handle win) {
+    (void)win;
+    return BW_ERR_INVALID_HANDLE;
+}
+
+int32_t bw_window_set_size(bw_handle win, uint32_t width, uint32_t height) {
+    (void)win;
+    (void)width;
+    (void)height;
+    return BW_ERR_INVALID_HANDLE;
+}
+
+int32_t bw_window_set_position(bw_handle win, int32_t x, int32_t y) {
+    (void)win;
+    (void)x;
+    (void)y;
+    return BW_ERR_INVALID_HANDLE;
+}
+
+int32_t bw_window_set_min_size(bw_handle win, uint32_t width, uint32_t height) {
+    (void)win;
+    (void)width;
+    (void)height;
+    return BW_ERR_INVALID_HANDLE;
+}
+
+int32_t bw_window_set_max_size(bw_handle win, uint32_t width, uint32_t height) {
+    (void)win;
+    (void)width;
+    (void)height;
+    return BW_ERR_INVALID_HANDLE;
+}
+
+int32_t bw_window_set_resizable(bw_handle win, uint32_t enabled) {
+    (void)win;
+    (void)enabled;
+    return BW_ERR_INVALID_HANDLE;
+}
+
+int32_t bw_window_set_decorations(bw_handle win, uint32_t enabled) {
+    (void)win;
+    (void)enabled;
+    return BW_ERR_INVALID_HANDLE;
+}
+
+int32_t bw_window_set_always_on_top(bw_handle win, uint32_t enabled) {
+    (void)win;
+    (void)enabled;
+    return BW_ERR_INVALID_HANDLE;
+}
+
+int32_t bw_window_set_skip_taskbar(bw_handle win, uint32_t enabled) {
+    (void)win;
+    (void)enabled;
+    return BW_ERR_INVALID_HANDLE;
+}
+
+int32_t bw_window_set_shadow(bw_handle win, uint32_t enabled) {
+    (void)win;
+    (void)enabled;
+    return BW_ERR_INVALID_HANDLE;
+}
+
+int32_t bw_window_set_theme(bw_handle win, uint32_t theme) {
+    (void)win;
+    (void)theme;
+    return BW_ERR_INVALID_HANDLE;
+}
+
+int32_t bw_window_start_dragging(bw_handle win) {
+    (void)win;
+    return BW_ERR_INVALID_HANDLE;
+}
+
+int32_t bw_window_open_devtools(bw_handle win) {
+    (void)win;
+    return BW_ERR_INVALID_HANDLE;
+}
+
+int32_t bw_window_get_rect(bw_handle win, bw_rect *out) {
+    (void)win;
+    if (out != NULL) {
+        out->x = 0;
+        out->y = 0;
+        out->width = 0u;
+        out->height = 0u;
+    }
+    return BW_ERR_INVALID_HANDLE;
+}
+
+uint32_t bw_window_get_scale_x100(bw_handle win) {
+    (void)win;
+    return 0u;
+}
+
+uint32_t bw_window_get_theme(bw_handle win) {
+    (void)win;
+    return 0u;
+}
+
+uint32_t bw_window_monitor_count(bw_handle win) {
+    (void)win;
+    return 0u;
+}
+
+int32_t bw_window_get_monitor(bw_handle win, uint32_t index, bw_monitor_info *out) {
+    (void)win;
+    (void)index;
+    if (out != NULL) {
+        out->x = 0;
+        out->y = 0;
+        out->width = 0u;
+        out->height = 0u;
+        out->scale_x100 = 0u;
+        out->is_primary = 0u;
+    }
+    return BW_ERR_INVALID_HANDLE;
+}
+
+int32_t bw_window_set_close_intercept(bw_handle win, uint32_t enabled) {
+    (void)win;
+    (void)enabled;
+    return BW_ERR_INVALID_HANDLE;
+}
+
+int32_t bw_window_wake(bw_handle win) {
+    (void)win;
+    return BW_ERR_INVALID_HANDLE;
+}
+
+int32_t bw_dialog_open_file(bw_handle win, const uint8_t *title, uint64_t title_len, uint32_t multiple, uint32_t directory, uint8_t *out_buf, uint64_t out_cap, uint64_t *out_len) {
+    (void)win;
+    (void)title;
+    (void)title_len;
+    (void)multiple;
+    (void)directory;
+    (void)out_buf;
+    (void)out_cap;
+    if (out_len != NULL) {
+        *out_len = 0u;
+    }
+    return BW_ERR_NOT_IMPLEMENTED;
+}
+
+int32_t bw_dialog_save_file(bw_handle win, const uint8_t *title, uint64_t title_len, const uint8_t *default_name, uint64_t default_name_len, uint8_t *out_buf, uint64_t out_cap, uint64_t *out_len) {
+    (void)win;
+    (void)title;
+    (void)title_len;
+    (void)default_name;
+    (void)default_name_len;
+    (void)out_buf;
+    (void)out_cap;
+    if (out_len != NULL) {
+        *out_len = 0u;
+    }
+    return BW_ERR_NOT_IMPLEMENTED;
+}
+
+int32_t bw_dialog_message(bw_handle win, const uint8_t *title, uint64_t title_len, const uint8_t *body, uint64_t body_len, uint32_t kind) {
+    (void)win;
+    (void)title;
+    (void)title_len;
+    (void)body;
+    (void)body_len;
+    (void)kind;
+    return BW_ERR_NOT_IMPLEMENTED;
+}
+
+int32_t bw_clipboard_read(uint8_t *out_buf, uint64_t out_cap, uint64_t *out_len) {
+    (void)out_buf;
+    (void)out_cap;
+    if (out_len != NULL) {
+        *out_len = 0u;
+    }
+    return BW_ERR_NOT_IMPLEMENTED;
+}
+
+int32_t bw_clipboard_write(const uint8_t *text, uint64_t text_len) {
+    (void)text;
+    (void)text_len;
+    return BW_ERR_NOT_IMPLEMENTED;
+}
+
+int32_t bw_notify_send(const uint8_t *title, uint64_t title_len, const uint8_t *body, uint64_t body_len) {
+    (void)title;
+    (void)title_len;
+    (void)body;
+    (void)body_len;
+    return BW_ERR_NOT_IMPLEMENTED;
+}
+
+int32_t bw_tray_set(bw_handle win, const uint8_t *tooltip, uint64_t tooltip_len, const uint8_t *menu_json, uint64_t menu_json_len) {
+    (void)win;
+    (void)tooltip;
+    (void)tooltip_len;
+    (void)menu_json;
+    (void)menu_json_len;
+    return BW_ERR_NOT_IMPLEMENTED;
 }
 
 #endif

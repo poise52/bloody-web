@@ -1,0 +1,32 @@
+{
+  "version": "0.1.0",
+  "description": "Cross-platform desktop webview runtime written in Blood.",
+  "homepage": "https://github.com/poise52/bloody-web",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/poise52/bloody-web/releases/download/v0.1.0/bloody-web-windows-x86_64.exe",
+      "hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "bin": [
+        [
+          "bloody-web-windows-x86_64.exe",
+          "bloody-web"
+        ]
+      ]
+    }
+  },
+  "checkver": {
+    "github": "https://github.com/poise52/bloody-web"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/poise52/bloody-web/releases/download/v$version/bloody-web-windows-x86_64.exe",
+        "hash": {
+          "url": "https://github.com/poise52/bloody-web/releases/download/v$version/SHA256SUMS",
+          "regex": "$sha256\\s+bloody-web-windows-x86_64\\.exe"
+        }
+      }
+    }
+  }
+}

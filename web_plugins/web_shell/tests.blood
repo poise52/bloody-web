@@ -355,3 +355,371 @@ test "ShellBridgeLive delegates allowlisted command to Process" {
         assert denied
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn check_sidecar_components() -> bool {
+    is_valid_sidecar_component("my-sidecar_1.2", 64)
+        && is_valid_sidecar_component("aarch64-apple-darwin", 64)
+        && !is_valid_sidecar_component("", 64)
+        && !is_valid_sidecar_component("..", 64)
+        && !is_valid_sidecar_component("../bin", 64)
+        && !is_valid_sidecar_component("a..b", 64)
+        && !is_valid_sidecar_component(".hidden", 64)
+        && !is_valid_sidecar_component("trailing.", 64)
+        && !is_valid_sidecar_component("bin;rm", 64)
+        && !is_valid_sidecar_component("bin$(id)", 64)
+        && !is_valid_sidecar_component("bin/rm", 64)
+        && !is_valid_sidecar_component("bin\\rm", 64)
+        && !is_valid_sidecar_component("bin rm", 64)
+        && !is_valid_sidecar_component("bin\x00rm", 64)
+}
+
+test "sidecar component validation rejects traversal and metacharacters" {
+    assert check_sidecar_components()
+    let long_name = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert !is_valid_sidecar_component(long_name, 128)
+}
+
+test "resolve_sidecar_path builds binaries paths and rejects unsafe input" {
+    assert (resolve_sidecar_path("my-sidecar", "aarch64-apple-darwin") ?? "") == "binaries/my-sidecar-aarch64-apple-darwin"
+    assert (resolve_sidecar_path("tool_1.2", "x86_64-unknown-linux-gnu") ?? "") == "binaries/tool_1.2-x86_64-unknown-linux-gnu"
+    assert (resolve_sidecar_path("tool", "x86_64-pc-windows-msvc") ?? "") == "binaries/tool-x86_64-pc-windows-msvc"
+    assert resolve_sidecar_path("../tool", "aarch64-apple-darwin").is_none()
+    assert resolve_sidecar_path("tool", "../../etc/passwd").is_none()
+    assert resolve_sidecar_path("/usr/bin/tool", "aarch64-apple-darwin").is_none()
+    assert resolve_sidecar_path("tool", "/aarch64-apple-darwin").is_none()
+    assert resolve_sidecar_path("tool;id", "aarch64-apple-darwin").is_none()
+    assert resolve_sidecar_path("tool", "triple|id").is_none()
+    assert resolve_sidecar_path("tool", "triple`id").is_none()
+    assert resolve_sidecar_path("tool", "").is_none()
+    assert resolve_sidecar_path("", "aarch64-apple-darwin").is_none()
+    assert resolve_sidecar_path("a..b", "aarch64-apple-darwin").is_none()
+    assert resolve_sidecar_path("tool", "triple\nvalue").is_none()
+}
+
+test "SidecarSpec validates resolved paths and argument bounds" {
+    let spec = SidecarSpec.new("my-sidecar", "aarch64-apple-darwin")
+    assert (spec.binary_path() ?? "") == "binaries/my-sidecar-aarch64-apple-darwin"
+    SidecarSpec.validate(spec)?
+    let literal = SidecarSpec { name: "tool", target_triple: "x86_64-unknown-linux-gnu" }
+    assert literal.args.len() == 0
+    assert literal.max_args == DEFAULT_MAX_ARGS
+    SidecarSpec.validate(literal)?
+    let with_args = SidecarSpec.with_args(spec, two_args("--port", "8080"))
+    SidecarSpec.validate(with_args)?
+    let too_many_args = Vec.new<str>()
+    too_many_args.push("a")
+    too_many_args.push("b")
+    too_many_args.push("c")
+    too_many_args.push("d")
+    too_many_args.push("e")
+    too_many_args.push("f")
+    too_many_args.push("g")
+    too_many_args.push("h")
+    too_many_args.push("i")
+    too_many_args.push("j")
+    too_many_args.push("k")
+    too_many_args.push("l")
+    too_many_args.push("m")
+    too_many_args.push("n")
+    too_many_args.push("o")
+    too_many_args.push("p")
+    too_many_args.push("q")
+    too_many_args.push("r")
+    too_many_args.push("s")
+    too_many_args.push("t")
+    too_many_args.push("u")
+    too_many_args.push("v")
+    too_many_args.push("w")
+    too_many_args.push("x")
+    too_many_args.push("y")
+    too_many_args.push("z")
+    too_many_args.push("aa")
+    too_many_args.push("ab")
+    too_many_args.push("ac")
+    too_many_args.push("ad")
+    too_many_args.push("ae")
+    too_many_args.push("af")
+    too_many_args.push("ag")
+    let limited = SidecarSpec {
+        name: "tool"
+        target_triple: "x86_64-unknown-linux-gnu"
+        args: too_many_args
+        max_args: 2
+    }
+    let too_many = try {
+        SidecarSpec.validate(limited)?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert too_many
+    let bad_arg = SidecarSpec {
+        name: "tool"
+        target_triple: "x86_64-unknown-linux-gnu"
+        args: one_arg("--flag;rm")
+    }
+    let bad_arg_err = try {
+        SidecarSpec.validate(bad_arg)?
+        false
+    } catch {
+        err => err.kind == .ProtocolRejected
+    }
+    assert bad_arg_err
+    let bad_name = SidecarSpec { name: "../evil", target_triple: "aarch64-apple-darwin" }
+    let bad_name_err = try {
+        SidecarSpec.validate(bad_name)?
+        false
+    } catch {
+        err => err.kind == .ProtocolRejected
+    }
+    assert bad_name_err
+}
+
+test "SidecarStub streams stdout stderr exit events and kill" {
+    provide { SidecarStub } {
+        let spec = SidecarSpec.new("my-sidecar", "aarch64-apple-darwin")
+        let session = Sidecar.spawn(spec)?
+        assert session.id >= 1
+        assert session.running
+        assert Sidecar.write(mut session, b"hello")?
+        let first = Sidecar.poll(mut session)?
+        match first {
+            .Some(SidecarEvent.Stdout(data)) => {
+                assert data.len() == 5
+                assert data[0] == 'h'
+            }
+            _ => assert false
+        }
+        let out = Vec.new<u8>()
+        out.push_bytes(b"out")
+        session.push_stdout(out)
+        let err = Vec.new<u8>()
+        err.push_bytes(b"err")
+        session.push_stderr(err)
+        session.finish(7)
+        assert !session.running
+        assert session.pending() == 3
+        match Sidecar.poll(mut session)? {
+            .Some(SidecarEvent.Stdout(data)) => assert data.len() == 3
+            _ => assert false
+        }
+        match Sidecar.poll(mut session)? {
+            .Some(SidecarEvent.Stderr(data)) => assert data.len() == 3
+            _ => assert false
+        }
+        match Sidecar.poll(mut session)? {
+            .Some(SidecarEvent.Exit(code)) => assert code == 7
+            _ => assert false
+        }
+        assert Sidecar.poll(mut session)?.is_none()
+        assert !Sidecar.write(mut session, b"after")?
+        assert Sidecar.wait(mut session)? == 7
+        let second = Sidecar.spawn(spec)?
+        assert second.id != session.id
+        assert Sidecar.kill(mut second)?
+        assert !second.running
+        match Sidecar.poll(mut second)? {
+            .Some(SidecarEvent.Exit(code)) => assert code == -9
+            _ => assert false
+        }
+        assert !Sidecar.kill(mut second)?
+        let third = Sidecar.spawn(spec)?
+        assert Sidecar.wait(mut third)? == 0
+        assert !third.running
+        let failed_spec = SidecarSpec { name: "../evil", target_triple: "aarch64-apple-darwin" }
+        let denied = try {
+            let _ = Sidecar.spawn(failed_spec)?
+            false
+        } catch {
+            err => err.kind == .ProtocolRejected
+        }
+        assert denied
+    }
+}
+
+test "SidecarSession fail enqueues error and stops running" {
+    let session = SidecarSession.new(42)
+    assert session.id == 42
+    assert session.is_running()
+    session.fail("boom")
+    assert !session.running
+    match session.next_event() {
+        .Some(SidecarEvent.Error(message)) => assert message == "boom"
+        _ => assert false
+    }
+    assert session.next_event().is_none()
+    assert session.pending() == 0
+}
+
+test "TransferProgress clamps advancement and enforces completion" {
+    let progress = TransferProgress.new(100)
+    assert progress.transferred_bytes == 0
+    assert progress.total_bytes == 100
+    assert !progress.done
+    assert progress.remaining() == 100
+    assert progress.is_valid()
+    TransferProgress.advance(mut progress, 40)?
+    assert progress.transferred_bytes == 40
+    assert !progress.done
+    assert progress.remaining() == 60
+    TransferProgress.advance(mut progress, 60)?
+    assert progress.transferred_bytes == 100
+    assert progress.done
+    assert progress.is_valid()
+    assert TransferProgress.remaining(progress) == 0
+    let overflow = try {
+        TransferProgress.advance(mut progress, 1)?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert overflow
+    let partial = TransferProgress.new(10)
+    TransferProgress.advance(mut partial, 4)?
+    let incomplete = try {
+        TransferProgress.complete(mut partial)?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert incomplete
+    let empty = TransferProgress.new(0)
+    assert empty.done
+    assert empty.is_valid()
+    TransferProgress.complete(mut empty)?
+    let corrupt = TransferProgress { transferred_bytes: 20, total_bytes: 10, done: false }
+    assert !corrupt.is_valid()
+    let corrupt_err = try {
+        validate_transfer_progress(corrupt, 100)?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert corrupt_err
+    let too_large = TransferProgress.new(101)
+    let size_err = try {
+        validate_transfer_progress(too_large, 100)?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert size_err
+    TransferProgress.advance(mut partial, 6)?
+    assert partial.done
+    TransferProgress.complete(mut partial)?
+}
+
+test "HttpPolicy validates upload and download transfer guards" {
+    let origins: Vec<str> = ["http://127.0.0.1:8080", "https://api.example.com"]
+    let policy = HttpPolicy.new(origins, 16)
+    policy.max_request_bytes = 8
+    let empty_headers = Vec.new<HttpHeader>()
+    let small_body = Vec.new<u8>()
+    small_body.push_bytes(b"1234")
+    let upload = HttpRequest {
+        method: "POST"
+        url: "http://127.0.0.1:8080/upload"
+        headers: empty_headers
+        body: small_body
+    }
+    HttpPolicy.validate_upload(policy, upload)?
+    let upload_progress = HttpPolicy.begin_upload(policy, upload)?
+    assert upload_progress.total_bytes == 4
+    assert !upload_progress.done
+    let bad_method = HttpRequest {
+        method: "GET"
+        url: "http://127.0.0.1:8080/upload"
+        headers: Vec.new<HttpHeader>()
+        body: Vec.new<u8>()
+    }
+    let method_err = try {
+        HttpPolicy.validate_upload(policy, bad_method)?
+        false
+    } catch {
+        err => err.kind == .ProtocolRejected
+    }
+    assert method_err
+    let bad_origin = HttpRequest {
+        method: "PUT"
+        url: "http://evil.example.com/upload"
+        headers: Vec.new<HttpHeader>()
+        body: Vec.new<u8>()
+    }
+    let origin_err = try {
+        HttpPolicy.validate_upload(policy, bad_origin)?
+        false
+    } catch {
+        err => err.kind == .PermissionDenied
+    }
+    assert origin_err
+    let oversize_body = Vec.new<u8>()
+    oversize_body.push_bytes(b"0123456789")
+    let oversize = HttpRequest {
+        method: "POST"
+        url: "http://127.0.0.1:8080/upload"
+        headers: Vec.new<HttpHeader>()
+        body: oversize_body
+    }
+    let oversize_err = try {
+        HttpPolicy.validate_upload(policy, oversize)?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert oversize_err
+    let tls_upload = HttpRequest {
+        method: "POST"
+        url: "https://api.example.com/upload"
+        headers: Vec.new<HttpHeader>()
+        body: Vec.new<u8>()
+    }
+    let tls_err = try {
+        HttpPolicy.validate_upload(policy, tls_upload)?
+        false
+    } catch {
+        err => err.kind == .PermissionDenied
+    }
+    assert tls_err
+    let delegated = HttpPolicy.with_os_tls_delegation(policy)
+    HttpPolicy.validate_upload(delegated, tls_upload)?
+    let download_progress = HttpPolicy.begin_download(delegated, "https://api.example.com/file", 12)?
+    assert download_progress.total_bytes == 12
+    assert !download_progress.done
+    let download_tls_err = try {
+        let _ = HttpPolicy.begin_download(policy, "https://api.example.com/file", 12)?
+        false
+    } catch {
+        err => err.kind == .PermissionDenied
+    }
+    assert download_tls_err
+    let download_size_err = try {
+        let _ = HttpPolicy.begin_download(delegated, "https://api.example.com/file", 17)?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert download_size_err
+    let download_origin_err = try {
+        let _ = HttpPolicy.begin_download(delegated, "https://evil.example.com/file", 1)?
+        false
+    } catch {
+        err => err.kind == .PermissionDenied
+    }
+    assert download_origin_err
+    let download_url_err = try {
+        let _ = HttpPolicy.begin_download(delegated, "file:///etc/passwd", 1)?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert download_url_err
+    let empty_download = HttpPolicy.begin_download(policy, "http://127.0.0.1:8080/empty", 0)?
+    assert empty_download.done
+    let http_download = HttpPolicy.begin_download(policy, "http://127.0.0.1:8080/data", 5)?
+    TransferProgress.advance(mut http_download, 5)?
+    assert http_download.done
+    assert http_download.transferred_bytes == 5
+    assert http_download.total_bytes == 5
+}
+

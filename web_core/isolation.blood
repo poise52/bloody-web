@@ -1,0 +1,272 @@
+// Tauri-style isolation pattern with authenticated nonce envelopes and sandboxed iframe CSP.
+namespace web_core
+
+pub const ISOLATION_NONCE_MIN_HEX: u64 = 16
+pub const ISOLATION_NONCE_MAX_HEX: u64 = 64
+pub const ISOLATION_ENVELOPE_PREFIX: str = "__BLOODY_ISOLATION__:"
+pub const ISOLATION_MAX_PAYLOAD: u64 = 1_048_576
+
+@derive(Eq, Show)
+pub struct IsolationConfig {
+    pub enabled: bool
+    pub session_nonce: str
+    pub iframe_origin: str
+}
+
+pub fn IsolationConfig.new(
+    enabled: bool,
+    session_nonce: str,
+    iframe_origin: str,
+) -> IsolationConfig {
+    IsolationConfig {
+        enabled: enabled
+        session_nonce: session_nonce.clone()
+        iframe_origin: iframe_origin.clone()
+    }
+}
+
+pub fn IsolationConfig.disabled() -> IsolationConfig {
+    IsolationConfig {
+        enabled: false
+        session_nonce: ""
+        iframe_origin: ""
+    }
+}
+
+pub fn IsolationConfig.is_valid(config: IsolationConfig) -> bool {
+    if !config.enabled {
+        return true
+    }
+    validate_isolation_nonce(config.session_nonce) && iso_valid_origin(config.iframe_origin)
+}
+
+pub fn IsolationConfig.is_active(config: IsolationConfig) -> bool {
+    config.enabled
+        && validate_isolation_nonce(config.session_nonce)
+        && iso_valid_origin(config.iframe_origin)
+}
+
+priv fn iso_is_hex(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+pub fn validate_isolation_nonce(nonce: str) -> bool {
+    let n = nonce.len()
+    if n < ISOLATION_NONCE_MIN_HEX || n > ISOLATION_NONCE_MAX_HEX {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        if !iso_is_hex(nonce.byte(i)) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn iso_const_eq_bytes(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    let diff: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let x = a[i].to_u64()
+        let y = b[i].to_u64()
+        diff = diff | (x ^ y)
+        i = i + 1
+    }
+    diff == 0
+}
+
+priv fn iso_const_eq_str(a: str, b: str) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    let diff: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let x = a.byte(i).to_u64()
+        let y = b.byte(i).to_u64()
+        diff = diff | (x ^ y)
+        i = i + 1
+    }
+    diff == 0
+}
+
+priv fn iso_is_alnum(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn iso_scheme_len(origin: str) -> u64 {
+    if origin.starts_with("https://") {
+        8
+    } else if origin.starts_with("http://") {
+        7
+    } else if origin.starts_with("bloody://") {
+        9
+    } else if origin.starts_with("isolation://") {
+        12
+    } else {
+        0
+    }
+}
+
+priv fn iso_valid_origin(origin: str) -> bool {
+    let n = origin.len()
+    if n == 0 || n > 256 {
+        return false
+    }
+    let scheme_len = iso_scheme_len(origin)
+    if scheme_len == 0 || scheme_len >= n {
+        return false
+    }
+    if !iso_is_alnum(origin.byte(scheme_len)) || !iso_is_alnum(origin.byte(n - 1)) {
+        return false
+    }
+    let i = scheme_len
+    while i < n {
+        let b = origin.byte(i)
+        let punct = b == 45 || b == 46 || b == 58
+        if !iso_is_alnum(b) && !punct {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+pub fn wrap_isolation_envelope(config: IsolationConfig, payload: str) -> Option<str> {
+    if !config.enabled {
+        return .None
+    }
+    if !validate_isolation_nonce(config.session_nonce) {
+        return .None
+    }
+    if payload.len() > ISOLATION_MAX_PAYLOAD {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(
+        ISOLATION_ENVELOPE_PREFIX.len() + config.session_nonce.len() + 1 + payload.len()
+    )
+    out.push_str(ISOLATION_ENVELOPE_PREFIX)
+    out.push_str(config.session_nonce)
+    out.push_byte(58)
+    out.push_str(payload)
+    let rendered = try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(rendered)
+}
+
+pub fn unwrap_isolation_envelope(config: IsolationConfig, envelope: str) -> Option<str> {
+    if !config.enabled {
+        return .None
+    }
+    if !validate_isolation_nonce(config.session_nonce) {
+        return .None
+    }
+    let prefix_len = ISOLATION_ENVELOPE_PREFIX.len()
+    if envelope.len() <= prefix_len || !envelope.starts_with(ISOLATION_ENVELOPE_PREFIX) {
+        return .None
+    }
+    let sep: u64 = 0
+    let found = false
+    let i = prefix_len
+    while i < envelope.len() {
+        if envelope.byte(i) == 58 {
+            sep = i
+            found = true
+            break
+        }
+        i = i + 1
+    }
+    if !found {
+        return .None
+    }
+    let nonce = envelope[prefix_len..sep]
+    if !validate_isolation_nonce(nonce) {
+        return .None
+    }
+    if !iso_const_eq_str(nonce, config.session_nonce) {
+        return .None
+    }
+    let body = envelope[sep + 1..]
+    if body.len() > ISOLATION_MAX_PAYLOAD {
+        return .None
+    }
+    .Some(body.clone())
+}
+
+priv fn iso_skip_ws(s: str, start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && (s.byte(i) == 32 || s.byte(i) == 9) {
+        i = i + 1
+    }
+    i
+}
+
+priv fn iso_trim_end(s: str, start: u64, end: u64) -> u64 {
+    let e = end
+    while e > start && (s.byte(e - 1) == 32 || s.byte(e - 1) == 9) {
+        e = e - 1
+    }
+    e
+}
+
+priv fn iso_directive_is_frame(s: str, start: u64, end: u64) -> bool {
+    let i = start
+    while i < end && s.byte(i) != 32 && s.byte(i) != 9 {
+        i = i + 1
+    }
+    if i - start != 9 {
+        return false
+    }
+    iso_const_eq_str(s[start..i], "frame-src")
+}
+
+pub fn build_isolation_csp(base_csp: str, iframe_origin: str) -> Option<str> {
+    let base_n = base_csp.len()
+    if base_n == 0 || !iso_valid_origin(iframe_origin) {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(base_n + iframe_origin.len() + 48)
+    let wrote = false
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i <= base_n {
+        let at_end = i == base_n
+        let semi = !at_end && base_csp.byte(i) == 59
+        if at_end || semi {
+            let s = iso_skip_ws(base_csp, seg_start, i)
+            let e = iso_trim_end(base_csp, s, i)
+            if e > s && !iso_directive_is_frame(base_csp, s, e) {
+                if wrote {
+                    out.push_byte(59)
+                    out.push_byte(32)
+                }
+                out.push_str_range(base_csp, s, e - s)
+                wrote = true
+            }
+            seg_start = i + 1
+        }
+        i = i + 1
+    }
+    if wrote {
+        out.push_byte(59)
+        out.push_byte(32)
+    }
+    out.push_str("frame-src 'self' ")
+    out.push_str(iframe_origin)
+    let rendered = try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(rendered)
+}

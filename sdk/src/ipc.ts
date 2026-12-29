@@ -60,6 +60,7 @@ export interface BloodyRuntimeWindow {
   __BLOODY_POST__?: ((envelope: BloodyRequestEnvelope) => unknown) | undefined;
   __BLOODY_EMIT__?: unknown;
   __BLOODY_WINDOW__?: unknown;
+  __BLOODY_WINDOW_LABEL__?: unknown;
   webkit?: {
     messageHandlers?: {
       bloody?: {
@@ -74,16 +75,145 @@ export interface BloodyRuntimeWindow {
   focus?: (() => void) | undefined;
 }
 
+export type MockInvokeCallback = (cmd: string, args: Record<string, unknown>) => unknown;
+
+export type ChannelMessageHandler<T> = (message: T) => void | Promise<void>;
+
 export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 
 let defaultTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS;
 let requestIdCounter = 1;
+let channelIdCounter = 1;
 let responseBridgeInstalled = false;
+let mockInvokeCallback: MockInvokeCallback | undefined;
 
 type Transport = (envelope: BloodyRequestEnvelope) => unknown;
 
 interface PendingRequest {
   handleResponse(raw: unknown, allowUndefinedResult: boolean): void;
+  cancel(): void;
+}
+
+export interface InvokeHandle<T> {
+  readonly callId: number;
+  readonly promise: Promise<T>;
+}
+
+const activeChannels = new Set<Channel<unknown>>();
+
+function isPromiseValue(value: unknown): value is PromiseLike<unknown> {
+  return (
+    (typeof value === "object" || typeof value === "function") &&
+    value !== null &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
+}
+
+export class Channel<T = unknown> {
+  readonly id: number;
+  private handler: ChannelMessageHandler<T> | undefined;
+  private closed = false;
+  private draining = false;
+  private readonly queue: T[] = [];
+
+  constructor(id?: number) {
+    if (id !== undefined && (typeof id !== "number" || !Number.isInteger(id) || id < 1 || id > 0xffffffff)) {
+      throw new RangeError("Channel id must be a positive 32-bit integer");
+    }
+    if (id !== undefined) {
+      this.id = id;
+    } else {
+      this.id = channelIdCounter;
+      channelIdCounter = channelIdCounter >= 0xffffffff ? 1 : channelIdCounter + 1;
+    }
+    activeChannels.add(this as unknown as Channel<unknown>);
+  }
+
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
+  get onmessage(): ChannelMessageHandler<T> | undefined {
+    return this.handler;
+  }
+
+  set onmessage(handler: ChannelMessageHandler<T> | undefined) {
+    if (handler === undefined) {
+      this.handler = undefined;
+      return;
+    }
+    this.onMessage(handler);
+  }
+
+  onMessage(handler: ChannelMessageHandler<T>): this {
+    if (typeof handler !== "function") {
+      throw new TypeError("Channel.onMessage handler must be a function");
+    }
+    if (this.closed) {
+      throw new Error("Channel is closed");
+    }
+    this.handler = handler;
+    this.drain();
+    return this;
+  }
+
+  deliver(message: T): void {
+    if (this.closed) {
+      return;
+    }
+    this.queue.push(message);
+    this.drain();
+  }
+
+  close(): void {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    this.queue.length = 0;
+    this.handler = undefined;
+    activeChannels.delete(this as unknown as Channel<unknown>);
+  }
+
+  private drain(): void {
+    if (this.draining || this.closed) {
+      return;
+    }
+    this.draining = true;
+    const advance = (): void => {
+      while (!this.closed) {
+        const current = this.handler;
+        if (current === undefined || this.queue.length === 0) {
+          this.draining = false;
+          return;
+        }
+        const message = this.queue.shift() as T;
+        let result: void | Promise<void>;
+        try {
+          result = current(message);
+        } catch {
+          continue;
+        }
+        if (isPromiseValue(result)) {
+          Promise.resolve(result).then(advance, advance);
+          return;
+        }
+      }
+      this.draining = false;
+    };
+    advance();
+  }
+}
+
+export function setMockInvokeCallback(callback: MockInvokeCallback | undefined): void {
+  mockInvokeCallback = callback;
+}
+
+export function clearActiveChannels(): void {
+  for (const channel of [...activeChannels]) {
+    channel.close();
+  }
+  activeChannels.clear();
 }
 
 type InterpretedResponse =
@@ -319,46 +449,91 @@ function installResponseBridge(): void {
   }
 }
 
-export function invoke<T = unknown>(
+function resolveActiveTransport(runtime: BloodyRuntimeWindow | undefined): Transport | undefined {
+  const mock = mockInvokeCallback;
+  if (mock !== undefined) {
+    return (envelope) => {
+      const call = (): Promise<unknown> =>
+        Promise.resolve().then(() => mock(envelope.cmd, envelope.params));
+      return call().then(
+        (value) => ({ id: envelope.id, result: value }),
+        (error: unknown) => {
+          if (isBloodyRpcError(error)) {
+            return {
+              id: envelope.id,
+              error: {
+                code: error.code,
+                message: error.message,
+                ...(error.data === undefined ? {} : { data: error.data }),
+              },
+            };
+          }
+          const message = error instanceof Error && error.message.length > 0 ? error.message : "mock IPC failed";
+          return { id: envelope.id, error: { code: BloodyRpcErrorCode.InternalError, message } };
+        },
+      );
+    };
+  }
+  return resolveTransport(runtime);
+}
+
+export function hasInvokeTransport(): boolean {
+  if (mockInvokeCallback !== undefined) {
+    return true;
+  }
+  return resolveTransport(getRuntimeWindow()) !== undefined;
+}
+
+function runInvoke<T>(
   cmd: string,
-  args: Record<string, unknown> = {},
-  options: InvokeOptions = {},
-): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    try {
-      validateCommandName(cmd);
-      if (!isRecord(args)) {
-        throw new BloodyRpcError(BloodyRpcErrorCode.InvalidParams, "IPC arguments must be a plain object");
-      }
-      assertValidOptions(options);
-    } catch (error) {
-      reject(error instanceof Error ? error : new BloodyRpcError(BloodyRpcErrorCode.InvalidRequest, String(error)));
-      return;
+  args: Record<string, unknown>,
+  options: InvokeOptions,
+): InvokeHandle<T> {
+  try {
+    validateCommandName(cmd);
+    if (!isRecord(args)) {
+      throw new BloodyRpcError(BloodyRpcErrorCode.InvalidParams, "IPC arguments must be a plain object");
     }
-    const runtime = getRuntimeWindow();
-    const transport = resolveTransport(runtime);
-    if (transport === undefined) {
-      reject(
+    assertValidOptions(options);
+  } catch (error) {
+    const rejected = error instanceof Error ? error : new BloodyRpcError(BloodyRpcErrorCode.InvalidRequest, String(error));
+    return { callId: 0, promise: Promise.reject(rejected) };
+  }
+  const runtime = getRuntimeWindow();
+  const transport = resolveActiveTransport(runtime);
+  if (transport === undefined) {
+    return {
+      callId: 0,
+      promise: Promise.reject(
         new BloodyRpcError(
           BloodyRpcErrorCode.TransportUnavailable,
           "bloody-web native IPC transport is not available",
         ),
-      );
-      return;
-    }
-    let timeoutMs: number;
-    try {
-      timeoutMs = resolveRequestTimeoutMs(options);
-    } catch (error) {
-      reject(error instanceof Error ? error : new BloodyRpcError(BloodyRpcErrorCode.InvalidRequest, String(error)));
-      return;
-    }
-    installResponseBridge();
-    ensureEventBridge();
-    const id = nextRequestId();
-    const params: Record<string, unknown> = { ...args };
-    const envelope: BloodyRequestEnvelope = { id, cmd, params };
-    const signal = options.signal;
+      ),
+    };
+  }
+  let timeoutMs: number;
+  try {
+    timeoutMs = resolveRequestTimeoutMs(options);
+  } catch (error) {
+    const rejected = error instanceof Error ? error : new BloodyRpcError(BloodyRpcErrorCode.InvalidRequest, String(error));
+    return { callId: 0, promise: Promise.reject(rejected) };
+  }
+  const signal = options.signal;
+  if (signal !== undefined && signal.aborted) {
+    return {
+      callId: 0,
+      promise: Promise.reject(
+        new BloodyRpcError(BloodyRpcErrorCode.RequestAborted, `bloody-web IPC request aborted: ${cmd}`),
+      ),
+    };
+  }
+  installResponseBridge();
+  ensureEventBridge();
+  const id = nextRequestId();
+  const params: Record<string, unknown> = { ...args };
+  const envelope: BloodyRequestEnvelope = { id, cmd, params };
+  const promise = new Promise<T>((resolve, reject) => {
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let abortListener: (() => void) | undefined;
@@ -382,6 +557,10 @@ export function invoke<T = unknown>(
       settled = true;
       cleanup();
       reject(error);
+    };
+
+    const cancel = (): void => {
+      fail(new BloodyRpcError(BloodyRpcErrorCode.RequestAborted, `bloody-web IPC call cancelled: ${cmd}`));
     };
 
     const handleResponse = (raw: unknown, allowUndefinedResult: boolean): void => {
@@ -413,10 +592,6 @@ export function invoke<T = unknown>(
     }
 
     if (signal !== undefined) {
-      if (signal.aborted) {
-        fail(new BloodyRpcError(BloodyRpcErrorCode.RequestAborted, `bloody-web IPC request aborted: ${cmd}`));
-        return;
-      }
       abortListener = () => {
         fail(new BloodyRpcError(BloodyRpcErrorCode.RequestAborted, `bloody-web IPC request aborted: ${cmd}`));
       };
@@ -427,6 +602,7 @@ export function invoke<T = unknown>(
       handleResponse: (raw, allowUndefinedResult) => {
         handleResponse(raw, allowUndefinedResult);
       },
+      cancel,
     });
 
     let transportResult: unknown;
@@ -450,4 +626,33 @@ export function invoke<T = unknown>(
       handleResponse(transportResult, false);
     }
   });
+  return { callId: id, promise };
+}
+
+export function invoke<T = unknown>(
+  cmd: string,
+  args: Record<string, unknown> = {},
+  options: InvokeOptions = {},
+): Promise<T> {
+  return runInvoke<T>(cmd, args, options).promise;
+}
+
+export function invokeWithId<T = unknown>(
+  cmd: string,
+  args: Record<string, unknown> = {},
+  options: InvokeOptions = {},
+): InvokeHandle<T> {
+  return runInvoke<T>(cmd, args, options);
+}
+
+export function cancelCommand(callId: number): boolean {
+  if (typeof callId !== "number" || !Number.isInteger(callId) || callId < 1) {
+    return false;
+  }
+  const pending = pendingRequests.get(callId);
+  if (pending === undefined) {
+    return false;
+  }
+  pending.cancel();
+  return true;
 }

@@ -18,6 +18,7 @@ Workspace {
         "web_plugins/web_sql",
         "web_plugins/web_deep_link",
         "web_plugins/web_autostart",
+        "web_plugins/web_secrets",
         "cli",
         "examples/hello_mac",
         "examples/hybrid_metal",

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>bloody-web</id>
+    <version>0.1.0</version>
+    <title>bloody-web</title>
+    <authors>poise52</authors>
+    <owners>poise52</owners>
+    <projectUrl>https://github.com/poise52/bloody-web</projectUrl>
+    <projectSourceUrl>https://github.com/poise52/bloody-web</projectSourceUrl>
+    <packageSourceUrl>https://github.com/poise52/bloody-web</packageSourceUrl>
+    <docsUrl>https://github.com/poise52/bloody-web#readme</docsUrl>
+    <bugTrackerUrl>https://github.com/poise52/bloody-web/issues</bugTrackerUrl>
+    <licenseUrl>https://github.com/poise52/bloody-web/blob/main/LICENSE</licenseUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <description>Cross-platform desktop webview runtime written in Blood 0.0.26. Frontends use any standard web stack rendered by the OS system WebView while the backend runs compiled Blood code with compile-time capability gates.</description>
+    <summary>Cross-platform desktop webview runtime written in Blood.</summary>
+    <releaseNotes>https://github.com/poise52/bloody-web/releases/tag/v0.1.0</releaseNotes>
+    <tags>blood webview desktop runtime cli</tags>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>

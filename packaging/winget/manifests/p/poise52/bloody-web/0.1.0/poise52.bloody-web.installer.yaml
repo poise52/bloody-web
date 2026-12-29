@@ -1,0 +1,12 @@
+PackageIdentifier: poise52.bloody-web
+PackageVersion: 0.1.0
+InstallerType: portable
+Commands:
+  - bloody-web
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/poise52/bloody-web/releases/download/v0.1.0/bloody-web-windows-x86_64.exe
+    InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000"
+    Scope: user
+ManifestType: installer
+ManifestVersion: 1.10.0

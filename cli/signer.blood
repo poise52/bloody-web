@@ -1,0 +1,309 @@
+// Signer configuration validation, safe file hashing, and update manifest JSON assembly.
+namespace cli
+
+pub const SIGN_PUBLIC_KEY_HEX_LEN: u64 = 64
+pub const SIGN_SECRET_KEY_HEX_LEN: u64 = 128
+pub const SIGN_KEY_ID_MAX_LEN: u64 = 128
+
+@derive(Eq, Show)
+pub struct SignerConfig {
+    pub public_key_hex: str
+    pub secret_key_hex: str
+    pub pub_key_id: str
+}
+
+@derive(Eq, Show)
+pub struct UpdateManifestFields {
+    pub version: str
+    pub url: str
+    pub sha256_hex: str
+    pub signature_hex: str
+    pub pub_key_id: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum SignerErrorKind {
+    InvalidKeypair
+    InvalidVersion
+    InvalidUrl
+    InvalidHash
+    InvalidSignature
+    InvalidKeyId
+    UnsafePath
+    IoFailed
+}
+
+@derive(Eq, Show)
+pub struct SignerError {
+    pub kind: SignerErrorKind
+    pub detail: str
+}
+
+priv fn sign_err(kind: SignerErrorKind, detail: str) -> SignerError {
+    SignerError { kind: kind, detail: detail.clone() }
+}
+
+priv fn sign_is_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn sign_is_hex(text: str, expected_len: u64) -> bool {
+    if text.len() != expected_len {
+        return false
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        if !sign_is_hex_byte(text.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn sign_public_key_valid(hex: str) -> bool {
+    sign_is_hex(hex, SIGN_PUBLIC_KEY_HEX_LEN)
+}
+
+priv fn sign_secret_key_valid(hex: str) -> bool {
+    sign_is_hex(hex, SIGN_SECRET_KEY_HEX_LEN)
+}
+
+priv fn sign_keypair_valid(public_key_hex: str, secret_key_hex: str) -> bool {
+    sign_public_key_valid(public_key_hex) && sign_secret_key_valid(secret_key_hex)
+}
+
+priv fn sign_key_id_valid(key_id: str) -> bool {
+    let n = key_id.len()
+    if n == 0 || n > SIGN_KEY_ID_MAX_LEN {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = key_id.byte(i)
+        if b <= 32 || b >= 127 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn sign_config_valid(config: SignerConfig) -> bool {
+    if !sign_keypair_valid(config.public_key_hex, config.secret_key_hex) {
+        return false
+    }
+    sign_key_id_valid(config.pub_key_id)
+}
+
+priv fn sign_path_is_safe(path: str) -> bool {
+    let n = path.len()
+    if n == 0 || n > 512 {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = path.byte(i)
+        if b < 32 || b == 127 || b == '\\' || b == '~' {
+            return false
+        }
+        i += 1
+    }
+    for segment in path.split("/") {
+        if segment == ".." {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sign_fnv1a64_hex(bytes: [u8]) -> str {
+    let hash: u64 = 14695981039346656037
+    let i: u64 = 0
+    while i < bytes.len() {
+        hash = (hash ^ bytes[i].to_u64()).wrapping_mul(1099511628211)
+        i += 1
+    }
+    let raw: [u8; 8] = [
+        (hash >> 56).to_u8(),
+        (hash >> 48).to_u8(),
+        (hash >> 40).to_u8(),
+        (hash >> 32).to_u8(),
+        (hash >> 24).to_u8(),
+        (hash >> 16).to_u8(),
+        (hash >> 8).to_u8(),
+        hash.to_u8(),
+    ]
+    std.enc.hex_str(raw)
+}
+
+priv fn sign_hash_bytes_sha256_hex(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+priv fn sign_hash_file_sha256_hex(path: str) -> str needs { std.sys.Fs } fails { SignerError } {
+    if !sign_path_is_safe(path) {
+        fail sign_err(.UnsafePath, "hash input path must be safe and contain no parent segments")
+    }
+    let bytes = match try std.sys.Fs.read(path) {
+        .Ok(value) => value
+        .Err(_) => fail sign_err(.IoFailed, "failed to read file for hashing")
+    }
+    sign_hash_bytes_sha256_hex(bytes)
+}
+
+priv fn sign_semver_valid(version: str) -> bool {
+    let parts = version.split(".")
+    if parts.len() != 3 {
+        return false
+    }
+    let i: u64 = 0
+    while i < parts.len() {
+        let part = parts[i]
+        let n = part.len()
+        if n == 0 {
+            return false
+        }
+        if n > 1 && part.byte(0) == '0' {
+            return false
+        }
+        let j: u64 = 0
+        while j < n {
+            let b = part.byte(j)
+            if b < '0' || b > '9' {
+                return false
+            }
+            j += 1
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn sign_url_valid(url: str) -> bool {
+    if !url.starts_with("https://") {
+        return false
+    }
+    let n = url.len()
+    if n <= 8 {
+        return false
+    }
+    let scan: u64 = 0
+    while scan < n {
+        let b = url.byte(scan)
+        if b <= 32 || b >= 127 || b == 92 || b == '"' {
+            return false
+        }
+        scan += 1
+    }
+    let authority_end = n
+    let i: u64 = 8
+    while i < n {
+        let b = url.byte(i)
+        if b == 47 || b == 63 || b == 35 {
+            authority_end = i
+            break
+        }
+        i += 1
+    }
+    if authority_end <= 8 {
+        return false
+    }
+    let host_len: u64 = 0
+    let j: u64 = 8
+    while j < authority_end {
+        let b = url.byte(j)
+        if b == 64 {
+            return false
+        }
+        if b == 58 {
+            break
+        }
+        if !std.text.is_ascii_alnum(b) && b != 46 && b != 45 && b != 95 {
+            return false
+        }
+        host_len += 1
+        j += 1
+    }
+    if host_len == 0 {
+        return false
+    }
+    if j < authority_end {
+        let p = j + 1
+        if p >= authority_end {
+            return false
+        }
+        let k = p
+        while k < authority_end {
+            let pb = url.byte(k)
+            if pb < '0' || pb > '9' {
+                return false
+            }
+            k += 1
+        }
+    }
+    true
+}
+
+priv fn sign_signing_payload(version: str, url: str, sha256_hex: str) -> str {
+    let out = "bloody-web-update-v1\n"
+    out.push(version)
+    out.push("\n")
+    out.push(url)
+    out.push("\n")
+    out.push(sha256_hex)
+    out
+}
+
+priv fn sign_json_escape(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else if b >= 32 && b < 127 {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn build_update_manifest_json(fields: UpdateManifestFields) -> str fails { SignerError } {
+    if !sign_semver_valid(fields.version) {
+        fail sign_err(.InvalidVersion, "manifest version must be a strict semver such as 1.2.3")
+    }
+    if !sign_url_valid(fields.url) {
+        fail sign_err(.InvalidUrl, "manifest url must be an https URL with a valid host")
+    }
+    if !sign_is_hex(fields.sha256_hex, SHA256_HEX_LEN) {
+        fail sign_err(.InvalidHash, "sha256_hex must be exactly 64 hex characters")
+    }
+    if !sign_is_hex(fields.signature_hex, SIGNATURE_HEX_LEN) {
+        fail sign_err(.InvalidSignature, "signature_hex must be exactly 128 hex characters")
+    }
+    if !sign_key_id_valid(fields.pub_key_id) {
+        fail sign_err(.InvalidKeyId, "pub_key_id must be 1 to 128 printable ASCII characters")
+    }
+    let out = "{\"version\":\""
+    out.push(sign_json_escape(fields.version))
+    out.push("\",\"url\":\"")
+    out.push(sign_json_escape(fields.url))
+    out.push("\",\"sha256_hex\":\"")
+    out.push(sign_json_escape(fields.sha256_hex))
+    out.push("\",\"signature_hex\":\"")
+    out.push(sign_json_escape(fields.signature_hex))
+    out.push("\",\"pub_key_id\":\"")
+    out.push(sign_json_escape(fields.pub_key_id))
+    out.push("\"}")
+    out
+}

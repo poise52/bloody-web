@@ -1,0 +1,48 @@
+name: bloody-web
+base: core24
+version: '0.1.0'
+summary: Cross-platform desktop webview runtime written in Blood
+description: |
+  bloody-web is a cross-platform desktop webview runtime written in Blood 0.0.26.
+  Frontends use any standard web stack rendered by the OS system WebView while the
+  backend runs compiled Blood code with compile-time capability gates.
+grade: stable
+confinement: strict
+
+platforms:
+  amd64:
+  arm64:
+
+apps:
+  bloody-web:
+    command: bin/bloody-web
+    extensions: [gnome]
+    plugs:
+      - network
+      - desktop
+      - desktop-legacy
+      - wayland
+      - x11
+      - opengl
+      - home
+
+layout:
+  /usr/lib/x86_64-linux-gnu/webkit2gtk-4.1:
+    bind: $SNAP/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1
+  /usr/lib/aarch64-linux-gnu/webkit2gtk-4.1:
+    bind: $SNAP/usr/lib/aarch64-linux-gnu/webkit2gtk-4.1
+
+parts:
+  bloody-web:
+    plugin: dump
+    source: https://github.com/poise52/bloody-web/releases/download/v0.1.0/bloody-web-linux-x86_64
+    source-type: file
+    source-checksum: "sha256/0000000000000000000000000000000000000000000000000000000000000000"
+    organize:
+      bloody-web-linux-x86_64: bin/bloody-web
+    stage-packages:
+      - libgtk-3-0t64
+      - libwebkit2gtk-4.1-0
+      - libsoup-3.0-0
+      - libglib2.0-0t64
+      - libgl1

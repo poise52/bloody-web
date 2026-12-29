@@ -236,3 +236,71 @@ test "emitter rejects empty lists, duplicates, unsafe names, and unsupported typ
     }
     assert unknown_type_rejected
 }
+
+test "maps Channel generic types to api core wrappers" {
+    assert map_blood_type("Channel<str>")? == "Channel<string>"
+    assert map_blood_type("Channel<Option<i64>>")? == "Channel<number | null>"
+    assert map_blood_type("Channel<Vec<u8>>")? == "Channel<Uint8Array>"
+    assert rejects_type("Channel<>")
+}
+
+test "parser accepts Channel and State parameter annotations" {
+    let specs = parse_command_declarations("command feed(events: Channel<str>, ctx: State<AppState>) -> bool\n")?
+    assert specs.len() == 1
+    assert specs[0].params.len() == 2
+    assert specs[0].params[0].name == "events"
+    assert specs[0].params[0].ty == "Channel<str>"
+    assert specs[0].params[1].name == "ctx"
+    assert specs[0].params[1].ty == "State<AppState>"
+}
+
+test "emits Channel typed params with api core import" {
+    let generated = emit_from_source("command stream(channel: Channel<str>, count: u32) -> bool\n")?
+    assert generated.source.contains("import { Channel } from \"@bloody-web/api/core\";")
+    assert generated.source.contains("  channel: Channel<string>;")
+    assert generated.source.contains("  count: number;")
+    assert generated.source.contains("export function invoke_stream(args: streamArgs): Promise<streamResult> {")
+    assert generated.dts.contains("  channel: Channel<string>;")
+    let plain = emit_from_source("command echo(msg: str) -> str\n")?
+    assert !plain.source.contains("@bloody-web/api/core")
+}
+
+test "omits State params from generated TypeScript args" {
+    let generated = emit_from_source("command whoami(state: State<AppState>, name: str) -> str\n")?
+    assert generated.source.contains("export interface whoamiArgs {\n  name: string;\n}\n")
+    assert !generated.source.contains("state")
+    assert !generated.source.contains("AppState")
+    assert generated.source.contains("return invoke<whoamiResult>(\"whoami\", args);")
+    assert generated.dts.contains("export declare function invoke_whoami(args: whoamiArgs): Promise<whoamiResult>;")
+    let state_only = emit_from_source("command tick(state: State<AppState>, clock: State<Clock>) -> bool\n")?
+    assert state_only.source.contains("export interface tickArgs {\n}\n")
+    assert state_only.source.contains("export function invoke_tick(): Promise<tickResult> {")
+    assert state_only.source.contains("return invoke<tickResult>(\"tick\", {});")
+    assert state_only.dts.contains("export declare function invoke_tick(): Promise<tickResult>;")
+    let bad_state = try {
+        let _module = emit_from_source("command nope(state: State<>) -> str\n")?
+        false
+    } catch {
+        err => err.kind == .UnsupportedType
+    }
+    assert bad_state
+}
+
+test "emits Blood CommandRegistry registration glue" {
+    let source = "command ping(name: str) -> str\ncommand shutdown() -> bool\ncommand stream(channel: Channel<str>) -> bool\ncommand tick(state: State<AppState>) -> bool\n"
+    let specs = parse_command_declarations(source)?
+    let glue = emit_blood_registration_glue(specs)
+    assert glue.contains("pub fn register_commands(mut registry: web_core.CommandRegistry) -> web_core.CommandRegistry {")
+    assert glue.contains("let _ = registry.register_public(\"ping\", .Object, ping_handler)\n")
+    assert glue.contains("let _ = registry.register_public(\"shutdown\", .None, shutdown_handler)\n")
+    assert glue.contains("let _ = registry.register_public(\"stream\", .Object, stream_handler)\n")
+    assert glue.contains("let _ = registry.register_public(\"tick\", .None, tick_handler)\n")
+    assert glue.contains("    registry\n}\n")
+    let empty: Vec<CommandSpec> = Vec.new<CommandSpec>()
+    assert emit_blood_registration_glue(empty) == ""
+    let bad_params = Vec.new<ParamSpec>()
+    let bad_commands = Vec.new<CommandSpec>()
+    bad_commands.push(CommandSpec { name: "bad;name", params: bad_params, returns: "str" })
+    let bad_glue = emit_blood_registration_glue(bad_commands)
+    assert !bad_glue.contains("bad;name")
+}

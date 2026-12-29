@@ -123,6 +123,14 @@ pub fn map_blood_type(ty: str) -> str fails { CodegenError } {
     if t == "[u8]" || t == "Vec<u8>" {
         return "Uint8Array"
     }
+    if t.starts_with("Channel<") && t.ends_with(">") {
+        let inner = t[8..(t.len() - 1)].trim()
+        if inner.len() == 0 {
+            fail CodegenError { kind: .UnsupportedType, detail: "Channel inner type must not be empty" }
+        }
+        let mapped = map_blood_type(inner)?
+        return "Channel<${mapped}>"
+    }
     if t.starts_with("Option<") && t.ends_with(">") {
         let inner = t[7..(t.len() - 1)].trim()
         if inner.len() == 0 {
@@ -147,6 +155,69 @@ priv fn check_type(ty: str) fails { CodegenError } {
     if mapped.len() == 0 {
         fail CodegenError { kind: .UnsupportedType, detail: "mapped type must not be empty" }
     }
+}
+
+priv fn state_inner(ty: str) -> Option<str> {
+    let t = ty.trim()
+    if t.starts_with("State<") && t.ends_with(">") {
+        if t.len() >= 7 {
+            let inner = t[6..(t.len() - 1)].trim()
+            return .Some(inner.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_state_type(ty: str) -> bool {
+    match state_inner(ty) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+priv fn check_param_type(ty: str) fails { CodegenError } {
+    match state_inner(ty) {
+        .Some(inner) => {
+            if inner.len() == 0 {
+                fail CodegenError { kind: .UnsupportedType, detail: "State inner type must not be empty" }
+            }
+            if !is_safe_type_chars(inner) {
+                fail CodegenError { kind: .UnsupportedType, detail: "type contains unsafe characters" }
+            }
+        }
+        .None => check_type(ty)?
+    }
+}
+
+priv fn frontend_param_count(spec: CommandSpec) -> u64 {
+    let count: u64 = 0
+    for p in spec.params {
+        if !is_state_type(p.ty) {
+            count = count + 1
+        }
+    }
+    count
+}
+
+priv fn type_uses_channel(ty: str) -> bool {
+    if is_state_type(ty) {
+        return false
+    }
+    ty.trim().contains("Channel<")
+}
+
+priv fn commands_use_channel(commands: Vec<CommandSpec>) -> bool {
+    for spec in commands {
+        if type_uses_channel(spec.returns) {
+            return true
+        }
+        for p in spec.params {
+            if type_uses_channel(p.ty) {
+                return true
+            }
+        }
+    }
+    false
 }
 
 priv fn find_byte(s: str, target: u8, start: u64) -> Option<u64> {
@@ -185,7 +256,7 @@ priv fn validate_command(spec: CommandSpec) fails { CodegenError } {
             fail CodegenError { kind: .DuplicateParam, detail: "duplicate parameter name" }
         }
         seen.push(p.name.clone())
-        check_type(p.ty)?
+        check_param_type(p.ty)?
     }
     check_type(spec.returns)?
 }
@@ -227,7 +298,7 @@ priv fn parse_params(text: str) -> Vec<ParamSpec> fails { CodegenError } {
         if pty.len() == 0 {
             fail CodegenError { kind: .MalformedDeclaration, detail: "parameter is missing a type" }
         }
-        check_type(pty)?
+        check_param_type(pty)?
         seen.push(pname.clone())
         params.push(ParamSpec { name: pname.clone(), ty: pty.clone() })
     }
@@ -288,8 +359,10 @@ pub fn emit_command_interface(spec: CommandSpec) -> str fails { CodegenError } {
     let name = spec.name
     out.push("export interface ${name}Args {\n")
     for p in spec.params {
-        let mapped = map_blood_type(p.ty)?
-        out.push("  ${p.name}: ${mapped};\n")
+        if !is_state_type(p.ty) {
+            let mapped = map_blood_type(p.ty)?
+            out.push("  ${p.name}: ${mapped};\n")
+        }
     }
     out.push("}\n\n")
     let ret = map_blood_type(spec.returns)?
@@ -301,7 +374,7 @@ pub fn emit_command_wrapper(spec: CommandSpec) -> str fails { CodegenError } {
     validate_command(spec)?
     let out = ""
     let name = spec.name
-    if spec.params.len() == 0 {
+    if frontend_param_count(spec) == 0 {
         out.push("export function invoke_${name}(): Promise<${name}Result> {\n")
         out.push("  return invoke<${name}Result>(\"${name}\", {});\n")
         out.push("}\n\n")
@@ -316,7 +389,7 @@ pub fn emit_command_wrapper(spec: CommandSpec) -> str fails { CodegenError } {
 priv fn emit_declaration(spec: CommandSpec) -> str fails { CodegenError } {
     validate_command(spec)?
     let name = spec.name
-    if spec.params.len() == 0 {
+    if frontend_param_count(spec) == 0 {
         return "export declare function invoke_${name}(): Promise<${name}Result>;\n\n"
     }
     "export declare function invoke_${name}(args: ${name}Args): Promise<${name}Result>;\n\n"
@@ -328,7 +401,11 @@ pub fn emit_typescript(commands: Vec<CommandSpec>) -> GeneratedModule fails { Co
     }
     let names = Vec.new<str>()
     let dts = ""
-    let source = "import { invoke } from \"@bloody-web/api\";\n\n"
+    let source = if commands_use_channel(commands) {
+        "import { invoke } from \"@bloody-web/api\";\nimport { Channel } from \"@bloody-web/api/core\";\n\n"
+    } else {
+        "import { invoke } from \"@bloody-web/api\";\n\n"
+    }
     for spec in commands {
         if !is_safe_identifier(spec.name) {
             fail CodegenError { kind: .InvalidIdentifier, detail: "command name is not a safe identifier" }
@@ -348,5 +425,25 @@ pub fn emit_typescript(commands: Vec<CommandSpec>) -> GeneratedModule fails { Co
 
 pub fn emit_from_source(source: str) -> GeneratedModule fails { CodegenError } {
     let commands = parse_command_declarations(source)?
+    let _ = emit_blood_registration_glue(commands)
     emit_typescript(commands)?
+}
+
+pub fn emit_blood_registration_glue(commands: Vec<CommandSpec>) -> str {
+    if commands.len() == 0 {
+        return ""
+    }
+    let out = "pub fn register_commands(mut registry: web_core.CommandRegistry) -> web_core.CommandRegistry {\n"
+    let seen = Vec.new<str>()
+    for spec in commands {
+        let name = spec.name
+        if is_safe_identifier(name) && !vec_contains_str(seen, name) {
+            seen.push(name.clone())
+            let kind = if frontend_param_count(spec) == 0 { ".None" } else { ".Object" }
+            out.push("    let _ = registry.register_public(\"${name}\", ${kind}, ${name}_handler)\n")
+        }
+    }
+    out.push("    registry\n")
+    out.push("}\n")
+    out
 }

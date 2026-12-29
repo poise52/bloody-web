@@ -1,0 +1,23 @@
+app-id: com.example.BloodyWebApp
+runtime: org.gnome.Platform
+runtime-version: '48'
+sdk: org.gnome.Sdk
+command: bloody-web
+
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+
+modules:
+  - name: bloody-web
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 bloody-web /app/bin/bloody-web
+    sources:
+      - type: file
+        url: https://github.com/poise52/bloody-web/releases/download/v0.1.0/bloody-web-linux-x86_64
+        sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+        dest-filename: bloody-web

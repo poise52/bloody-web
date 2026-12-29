@@ -6,9 +6,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -16,7 +14,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build ${{ matrix.artifact }}
+    name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:
@@ -27,15 +25,26 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
-            artifact: bloody-web-macos-arm64
-            output: dist/bloody-web-macos-arm64
-          - os: ubuntu-24.04
-            artifact: bloody-web-linux-x86_64
-            output: dist/bloody-web-linux-x86_64
-          - os: windows-latest
-            artifact: bloody-web-windows-x86_64.exe
-            output: dist/bloody-web-windows-x86_64.exe
+          - target: darwin-arm64
+            os: macos-15
+            artifact: bloody-web-darwin-arm64
+            output: dist/bloody-web-darwin-arm64
+          - target: darwin-x64
+            os: macos-15-intel
+            artifact: bloody-web-darwin-x64
+            output: dist/bloody-web-darwin-x64
+          - target: linux-x64-gnu
+            os: ubuntu-24.04
+            artifact: bloody-web-linux-x64-gnu
+            output: dist/bloody-web-linux-x64-gnu
+          - target: linux-arm64-gnu
+            os: ubuntu-24.04-arm
+            artifact: bloody-web-linux-arm64-gnu
+            output: dist/bloody-web-linux-arm64-gnu
+          - target: win32-x64-msvc
+            os: windows-latest
+            artifact: bloody-web-win32-x64-msvc
+            output: dist/bloody-web-win32-x64-msvc.exe
     env:
       BLOOD_VERSION: "0.0.26"
       OUTPUT: ${{ matrix.output }}
@@ -44,6 +53,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Install Linux WebKitGTK development headers
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config
 
       - name: Install Blood (Unix)
         if: runner.os != 'Windows'
@@ -137,3 +154,130 @@ jobs:
             --verify-tag \
             --title "$TAG" \
             --generate-notes
+
+  publish-npm:
+    name: Publish npm packages
+    needs: [build, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        # Node 22.14+ is required for npm OIDC Trusted Publishing.
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22.18.0"
+
+      - name: Install npm CLI with OIDC Trusted Publishing support
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --global npm@11.5.1
+          npm --version
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Stage native binaries into platform packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          node <<'NODE' > platform-packages.txt
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const targets = [
+            { target: 'darwin-arm64', ext: '' },
+            { target: 'darwin-x64', ext: '' },
+            { target: 'linux-x64-gnu', ext: '' },
+            { target: 'linux-arm64-gnu', ext: '' },
+            { target: 'win32-x64-msvc', ext: '.exe' },
+          ];
+
+          const packagesRoot = 'packages';
+          const packageDirs = new Map();
+          const walk = (dir, depth) => {
+            if (depth > 2) {
+              return;
+            }
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              if (!entry.isDirectory() || entry.name === 'node_modules') {
+                continue;
+              }
+              const child = path.join(dir, entry.name);
+              const manifestPath = path.join(child, 'package.json');
+              if (fs.existsSync(manifestPath)) {
+                const pkg = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+                if (typeof pkg.name === 'string') {
+                  packageDirs.set(pkg.name, child);
+                }
+              }
+              walk(child, depth + 1);
+            }
+          };
+          walk(packagesRoot, 0);
+
+          for (const { target, ext } of targets) {
+            const pkgName = `@bloody-web/cli-${target}`;
+            const conventionalDir = path.join(packagesRoot, `cli-${target}`);
+            const dir = packageDirs.get(pkgName) ?? (fs.existsSync(path.join(conventionalDir, 'package.json')) ? conventionalDir : null);
+            if (!dir) {
+              throw new Error(`missing platform package for ${target}`);
+            }
+            const artifact = path.join('artifacts', `bloody-web-${target}${ext}`);
+            if (!fs.existsSync(artifact)) {
+              throw new Error(`missing native binary artifact: ${artifact}`);
+            }
+            const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+            const binField = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.['bloody-web'];
+            let destination = path.join(dir, 'bin', `bloody-web${ext}`);
+            if (typeof binField === 'string' && !/\.(?:c|m)?js$/.test(binField)) {
+              destination = path.join(dir, binField);
+            }
+            fs.mkdirSync(path.dirname(destination), { recursive: true });
+            fs.copyFileSync(artifact, destination);
+            if (ext === '') {
+              fs.chmodSync(destination, 0o755);
+            }
+            console.log(dir);
+          }
+          NODE
+          cat platform-packages.txt
+
+      - name: Install and build JS packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          for dir in sdk packages/cli packages/create-bloody-web; do
+            (cd "${dir}" && npm install --no-audit --no-fund && npm run build --if-present)
+          done
+
+      - name: Publish platform CLI packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r pkgdir; do
+            (cd "${pkgdir}" && npm publish --provenance --access public)
+          done < platform-packages.txt
+
+      - name: Publish @bloody-web/cli
+        working-directory: packages/cli
+        run: npm publish --provenance --access public
+
+      - name: Publish @bloody-web/api
+        working-directory: sdk
+        run: npm publish --provenance --access public
+
+      - name: Publish create-bloody-web
+        working-directory: packages/create-bloody-web
+        run: npm publish --provenance --access public

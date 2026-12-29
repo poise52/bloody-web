@@ -1,0 +1,317 @@
+// Headless tests for secret validation, stub lifecycle, backend selection, and argv builders.
+namespace web_secrets
+
+priv fn sec_test_make_name(len: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0
+    while i < len {
+        out.push_byte(97)
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn sec_test_make_secret(len: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(len)
+    let i: u64 = 0
+    while i < len {
+        out.push(97)
+        i += 1
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sec_test_name_rules_zero_heap() -> bool {
+    MAX_NAME_BYTES == 128
+        && MAX_SECRET_BYTES == 65536
+        && is_valid_secret_name("com.example.app")
+        && is_valid_secret_name("user_1@example.com")
+        && !is_valid_secret_name("")
+        && !is_valid_secret_name("-option")
+        && !is_valid_secret_name("has space")
+        && !is_valid_secret_name("semi;colon")
+        && !is_valid_secret_name("nul\x00byte")
+}
+
+test "secret name and value validation rejects unsafe inputs" {
+    assert sec_test_name_rules_zero_heap()
+    validate_service_name("com.example.app")?
+    validate_account_name("user_1@example.com")?
+    let empty_service = try {
+        validate_service_name("")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert empty_service
+    let empty_account = try {
+        validate_account_name("")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert empty_account
+    let control_service = try {
+        validate_service_name("svc\nname")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert control_service
+    let nul_account = try {
+        validate_account_name("acct\x00name")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert nul_account
+    let option_service = try {
+        validate_service_name("-svc")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert option_service
+    let long_service = try {
+        validate_service_name(sec_test_make_name(MAX_NAME_BYTES + 1))?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert long_service
+    validate_service_name(sec_test_make_name(MAX_NAME_BYTES))?
+    validate_account_name(sec_test_make_name(MAX_NAME_BYTES))?
+    let big = sec_test_make_secret(MAX_SECRET_BYTES + 1)
+    let oversize = try {
+        validate_secret_value(big.view_of())?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert oversize
+    let exact = sec_test_make_secret(MAX_SECRET_BYTES)
+    validate_secret_value(exact.view_of())?
+    validate_secret_value(b"")?
+}
+
+test "SecretStoreStub supports set get has delete lifecycle" {
+    provide { SecretStoreStub } {
+        assert SecretStore.backend_kind() == .MemoryStub
+        assert !SecretStore.has_secret("com.example.app", "alice")?
+        SecretStore.set_secret("com.example.app", "alice", b"top-secret")?
+        assert SecretStore.has_secret("com.example.app", "alice")?
+        assert SecretStore.get_secret("com.example.app", "alice")? == b"top-secret"
+        SecretStore.set_secret("com.example.app", "alice", b"rotated")?
+        assert SecretStore.get_secret("com.example.app", "alice")? == b"rotated"
+        SecretStore.set_secret("com.example.app", "bob", b"second")?
+        SecretStore.set_secret("com.other.app", "alice", b"third")?
+        assert SecretStore.get_secret("com.example.app", "bob")? == b"second"
+        assert SecretStore.get_secret("com.other.app", "alice")? == b"third"
+        assert SecretStore.get_secret("com.example.app", "alice")? == b"rotated"
+        SecretStore.delete_secret("com.example.app", "alice")?
+        assert !SecretStore.has_secret("com.example.app", "alice")?
+        let missing_get = try {
+            let _ = SecretStore.get_secret("com.example.app", "alice")?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert missing_get
+        let missing_delete = try {
+            SecretStore.delete_secret("com.example.app", "alice")?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert missing_delete
+        assert SecretStore.get_secret("com.example.app", "bob")? == b"second"
+    }
+}
+
+test "SecretStoreStub rejects invalid names and oversize secrets" {
+    provide { SecretStoreStub } {
+        let empty = try {
+            SecretStore.set_secret("", "alice", b"x")?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert empty
+        let option_account = try {
+            SecretStore.set_secret("svc", "-alice", b"x")?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert option_account
+        let nul_service = try {
+            let _ = SecretStore.get_secret("com\x00app", "alice")?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert nul_service
+        let oversize_secret = sec_test_make_secret(MAX_SECRET_BYTES + 1)
+        let too_big = try {
+            SecretStore.set_secret("svc", "alice", oversize_secret.view_of())?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert too_big
+        let max_secret = sec_test_make_secret(MAX_SECRET_BYTES)
+        SecretStore.set_secret("svc", "alice", max_secret.view_of())?
+        assert SecretStore.get_secret("svc", "alice")?.len() == MAX_SECRET_BYTES
+        let bad_has = try {
+            let _ = SecretStore.has_secret("-svc", "alice")?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert bad_has
+    }
+}
+
+test "secret backend selection maps OS targets and labels" {
+    assert backend_for_os(.MacOs) == .MacOsKeychain
+    assert backend_for_os(.Linux) == .LinuxSecretService
+    assert backend_for_os(.Windows) == .WindowsCredManager
+    assert backend_for_os(.Wasm) == .MemoryStub
+    assert current_backend() == backend_for_os(std.os.target())
+    assert SecretBackend.label(.MacOsKeychain) == "macos-keychain"
+    assert SecretBackend.label(.LinuxSecretService) == "linux-secret-service"
+    assert SecretBackend.label(.WindowsCredManager) == "windows-credential-manager"
+    assert SecretBackend.label(.MemoryStub) == "memory-stub"
+}
+
+test "argv builders produce platform commands and reject invalid inputs" {
+    let mac_set = build_set_command(.MacOsKeychain, "com.example.app", "alice", b"s3cr3t")?
+    assert mac_set.program == "security"
+    assert mac_set.args.len() == 8
+    assert mac_set.args[0] == "add-generic-password"
+    assert mac_set.args[1] == "-U"
+    assert mac_set.args[2] == "-s"
+    assert mac_set.args[3] == "com.example.app"
+    assert mac_set.args[4] == "-a"
+    assert mac_set.args[5] == "alice"
+    assert mac_set.args[6] == "-w"
+    assert mac_set.args[7] == "s3cr3t"
+    assert !mac_set.uses_stdin && mac_set.stdin.len() == 0
+    let mac_get = build_get_command(.MacOsKeychain, "com.example.app", "alice")?
+    assert mac_get.program == "security"
+    assert mac_get.args.len() == 6
+    assert mac_get.args[0] == "find-generic-password"
+    assert mac_get.args[5] == "-w"
+    assert !mac_get.uses_stdin
+    let mac_has = build_has_command(.MacOsKeychain, "com.example.app", "alice")?
+    assert mac_has.args.len() == 5
+    let mac_delete = build_delete_command(.MacOsKeychain, "com.example.app", "alice")?
+    assert mac_delete.args[0] == "delete-generic-password"
+    assert mac_delete.args.len() == 5
+    let linux_set = build_set_command(.LinuxSecretService, "com.example.app", "alice", b"s3cr3t")?
+    assert linux_set.program == "secret-tool"
+    assert linux_set.uses_stdin
+    assert linux_set.stdin == b"s3cr3t"
+    assert linux_set.args[0] == "store"
+    assert linux_set.args[1] == "--label=web_secrets:com.example.app"
+    assert linux_set.args[2] == "service"
+    assert linux_set.args[3] == "com.example.app"
+    assert linux_set.args[4] == "account"
+    assert linux_set.args[5] == "alice"
+    let linux_get = build_get_command(.LinuxSecretService, "com.example.app", "alice")?
+    assert linux_get.args[0] == "lookup"
+    assert !linux_get.uses_stdin
+    let linux_delete = build_delete_command(.LinuxSecretService, "com.example.app", "alice")?
+    assert linux_delete.args[0] == "clear"
+    let win_set = build_set_command(.WindowsCredManager, "com.example.app", "alice", b"s3cr3t")?
+    assert win_set.program == "cmdkey.exe"
+    assert win_set.args[0] == "/add:com.example.app:alice"
+    assert win_set.args[1] == "/user:alice"
+    assert win_set.args[2] == "/pass:s3cr3t"
+    assert !win_set.uses_stdin
+    let win_get = build_get_command(.WindowsCredManager, "com.example.app", "alice")?
+    assert win_get.program == "powershell.exe"
+    assert win_get.args[0] == "-NoProfile"
+    assert win_get.args[2] == "-Command"
+    let win_delete = build_delete_command(.WindowsCredManager, "com.example.app", "alice")?
+    assert win_delete.args[0] == "/delete:com.example.app:alice"
+    let stub_err = try {
+        let _ = build_set_command(.MemoryStub, "svc", "acct", b"x")?
+        false
+    } catch {
+        err => err.kind == .NotImplemented
+    }
+    assert stub_err
+    let bad_name = try {
+        let _ = build_get_command(.MacOsKeychain, "-svc", "acct")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert bad_name
+    let nul_secret = try {
+        let _ = build_set_command(.MacOsKeychain, "svc", "acct", b"bad\x00secret")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert nul_secret
+    let bad_utf8 = Vec.new<u8>()
+    bad_utf8.push(255)
+    let utf8_err = try {
+        let _ = build_set_command(.MacOsKeychain, "svc", "acct", bad_utf8.view_of())?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert utf8_err
+    let secret_bytes = b"do-not-leak-me"
+    let no_leak = try {
+        let _ = build_set_command(.MemoryStub, "svc", "acct", secret_bytes)?
+        false
+    } catch {
+        err => err.kind == .NotImplemented && !err.detail.contains("do-not-leak-me")
+    }
+    assert no_leak
+}
+
+test "SecretStoreLive bridges commands and reports backend" {
+    provide { std.sys.Process.Test, SecretStoreLive(.MacOsKeychain) } {
+        assert SecretStore.backend_kind() == .MacOsKeychain
+        SecretStore.set_secret("com.example.app", "alice", b"s3cr3t")?
+        let stored = SecretStore.get_secret("com.example.app", "alice")?
+        assert stored.len() <= MAX_SECRET_BYTES
+        assert SecretStore.has_secret("com.example.app", "alice")?
+        SecretStore.delete_secret("com.example.app", "alice")?
+        let bad = try {
+            SecretStore.set_secret("", "alice", b"x")?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert bad
+        let oversize = sec_test_make_secret(MAX_SECRET_BYTES + 1)
+        let too_big = try {
+            SecretStore.set_secret("svc", "alice", oversize.view_of())?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert too_big
+    }
+    provide { std.sys.Process.Test, SecretStoreLive(.MemoryStub) } {
+        assert SecretStore.backend_kind() == .MemoryStub
+        let no_os = try {
+            SecretStore.set_secret("svc", "alice", b"x")?
+            false
+        } catch {
+            err => err.kind == .NotImplemented
+        }
+        assert no_os
+    }
+    provide { std.sys.Process.Test, SecretStoreLive(.LinuxSecretService) } {
+        assert SecretStore.backend_kind() == .LinuxSecretService
+        SecretStore.delete_secret("svc", "alice")?
+    }
+}

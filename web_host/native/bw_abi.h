@@ -68,6 +68,74 @@ int32_t bw_window_respond_protocol(bw_handle win, uint64_t req_id, uint32_t stat
 uint32_t bw_window_poll_ipc(bw_handle win, uint64_t *out_call_id, uint8_t *origin_buf, uint64_t origin_cap, uint64_t *out_origin_len, uint8_t *body_buf, uint64_t body_cap, uint64_t *out_body_len);
 int32_t bw_window_respond_ipc(bw_handle win, uint64_t call_id, uint32_t ok, const uint8_t *body, uint64_t body_len);
 
+#define BW_FEAT_WINDOW_V2      1u
+#define BW_FEAT_DESKTOP_NATIVE 2u
+#define BW_FEAT_WAKE           4u
+#define BW_FEAT_FILE_DROP      8u
+#define BW_EVENT_CLOSE_REQUESTED 6u
+#define BW_EVENT_FILE_DROP       7u
+#define BW_EVENT_THEME_CHANGED   8u
+#define BW_EVENT_TRAY_CLICK      9u
+#define BW_THEME_SYSTEM 0u
+#define BW_THEME_LIGHT  1u
+#define BW_THEME_DARK   2u
+#define BW_DIALOG_INFO    0u
+#define BW_DIALOG_WARNING 1u
+#define BW_DIALOG_ERROR   2u
+
+typedef struct bw_rect {
+    int32_t x;
+    int32_t y;
+    uint32_t width;
+    uint32_t height;
+} bw_rect;
+
+typedef struct bw_monitor_info {
+    int32_t x;
+    int32_t y;
+    uint32_t width;
+    uint32_t height;
+    uint32_t scale_x100;
+    uint32_t is_primary;
+} bw_monitor_info;
+
+uint32_t bw_abi_features(void);
+int32_t bw_window_show(bw_handle win);
+int32_t bw_window_hide(bw_handle win);
+int32_t bw_window_focus(bw_handle win);
+int32_t bw_window_minimize(bw_handle win);
+int32_t bw_window_unminimize(bw_handle win);
+int32_t bw_window_maximize(bw_handle win);
+int32_t bw_window_unmaximize(bw_handle win);
+int32_t bw_window_set_fullscreen(bw_handle win, uint32_t enabled);
+int32_t bw_window_center(bw_handle win);
+int32_t bw_window_set_size(bw_handle win, uint32_t width, uint32_t height);
+int32_t bw_window_set_position(bw_handle win, int32_t x, int32_t y);
+int32_t bw_window_set_min_size(bw_handle win, uint32_t width, uint32_t height);
+int32_t bw_window_set_max_size(bw_handle win, uint32_t width, uint32_t height);
+int32_t bw_window_set_resizable(bw_handle win, uint32_t enabled);
+int32_t bw_window_set_decorations(bw_handle win, uint32_t enabled);
+int32_t bw_window_set_always_on_top(bw_handle win, uint32_t enabled);
+int32_t bw_window_set_skip_taskbar(bw_handle win, uint32_t enabled);
+int32_t bw_window_set_shadow(bw_handle win, uint32_t enabled);
+int32_t bw_window_set_theme(bw_handle win, uint32_t theme);
+int32_t bw_window_start_dragging(bw_handle win);
+int32_t bw_window_open_devtools(bw_handle win);
+int32_t bw_window_get_rect(bw_handle win, bw_rect *out);
+uint32_t bw_window_get_scale_x100(bw_handle win);
+uint32_t bw_window_get_theme(bw_handle win);
+uint32_t bw_window_monitor_count(bw_handle win);
+int32_t bw_window_get_monitor(bw_handle win, uint32_t index, bw_monitor_info *out);
+int32_t bw_window_set_close_intercept(bw_handle win, uint32_t enabled);
+int32_t bw_window_wake(bw_handle win);
+int32_t bw_dialog_open_file(bw_handle win, const uint8_t *title, uint64_t title_len, uint32_t multiple, uint32_t directory, uint8_t *out_buf, uint64_t out_cap, uint64_t *out_len);
+int32_t bw_dialog_save_file(bw_handle win, const uint8_t *title, uint64_t title_len, const uint8_t *default_name, uint64_t default_name_len, uint8_t *out_buf, uint64_t out_cap, uint64_t *out_len);
+int32_t bw_dialog_message(bw_handle win, const uint8_t *title, uint64_t title_len, const uint8_t *body, uint64_t body_len, uint32_t kind);
+int32_t bw_clipboard_read(uint8_t *out_buf, uint64_t out_cap, uint64_t *out_len);
+int32_t bw_clipboard_write(const uint8_t *text, uint64_t text_len);
+int32_t bw_notify_send(const uint8_t *title, uint64_t title_len, const uint8_t *body, uint64_t body_len);
+int32_t bw_tray_set(bw_handle win, const uint8_t *tooltip, uint64_t tooltip_len, const uint8_t *menu_json, uint64_t menu_json_len);
+
 #ifdef __cplusplus
 }
 #endif

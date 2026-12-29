@@ -1,0 +1,288 @@
+// Icon asset validation and platform icon set planning for macOS, Windows, and Linux.
+namespace cli
+
+pub const PNG_SIGNATURE_LEN: u64 = 8
+pub const PNG_MIN_BYTES: u64 = 33
+pub const ICON_MIN_DIMENSION: u32 = 16
+pub const ICON_MAX_DIMENSION: u32 = 8192
+
+@derive(Copy, Eq, Show)
+pub struct PngInfo {
+    pub width: u32
+    pub height: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum IconErrorKind {
+    TooShort
+    InvalidSignature
+    InvalidHeader
+    InvalidDimensions
+}
+
+@derive(Eq, Show)
+pub struct IconError {
+    pub kind: IconErrorKind
+    pub detail: str
+}
+
+@derive(Eq, Show)
+pub struct IconTarget {
+    pub platform: str
+    pub size: u32
+    pub scale: u8
+    pub filename: str
+}
+
+@derive(Eq, Show)
+pub struct IconSetPlan {
+    pub source: str
+    pub targets: Vec<IconTarget>
+}
+
+@derive(Eq, Show)
+pub struct IconCommand {
+    pub tool: str
+    pub argv: Vec<str>
+}
+
+priv fn icon_err(kind: IconErrorKind, detail: str) -> IconError {
+    IconError { kind: kind, detail: detail.clone() }
+}
+
+priv fn icon_u32_be(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24)
+        | (bytes[at + 1].to_u32() << 16)
+        | (bytes[at + 2].to_u32() << 8)
+        | bytes[at + 3].to_u32()
+}
+
+priv fn read_png_dimensions(bytes: [u8]) -> PngInfo fails { IconError } {
+    let n = bytes.len()
+    if n < PNG_SIGNATURE_LEN {
+        fail icon_err(.TooShort, "icon data is shorter than the PNG signature")
+    }
+    let signature: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+    let i: u64 = 0
+    while i < PNG_SIGNATURE_LEN {
+        if bytes[i] != signature[i] {
+            fail icon_err(.InvalidSignature, "icon data does not start with the PNG signature")
+        }
+        i += 1
+    }
+    if n < PNG_MIN_BYTES {
+        fail icon_err(.TooShort, "PNG data is too short to contain an IHDR chunk")
+    }
+    if bytes[8] != 0 || bytes[9] != 0 || bytes[10] != 0 || bytes[11] != 13 {
+        fail icon_err(.InvalidHeader, "PNG IHDR chunk length must be 13 bytes")
+    }
+    if bytes[12] != 73 || bytes[13] != 72 || bytes[14] != 68 || bytes[15] != 82 {
+        fail icon_err(.InvalidHeader, "PNG first chunk must be IHDR")
+    }
+    let width = icon_u32_be(bytes, 16)
+    let height = icon_u32_be(bytes, 20)
+    if width < ICON_MIN_DIMENSION || height < ICON_MIN_DIMENSION {
+        fail icon_err(.InvalidDimensions, "icon dimensions must be at least 16 pixels")
+    }
+    if width > ICON_MAX_DIMENSION || height > ICON_MAX_DIMENSION {
+        fail icon_err(.InvalidDimensions, "icon dimensions must be at most 8192 pixels")
+    }
+    PngInfo { width: width, height: height }
+}
+
+priv fn icon_png_valid(bytes: [u8]) -> bool {
+    match try read_png_dimensions(bytes) {
+        .Ok(info) => info.width >= ICON_MIN_DIMENSION && info.height >= ICON_MIN_DIMENSION,
+        .Err(_) => false,
+    }
+}
+
+priv fn icon_push_target(
+    mut targets: Vec<IconTarget>,
+    platform: str,
+    size: u32,
+    scale: u8,
+    filename: str,
+) {
+    targets.push(IconTarget {
+        platform: platform.clone()
+        size: size
+        scale: scale
+        filename: filename.clone()
+    })
+}
+
+priv fn icon_macos_targets(mut targets: Vec<IconTarget>) {
+    icon_push_target(mut targets, "macos", 16, 1, "icon_16x16.png")
+    icon_push_target(mut targets, "macos", 32, 2, "icon_16x16@2x.png")
+    icon_push_target(mut targets, "macos", 32, 1, "icon_32x32.png")
+    icon_push_target(mut targets, "macos", 64, 2, "icon_32x32@2x.png")
+    icon_push_target(mut targets, "macos", 128, 1, "icon_128x128.png")
+    icon_push_target(mut targets, "macos", 256, 2, "icon_128x128@2x.png")
+    icon_push_target(mut targets, "macos", 256, 1, "icon_256x256.png")
+    icon_push_target(mut targets, "macos", 512, 2, "icon_256x256@2x.png")
+    icon_push_target(mut targets, "macos", 512, 1, "icon_512x512.png")
+    icon_push_target(mut targets, "macos", 1024, 2, "icon_512x512@2x.png")
+}
+
+priv fn icon_windows_targets(mut targets: Vec<IconTarget>) {
+    let sizes: [u32; 6] = [16, 32, 48, 64, 128, 256]
+    for size in sizes {
+        let name = "icon-"
+        name.push_u64(size.to_u64())
+        name.push(".png")
+        icon_push_target(mut targets, "windows", size, 1, name)
+    }
+}
+
+priv fn icon_linux_targets(mut targets: Vec<IconTarget>) {
+    let sizes: [u32; 7] = [16, 32, 48, 64, 128, 256, 512]
+    for size in sizes {
+        let name = "icon-"
+        name.push_u64(size.to_u64())
+        name.push(".png")
+        icon_push_target(mut targets, "linux", size, 1, name)
+    }
+}
+
+priv fn icon_macos_plan(source: str) -> IconSetPlan {
+    let targets: Vec<IconTarget> = Vec.new()
+    icon_macos_targets(mut targets)
+    IconSetPlan { source: source.clone(), targets: targets }
+}
+
+priv fn icon_windows_plan(source: str) -> IconSetPlan {
+    let targets: Vec<IconTarget> = Vec.new()
+    icon_windows_targets(mut targets)
+    IconSetPlan { source: source.clone(), targets: targets }
+}
+
+priv fn icon_linux_plan(source: str) -> IconSetPlan {
+    let targets: Vec<IconTarget> = Vec.new()
+    icon_linux_targets(mut targets)
+    IconSetPlan { source: source.clone(), targets: targets }
+}
+
+priv fn icon_full_plan(source: str) -> IconSetPlan {
+    let targets: Vec<IconTarget> = Vec.new()
+    icon_macos_targets(mut targets)
+    icon_windows_targets(mut targets)
+    icon_linux_targets(mut targets)
+    IconSetPlan { source: source.clone(), targets: targets }
+}
+
+priv fn icon_render_plan(plan: IconSetPlan) -> str {
+    let out = "source=${plan.source}\n"
+    let i: u64 = 0
+    while i < plan.targets.len() {
+        out.push("${plan.targets[i].platform}\t${plan.targets[i].size}\t${plan.targets[i].scale}\t${plan.targets[i].filename}\n")
+        i += 1
+    }
+    out
+}
+
+priv fn icon_sips_argv(source: str, size: u32, dest: str) -> Vec<str> {
+    let dimension = ""
+    dimension.push_u64(size.to_u64())
+    let argv: Vec<str> = Vec.new()
+    argv.push("sips")
+    argv.push("-z")
+    argv.push(dimension.clone())
+    argv.push(dimension.clone())
+    argv.push(source.clone())
+    argv.push("--out")
+    argv.push(dest.clone())
+    argv
+}
+
+priv fn icon_iconutil_argv(iconset_dir: str, out_icns: str) -> Vec<str> {
+    let argv: Vec<str> = Vec.new()
+    argv.push("iconutil")
+    argv.push("-c")
+    argv.push("icns")
+    argv.push(iconset_dir.clone())
+    argv.push("-o")
+    argv.push(out_icns.clone())
+    argv
+}
+
+priv fn icon_macos_commands(
+    plan: IconSetPlan,
+    iconset_dir: str,
+    out_icns: str,
+    tools_present: bool,
+) -> Vec<IconCommand> {
+    let commands: Vec<IconCommand> = Vec.new()
+    if !tools_present {
+        return commands
+    }
+    let i: u64 = 0
+    while i < plan.targets.len() {
+        let platform = plan.targets[i].platform.clone()
+        if platform == "macos" {
+            let filename = plan.targets[i].filename.clone()
+            let dest = std.path.join(iconset_dir, filename)
+            let argv = icon_sips_argv(plan.source, plan.targets[i].size, dest)
+            commands.push(IconCommand { tool: "sips", argv: argv })
+        }
+        i += 1
+    }
+    let util_argv = icon_iconutil_argv(iconset_dir, out_icns)
+    commands.push(IconCommand { tool: "iconutil", argv: util_argv })
+    commands
+}
+
+priv fn icon_tool_dirs() -> Vec<str> {
+    let dirs: Vec<str> = Vec.new()
+    dirs.push("/usr/bin")
+    dirs.push("/bin")
+    dirs.push("/usr/local/bin")
+    dirs
+}
+
+priv fn icon_tool_name_valid(tool: str) -> bool {
+    let n = tool.len()
+    if n == 0 || n > 32 {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = tool.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn icon_find_tool(tool: str) -> Option<str> needs { std.sys.Fs } {
+    if !icon_tool_name_valid(tool) {
+        return .None
+    }
+    let dirs = icon_tool_dirs()
+    let i: u64 = 0
+    while i < dirs.len() {
+        let candidate = std.path.join(dirs[i], tool)
+        let found = match try std.sys.Fs.exists(candidate) {
+            .Ok(value) => value
+            .Err(_) => false
+        }
+        if found {
+            return .Some(candidate)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn icon_tools_available() -> bool needs { std.sys.Fs } {
+    let sips = icon_find_tool("sips")
+    if sips is .Some(_) {
+        let iconutil = icon_find_tool("iconutil")
+        if iconutil is .Some(_) {
+            return true
+        }
+    }
+    false
+}

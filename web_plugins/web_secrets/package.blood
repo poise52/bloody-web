@@ -1,0 +1,10 @@
+// OS keychain secret store plugin manifest with Process capability for argv bridge.
+Package {
+    name: "web_secrets"
+    version: "0.1.0"
+    caps: [.Process]
+    test_caps: []
+    deps: [
+        Dep { name: "web_core" }
+    ]
+}

@@ -1,0 +1,122 @@
+// System diagnostic report model and Tauri-style `bloody-web info` output renderer.
+namespace cli
+
+@derive(Eq, Show)
+pub struct SystemInfoReport {
+    pub os: str
+    pub arch: str
+    pub blood_ver: str
+    pub config_valid: bool
+    pub workspace_packages: Vec<str>
+}
+
+priv fn info_sanitize_token(value: str, fallback: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        if b >= 33 && b <= 126 && b != '"' && b != '\\' {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    if out.len() == 0 {
+        return fallback.clone()
+    }
+    out
+}
+
+priv fn info_sanitize_package(name: str) -> str {
+    let n = name.len()
+    if n == 0 || n > 128 {
+        return ""
+    }
+    let first = name.byte(0)
+    if first == '/' || first == '\\' || first == '~' {
+        return ""
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < n {
+        let b = name.byte(i)
+        if b < 33 || b >= 127 {
+            return ""
+        }
+        let allowed = std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == '.' || b == '/'
+        if !allowed {
+            return ""
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    let segments = out.split("/")
+    for segment in segments {
+        if segment == "" || segment == "." || segment == ".." {
+            return ""
+        }
+    }
+    out
+}
+
+priv fn info_build_report(
+    os: str,
+    arch: str,
+    blood_ver: str,
+    config_valid: bool,
+    workspace_packages: Vec<str>,
+) -> SystemInfoReport {
+    let packages: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < workspace_packages.len() {
+        let safe = info_sanitize_package(workspace_packages[i])
+        if safe.len() > 0 {
+            packages.push(safe)
+        }
+        i += 1
+    }
+    packages.sort_by { a, b => a.cmp(b) }
+    SystemInfoReport {
+        os: info_sanitize_token(os, "unknown")
+        arch: info_sanitize_token(arch, "unknown")
+        blood_ver: info_sanitize_token(blood_ver, "unknown")
+        config_valid: config_valid
+        workspace_packages: packages
+    }
+}
+
+priv fn info_render(report: SystemInfoReport) -> str {
+    let out = "bloody-web info\n"
+    out.push("\n")
+    out.push("[ok] Environment\n")
+    out.push("    os: ${info_sanitize_token(report.os, "unknown")}\n")
+    out.push("    arch: ${info_sanitize_token(report.arch, "unknown")}\n")
+    out.push("    blood: ${info_sanitize_token(report.blood_ver, "unknown")}\n")
+    out.push("    config: ")
+    if report.config_valid {
+        out.push("valid\n")
+    } else {
+        out.push("invalid\n")
+    }
+    out.push("[ok] Workspace\n")
+    out.push("    packages: ${report.workspace_packages.len()}\n")
+    let i: u64 = 0
+    while i < report.workspace_packages.len() {
+        let safe = info_sanitize_package(report.workspace_packages[i])
+        if safe.len() > 0 {
+            out.push("    - ${safe}\n")
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn render_info_report(
+    os: str,
+    arch: str,
+    blood_ver: str,
+    config_valid: bool,
+    workspace_packages: Vec<str>,
+) -> str {
+    let report = info_build_report(os, arch, blood_ver, config_valid, workspace_packages)
+    info_render(report)
+}

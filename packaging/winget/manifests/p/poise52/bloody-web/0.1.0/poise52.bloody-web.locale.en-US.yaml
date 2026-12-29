@@ -1,0 +1,25 @@
+PackageIdentifier: poise52.bloody-web
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: poise52
+PublisherUrl: https://github.com/poise52
+PublisherSupportUrl: https://github.com/poise52/bloody-web/issues
+PackageName: bloody-web
+PackageUrl: https://github.com/poise52/bloody-web
+License: MIT
+LicenseUrl: https://github.com/poise52/bloody-web/blob/main/LICENSE
+ShortDescription: Cross-platform desktop webview runtime written in Blood.
+Description: |-
+  bloody-web is a cross-platform desktop webview runtime written in Blood 0.0.26.
+  Frontends use any standard web stack rendered by the OS system WebView while
+  the backend runs compiled Blood code with compile-time capability gates.
+Moniker: bloody-web
+Tags:
+  - blood
+  - webview
+  - desktop
+  - runtime
+  - cli
+ReleaseNotesUrl: https://github.com/poise52/bloody-web/releases/tag/v0.1.0
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0

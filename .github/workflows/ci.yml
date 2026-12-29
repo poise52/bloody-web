@@ -84,14 +84,217 @@ jobs:
           blood lint
           BLOOD_NO_VERDICT_CACHE=1 blood test
 
+  js:
+    name: js/ts packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22.18.0"
 
-      - name: Typecheck and test SDK
-        working-directory: sdk
+      - name: Install JS/TS package dependencies
+        shell: bash
         run: |
-          npm install --no-audit --no-fund
-          npm run typecheck
-          npm test
+          set -euo pipefail
+          for dir in sdk packages/cli packages/create-bloody-web; do
+            (cd "${dir}" && npm install --no-audit --no-fund)
+          done
+
+      - name: Typecheck JS/TS packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          for dir in sdk packages/cli packages/create-bloody-web; do
+            (cd "${dir}" && npm run typecheck --if-present)
+          done
+
+      - name: Run node --test on sdk, packages/cli, and packages/create-bloody-web
+        shell: bash
+        run: |
+          set -euo pipefail
+          for dir in sdk packages/cli packages/create-bloody-web; do
+            echo "::group::node --test ${dir}"
+            (cd "${dir}" && node --test)
+            echo "::endgroup::"
+          done
+
+      - name: Validate npm package tarballs with npm pack --dry-run
+        shell: bash
+        run: |
+          set -euo pipefail
+          for dir in sdk packages/cli packages/create-bloody-web; do
+            echo "::group::npm pack --dry-run ${dir}"
+            (cd "${dir}" && npm pack --dry-run)
+            echo "::endgroup::"
+          done
+
+      - name: Validate JSON across all 5 templates and schema
+        shell: bash
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const templatesDir = 'templates';
+          const templates = fs
+            .readdirSync(templatesDir, { withFileTypes: true })
+            .filter((entry) => entry.isDirectory())
+            .map((entry) => entry.name)
+            .sort();
+
+          if (templates.length !== 5) {
+            throw new Error(`expected 5 templates, found ${templates.length}: ${templates.join(', ')}`);
+          }
+
+          const jsonFiles = [];
+          const walk = (dir) => {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              if (entry.name === 'node_modules' || entry.name === 'dist') {
+                continue;
+              }
+              const fullPath = path.join(dir, entry.name);
+              if (entry.isDirectory()) {
+                walk(fullPath);
+              } else if (entry.name.endsWith('.json')) {
+                jsonFiles.push(fullPath);
+              }
+            }
+          };
+          walk(templatesDir);
+
+          const schemaPath = 'schema/bloody-web.schema.json';
+          if (!fs.existsSync(schemaPath)) {
+            throw new Error(`missing schema file: ${schemaPath}`);
+          }
+          jsonFiles.push(schemaPath);
+
+          for (const file of jsonFiles) {
+            try {
+              JSON.parse(fs.readFileSync(file, 'utf8'));
+            } catch (error) {
+              throw new Error(`invalid JSON in ${file}: ${error.message}`);
+            }
+          }
+
+          for (const template of templates) {
+            const manifestPath = path.join(templatesDir, template, 'package.json');
+            if (!fs.existsSync(manifestPath)) {
+              throw new Error(`missing template manifest: ${manifestPath}`);
+            }
+            const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+            if (manifest.private !== true) {
+              throw new Error(`template ${template} package.json must be private`);
+            }
+          }
+
+          const schema = JSON.parse(fs.readFileSync(schemaPath, 'utf8'));
+          if (typeof schema !== 'object' || schema === null || Array.isArray(schema)) {
+            throw new Error('schema/bloody-web.schema.json must contain a JSON object');
+          }
+
+          console.log(`validated ${jsonFiles.length} JSON files across ${templates.length} templates and schema`);
+          NODE
+
+  package-managers:
+    name: package manager (${{ matrix.pm }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        pm: [npm, pnpm, bun]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22.18.0"
+
+      - name: Install ${{ matrix.pm }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ matrix.pm }}" in
+            npm) ;;
+            pnpm) npm install --global pnpm@10 ;;
+            bun) npm install --global bun@1 ;;
+          esac
+          "${{ matrix.pm }}" --version
+
+      - name: Validate package manifests with ${{ matrix.pm }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          script="${RUNNER_TEMP}/check-pm-manifests.mjs"
+          cat > "${script}" <<'NODE'
+          import fs from 'node:fs';
+          import path from 'node:path';
+
+          const root = process.cwd();
+          const readJson = (relativePath) =>
+            JSON.parse(fs.readFileSync(path.join(root, relativePath), 'utf8'));
+
+          const packageDirs = ['sdk', 'packages/cli', 'packages/create-bloody-web'];
+          for (const dir of packageDirs) {
+            const pkg = readJson(path.join(dir, 'package.json'));
+            for (const field of ['name', 'version', 'license']) {
+              if (typeof pkg[field] !== 'string' || pkg[field].length === 0) {
+                throw new Error(`${dir}/package.json is missing ${field}`);
+              }
+            }
+            if (!pkg.engines || typeof pkg.engines.node !== 'string') {
+              throw new Error(`${dir}/package.json is missing engines.node`);
+            }
+            if (pkg.scripts !== undefined && typeof pkg.scripts !== 'object') {
+              throw new Error(`${dir}/package.json scripts must be an object`);
+            }
+          }
+
+          const templateNames = fs
+            .readdirSync(path.join(root, 'templates'), { withFileTypes: true })
+            .filter((entry) => entry.isDirectory())
+            .map((entry) => entry.name)
+            .sort();
+          if (templateNames.length !== 5) {
+            throw new Error(`expected 5 templates, found ${templateNames.length}`);
+          }
+
+          for (const name of templateNames) {
+            const manifest = readJson(path.join('templates', name, 'package.json'));
+            if (manifest.private !== true) {
+              throw new Error(`template ${name} must be private`);
+            }
+            for (const script of ['dev', 'build']) {
+              if (typeof manifest.scripts?.[script] !== 'string') {
+                throw new Error(`template ${name} is missing the ${script} script`);
+              }
+            }
+            for (const [dep, range] of Object.entries(manifest.dependencies ?? {})) {
+              if (typeof range !== 'string' || range.trim().length === 0) {
+                throw new Error(`template ${name} has an invalid dependency range for ${dep}`);
+              }
+            }
+            if (manifest.packageManager !== undefined && !/^(npm|pnpm|bun)@/.test(manifest.packageManager)) {
+              throw new Error(`template ${name} packageManager must be npm, pnpm, or bun`);
+            }
+          }
+
+          console.log(`manifest checks passed for npm, pnpm, and bun (${packageDirs.length} packages, ${templateNames.length} templates)`);
+          NODE
+          case "${{ matrix.pm }}" in
+            npm) npm exec -- node "${script}" ;;
+            pnpm) pnpm exec node "${script}" ;;
+            bun) bun "${script}" ;;
+          esac

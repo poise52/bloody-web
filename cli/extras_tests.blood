@@ -1,0 +1,506 @@
+// Headless tests for CLI icon, info, signer, and shell completions modules.
+namespace cli
+
+priv fn extras_hex(ch: str, count: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < count {
+        out.push(ch)
+        i += 1
+    }
+    out
+}
+
+priv fn extras_png_bytes_custom(
+    sig0: u8,
+    ihdr_len: u32,
+    chunk_tag: [u8; 4],
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.new()
+    bytes.push_byte(sig0)
+    bytes.push_byte(80)
+    bytes.push_byte(78)
+    bytes.push_byte(71)
+    bytes.push_byte(13)
+    bytes.push_byte(10)
+    bytes.push_byte(26)
+    bytes.push_byte(10)
+    bytes.push_u32_be(ihdr_len)
+    let t: u64 = 0
+    while t < 4 {
+        bytes.push_byte(chunk_tag[t])
+        t += 1
+    }
+    bytes.push_u32_be(width)
+    bytes.push_u32_be(height)
+    bytes.push_byte(8)
+    bytes.push_byte(6)
+    bytes.push_byte(0)
+    bytes.push_byte(0)
+    bytes.push_byte(0)
+    bytes.push_u32_be(0)
+    bytes
+}
+
+priv fn extras_png_bytes(width: u32, height: u32) -> Vec<u8> {
+    extras_png_bytes_custom(137, 13, [73, 72, 68, 82], width, height)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn extras_png_zero_alloc_probe() -> bool {
+    let bytes: [u8; 33] = [
+        137, 80, 78, 71, 13, 10, 26, 10,
+        0, 0, 0, 13,
+        73, 72, 68, 82,
+        0, 0, 0, 16,
+        0, 0, 0, 16,
+        8, 6, 0, 0, 0,
+        0, 0, 0, 0,
+    ]
+    match try read_png_dimensions(bytes) {
+        .Ok(info) => info.width == 16 && info.height == 16,
+        .Err(_) => false,
+    }
+}
+
+priv fn extras_png_rejects_bytes(bytes: [u8], expected: IconErrorKind) -> bool {
+    try {
+        let _ = read_png_dimensions(bytes)?
+        false
+    } catch {
+        err => err.kind == expected
+    }
+}
+
+priv fn extras_png_rejects_dimensions(width: u32, height: u32, expected: IconErrorKind) -> bool {
+    let bytes = extras_png_bytes(width, height)
+    extras_png_rejects_bytes(bytes.view_of(), expected)
+}
+
+test "png reader validates signature IHDR and dimension bounds" {
+    assert extras_png_zero_alloc_probe()
+    let bytes = extras_png_bytes(1024, 512)
+    let info = read_png_dimensions(bytes.view_of())?
+    assert info.width == 1024
+    assert info.height == 512
+    assert icon_png_valid(bytes.view_of())
+    let max_bytes = extras_png_bytes(8192, 8192)
+    let max_info = read_png_dimensions(max_bytes.view_of())?
+    assert max_info == PngInfo { width: 8192, height: 8192 }
+    let min_bytes = extras_png_bytes(16, 16)
+    let min_info = read_png_dimensions(min_bytes.view_of())?
+    assert min_info == PngInfo { width: 16, height: 16 }
+    assert extras_png_rejects_dimensions(15, 16, .InvalidDimensions)
+    assert extras_png_rejects_dimensions(16, 15, .InvalidDimensions)
+    assert extras_png_rejects_dimensions(8193, 16, .InvalidDimensions)
+    assert extras_png_rejects_dimensions(16, 8193, .InvalidDimensions)
+    assert extras_png_rejects_dimensions(0, 16, .InvalidDimensions)
+    let bad_sig = extras_png_bytes_custom(0, 13, [73, 72, 68, 82], 16, 16)
+    assert extras_png_rejects_bytes(bad_sig.view_of(), .InvalidSignature)
+    assert !icon_png_valid(bad_sig.view_of())
+    let bad_len = extras_png_bytes_custom(137, 12, [73, 72, 68, 82], 16, 16)
+    assert extras_png_rejects_bytes(bad_len.view_of(), .InvalidHeader)
+    let bad_tag = extras_png_bytes_custom(137, 13, [0, 0, 0, 0], 16, 16)
+    assert extras_png_rejects_bytes(bad_tag.view_of(), .InvalidHeader)
+    let short: Vec<u8> = Vec.new()
+    short.push_byte(137)
+    short.push_byte(80)
+    short.push_byte(78)
+    assert extras_png_rejects_bytes(short.view_of(), .TooShort)
+}
+
+test "png reader rejects truncated payloads after a valid signature" {
+    let sig: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+    let bytes: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < 8 {
+        bytes.push_byte(sig[i])
+        i += 1
+    }
+    assert extras_png_rejects_bytes(bytes.view_of(), .TooShort)
+}
+
+test "icon plans cover macOS Windows and Linux target sizes" {
+    let mac = icon_macos_plan("icon.png")
+    assert mac.source == "icon.png"
+    assert mac.targets.len() == 10
+    assert mac.targets[0].platform == "macos"
+    assert mac.targets[0].size == 16
+    assert mac.targets[0].scale == 1
+    assert mac.targets[0].filename == "icon_16x16.png"
+    assert mac.targets[1].size == 32
+    assert mac.targets[1].scale == 2
+    assert mac.targets[1].filename == "icon_16x16@2x.png"
+    assert mac.targets[9].size == 1024
+    assert mac.targets[9].scale == 2
+    assert mac.targets[9].filename == "icon_512x512@2x.png"
+    let win = icon_windows_plan("icon.png")
+    assert win.targets.len() == 6
+    assert win.targets[0].platform == "windows"
+    assert win.targets[0].size == 16
+    assert win.targets[5].size == 256
+    assert win.targets[5].filename == "icon-256.png"
+    let linux = icon_linux_plan("icon.png")
+    assert linux.targets.len() == 7
+    assert linux.targets[0].platform == "linux"
+    assert linux.targets[0].size == 16
+    assert linux.targets[6].size == 512
+    assert linux.targets[6].filename == "icon-512.png"
+    let full = icon_full_plan("icon.png")
+    assert full.targets.len() == 23
+    let has_mac = false
+    let has_win = false
+    let has_linux = false
+    let j: u64 = 0
+    while j < full.targets.len() {
+        let platform = full.targets[j].platform.clone()
+        if platform == "macos" {
+            has_mac = true
+        } else if platform == "windows" {
+            has_win = true
+        } else if platform == "linux" {
+            has_linux = true
+        }
+        j += 1
+    }
+    assert has_mac && has_win && has_linux
+    let rendered = icon_render_plan(mac)
+    assert rendered.starts_with("source=icon.png\n")
+    assert rendered.contains("macos\t16\t1\ticon_16x16.png\n")
+    assert rendered.contains("macos\t1024\t2\ticon_512x512@2x.png\n")
+}
+
+test "icon commands build sips and iconutil argv when tools present" {
+    let sips = icon_sips_argv("icon.png", 64, "out/icon-64.png")
+    assert sips.len() == 7
+    assert sips[0] == "sips"
+    assert sips[1] == "-z"
+    assert sips[2] == "64"
+    assert sips[3] == "64"
+    assert sips[4] == "icon.png"
+    assert sips[5] == "--out"
+    assert sips[6] == "out/icon-64.png"
+    let icns = icon_iconutil_argv("App.iconset", "App.icns")
+    assert icns.len() == 6
+    assert icns[0] == "iconutil"
+    assert icns[1] == "-c"
+    assert icns[2] == "icns"
+    assert icns[3] == "App.iconset"
+    assert icns[4] == "-o"
+    assert icns[5] == "App.icns"
+    let mac = icon_macos_plan("icon.png")
+    let commands = icon_macos_commands(mac, "App.iconset", "App.icns", true)
+    assert commands.len() == 11
+    assert commands[0].tool == "sips"
+    assert commands[0].argv[0] == "sips"
+    assert commands[0].argv[6] == "App.iconset/icon_16x16.png"
+    assert commands[10].tool == "iconutil"
+    assert commands[10].argv[3] == "App.iconset"
+    assert commands[10].argv[5] == "App.icns"
+    let withheld = icon_macos_commands(mac, "App.iconset", "App.icns", false)
+    assert withheld.len() == 0
+    let dirs = icon_tool_dirs()
+    assert dirs.len() == 3
+    assert dirs[0] == "/usr/bin"
+    assert dirs[1] == "/bin"
+    assert dirs[2] == "/usr/local/bin"
+    provide { std.sys.MemFs } {
+        assert icon_find_tool("../sips") is .None
+        assert icon_find_tool("sips") is .None
+    }
+}
+
+test "info report renders environment and sanitized workspace packages" {
+    let rendered = render_info_report("macos", "aarch64", "0.0.26", true, ["web_core", "web_plugins/web_fs", "cli"])
+    assert rendered.starts_with("bloody-web info\n")
+    assert rendered.contains("    os: macos\n")
+    assert rendered.contains("    arch: aarch64\n")
+    assert rendered.contains("    blood: 0.0.26\n")
+    assert rendered.contains("    config: valid\n")
+    assert rendered.contains("    packages: 3\n")
+    assert rendered.contains("    - cli\n")
+    assert rendered.contains("    - web_core\n")
+    assert rendered.contains("    - web_plugins/web_fs\n")
+    let filtered = render_info_report("linux", "x86_64", "0.0.26", false, ["../escape", "/abs/path", "ok", "", "~root", "bad name"])
+    assert filtered.contains("    config: invalid\n")
+    assert filtered.contains("    packages: 1\n")
+    assert filtered.contains("    - ok\n")
+    assert !filtered.contains("../escape")
+    assert !filtered.contains("/abs/path")
+    assert !filtered.contains("bad name")
+    let report = info_build_report("windows", "amd64", "0.0.27", true, ["b", "a"])
+    assert report.os == "windows"
+    assert report.arch == "amd64"
+    assert report.blood_ver == "0.0.27"
+    assert report.config_valid
+    assert report.workspace_packages.len() == 2
+    assert report.workspace_packages[0] == "a"
+    assert report.workspace_packages[1] == "b"
+    let injected = render_info_report("macos\n[evil]", "arm64", "", true, ["cli"])
+    assert injected.contains("    os: macos[evil]\n")
+    assert injected.contains("    blood: unknown\n")
+}
+
+test "signer validates keypair formats key ids and file paths" {
+    let public_hex = extras_hex("a", 64)
+    let secret_hex = extras_hex("b", 128)
+    assert sign_public_key_valid(public_hex)
+    assert sign_public_key_valid(extras_hex("A", 64))
+    assert !sign_public_key_valid(extras_hex("a", 63))
+    assert !sign_public_key_valid(extras_hex("a", 65))
+    assert !sign_public_key_valid(extras_hex("g", 64))
+    assert !sign_public_key_valid("")
+    assert sign_secret_key_valid(secret_hex)
+    assert sign_secret_key_valid(extras_hex("F", 128))
+    assert !sign_secret_key_valid(extras_hex("b", 127))
+    assert !sign_secret_key_valid(extras_hex("b", 129))
+    assert !sign_secret_key_valid(extras_hex("z", 128))
+    assert sign_keypair_valid(public_hex, secret_hex)
+    assert !sign_keypair_valid(public_hex, extras_hex("b", 64))
+    assert !sign_keypair_valid(extras_hex("a", 32), secret_hex)
+    let valid = SignerConfig {
+        public_key_hex: public_hex.clone()
+        secret_key_hex: secret_hex.clone()
+        pub_key_id: public_hex.clone()
+    }
+    assert sign_config_valid(valid)
+    let bad_key = SignerConfig {
+        public_key_hex: "short"
+        secret_key_hex: secret_hex.clone()
+        pub_key_id: public_hex.clone()
+    }
+    assert !sign_config_valid(bad_key)
+    let bad_secret = SignerConfig {
+        public_key_hex: public_hex.clone()
+        secret_key_hex: "short"
+        pub_key_id: public_hex.clone()
+    }
+    assert !sign_config_valid(bad_secret)
+    let empty_id = SignerConfig {
+        public_key_hex: public_hex.clone()
+        secret_key_hex: secret_hex.clone()
+        pub_key_id: ""
+    }
+    assert !sign_config_valid(empty_id)
+    let long_id = SignerConfig {
+        public_key_hex: public_hex.clone()
+        secret_key_hex: secret_hex.clone()
+        pub_key_id: extras_hex("k", 129)
+    }
+    assert !sign_config_valid(long_id)
+    assert sign_path_is_safe("artifacts/app.bin")
+    assert sign_path_is_safe("releases/v1.0/app.tar.gz")
+    assert !sign_path_is_safe("")
+    assert !sign_path_is_safe("../escape")
+    assert !sign_path_is_safe("a/../b")
+    assert !sign_path_is_safe("~/.ssh/id_ed25519")
+    assert !sign_path_is_safe("a\\b")
+    assert !sign_path_is_safe("a\nb")
+}
+
+test "signer hashing matches sha256 and fnv1a vectors" {
+    assert sign_hash_bytes_sha256_hex(std.bytes.of_str("abc").view_of()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sign_hash_bytes_sha256_hex(std.bytes.of_str("").view_of()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sign_fnv1a64_hex(std.bytes.of_str("").view_of()) == "cbf29ce484222325"
+    assert sign_fnv1a64_hex(std.bytes.of_str("hello").view_of()) == "a430d84680aabd0b"
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("artifacts")?
+        std.sys.Fs.write("artifacts/app.bin", std.bytes.of_str("abc"))?
+        let digest = sign_hash_file_sha256_hex("artifacts/app.bin")?
+        assert digest == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        let unsafe_rejected = try {
+            let _ = sign_hash_file_sha256_hex("../escape")?
+            false
+        } catch {
+            err => err.kind == .UnsafePath
+        }
+        assert unsafe_rejected
+        let missing_rejected = try {
+            let _ = sign_hash_file_sha256_hex("artifacts/missing.bin")?
+            false
+        } catch {
+            err => err.kind == .IoFailed
+        }
+        assert missing_rejected
+    }
+}
+
+priv fn extras_manifest_fields(
+    version: str,
+    url: str,
+    sha256_hex: str,
+    signature_hex: str,
+    pub_key_id: str,
+) -> UpdateManifestFields {
+    UpdateManifestFields {
+        version: version.clone()
+        url: url.clone()
+        sha256_hex: sha256_hex.clone()
+        signature_hex: signature_hex.clone()
+        pub_key_id: pub_key_id.clone()
+    }
+}
+
+priv fn extras_valid_fields() -> UpdateManifestFields {
+    extras_manifest_fields(
+        "2.4.0",
+        "https://releases.example.com/bloody-web/v2.4.0.tar.gz",
+        extras_hex("a", 64),
+        extras_hex("b", 128),
+        extras_hex("c", 64),
+    )
+}
+
+priv fn extras_manifest_rejects(fields: UpdateManifestFields, expected: SignerErrorKind) -> bool {
+    try {
+        let _ = build_update_manifest_json(fields)?
+        false
+    } catch {
+        err => err.kind == expected
+    }
+}
+
+test "manifest json builder matches updater format and parser" {
+    let url = "https://releases.example.com/bloody-web/v2.4.0.tar.gz"
+    let sha = extras_hex("a", 64)
+    let sig = extras_hex("b", 128)
+    let key = extras_hex("c", 64)
+    let fields = extras_manifest_fields("2.4.0", url, sha, sig, key)
+    let json = build_update_manifest_json(fields)?
+    let expected = "{\"version\":\"2.4.0\",\"url\":\"${url}\",\"sha256_hex\":\"${sha}\",\"signature_hex\":\"${sig}\",\"pub_key_id\":\"${key}\"}"
+    assert json == expected
+    let parsed = parse_update_manifest(json)?
+    assert parsed.version == Semver { major: 2, minor: 4, patch: 0 }
+    assert parsed.url == url
+    assert parsed.sha256_hex == sha
+    assert parsed.signature_hex == sig
+    assert parsed.pub_key_id == key
+    let payload = sign_signing_payload("2.4.0", url, sha)
+    assert payload == "bloody-web-update-v1\n2.4.0\n${url}\n${sha}"
+}
+
+test "manifest json builder rejects malformed fields" {
+    let bad_version = extras_valid_fields()
+    bad_version.version = "2.4"
+    assert extras_manifest_rejects(bad_version, .InvalidVersion)
+    let leading_zero = extras_valid_fields()
+    leading_zero.version = "02.4.0"
+    assert extras_manifest_rejects(leading_zero, .InvalidVersion)
+    let insecure = extras_valid_fields()
+    insecure.url = "http://releases.example.com/app.tar.gz"
+    assert extras_manifest_rejects(insecure, .InvalidUrl)
+    let empty_host = extras_valid_fields()
+    empty_host.url = "https:///app.tar.gz"
+    assert extras_manifest_rejects(empty_host, .InvalidUrl)
+    let userinfo = extras_valid_fields()
+    userinfo.url = "https://user@releases.example.com/app.tar.gz"
+    assert extras_manifest_rejects(userinfo, .InvalidUrl)
+    let spaced_url = extras_valid_fields()
+    spaced_url.url = "https://releases.example.com/app bad.tar.gz"
+    assert extras_manifest_rejects(spaced_url, .InvalidUrl)
+    let short_hash = extras_valid_fields()
+    short_hash.sha256_hex = extras_hex("a", 63)
+    assert extras_manifest_rejects(short_hash, .InvalidHash)
+    let non_hex_hash = extras_valid_fields()
+    non_hex_hash.sha256_hex = extras_hex("g", 64)
+    assert extras_manifest_rejects(non_hex_hash, .InvalidHash)
+    let short_sig = extras_valid_fields()
+    short_sig.signature_hex = extras_hex("b", 127)
+    assert extras_manifest_rejects(short_sig, .InvalidSignature)
+    let non_hex_sig = extras_valid_fields()
+    non_hex_sig.signature_hex = extras_hex("z", 128)
+    assert extras_manifest_rejects(non_hex_sig, .InvalidSignature)
+    let empty_id = extras_valid_fields()
+    empty_id.pub_key_id = ""
+    assert extras_manifest_rejects(empty_id, .InvalidKeyId)
+    let long_id = extras_valid_fields()
+    long_id.pub_key_id = extras_hex("k", 129)
+    assert extras_manifest_rejects(long_id, .InvalidKeyId)
+    let control_id = extras_valid_fields()
+    control_id.pub_key_id = "bad\nid"
+    assert extras_manifest_rejects(control_id, .InvalidKeyId)
+}
+
+test "manifest json builder escapes key id and round-trips through parser" {
+    let fields = extras_valid_fields()
+    fields.pub_key_id = "key\"id\\v1"
+    let json = build_update_manifest_json(fields)?
+    assert json.contains("key\\\"id\\\\v1")
+    let parsed = parse_update_manifest(json)?
+    assert parsed.pub_key_id == "key\"id\\v1"
+}
+
+test "signed manifest from signer module verifies through updater" {
+    provide { SignatureVerifierStub } {
+        let seed: [u8; 32] = [7; 32]
+        let public_key = std.crypto.ed25519_public(seed)
+        let key_id = std.enc.hex_32(public_key)
+        let sha = extras_hex("d", 64)
+        let url = "https://releases.example.com/bloody-web/v3.0.0.tar.gz"
+        let payload = sign_signing_payload("3.0.0", url, sha)
+        let payload_bytes = std.bytes.of_str(payload)
+        let signature = std.crypto.ed25519_sign_bytes(seed, payload_bytes.view_of())
+        let signature_hex = std.enc.hex_str(signature)
+        let fields = extras_manifest_fields("3.0.0", url, sha, signature_hex, key_id)
+        let json = build_update_manifest_json(fields)?
+        let accepted = evaluate_update("2.9.0", json, key_id)?
+        assert accepted.version == Semver { major: 3, minor: 0, patch: 0 }
+        assert accepted.url == url
+        assert accepted.sha256_hex == sha
+        assert accepted.pub_key_id == key_id
+    }
+}
+
+test "completions include every subcommand for all shells" {
+    let commands: [str; 9] = ["init", "dev", "build", "bundle", "codegen", "icon", "info", "signer", "completions"]
+    let shells: [ShellKind; 4] = [.Bash, .Zsh, .Fish, .PowerShell]
+    let s: u64 = 0
+    while s < shells.len() {
+        let script = generate_completions(shells[s])
+        assert script.len() > 100
+        assert script.contains("bloody-web")
+        assert script.contains("allow-remote")
+        let i: u64 = 0
+        while i < commands.len() {
+            let cmd = commands[i]
+            assert script.contains(cmd)
+            i += 1
+        }
+        s += 1
+    }
+    let bash = generate_completions(.Bash)
+    assert bash.starts_with("_bloody_web() {\n")
+    assert bash.contains("complete -F _bloody_web bloody-web\n")
+    assert bash.contains("compgen -W")
+    assert bash.contains("--opt")
+    assert bash.contains("--dir")
+    let zsh = generate_completions(.Zsh)
+    assert zsh.starts_with("#compdef bloody-web\n")
+    assert zsh.contains("_arguments")
+    assert zsh.contains("--lto")
+    let fish = generate_completions(.Fish)
+    assert fish.starts_with("complete -c bloody-web -f\n")
+    assert fish.contains("__fish_use_subcommand")
+    assert fish.contains("-l opt")
+    let powershell = generate_completions(.PowerShell)
+    assert powershell.starts_with("Register-ArgumentCompleter -Native -CommandName bloody-web -ScriptBlock {\n")
+    assert powershell.contains("CompletionResult")
+    assert powershell.contains("--key-id")
+}
+
+test "shell kind parsing and naming round trip" {
+    assert comp_parse_shell_kind("bash") is .Some(.Bash)
+    assert comp_parse_shell_kind("zsh") is .Some(.Zsh)
+    assert comp_parse_shell_kind("fish") is .Some(.Fish)
+    assert comp_parse_shell_kind("powershell") is .Some(.PowerShell)
+    assert comp_parse_shell_kind("pwsh") is .Some(.PowerShell)
+    assert comp_parse_shell_kind("") is .None
+    assert comp_parse_shell_kind("cmd") is .None
+    assert comp_parse_shell_kind("Bash") is .None
+    assert comp_shell_kind_name(.Bash) == "bash"
+    assert comp_shell_kind_name(.Zsh) == "zsh"
+    assert comp_shell_kind_name(.Fish) == "fish"
+    assert comp_shell_kind_name(.PowerShell) == "powershell"
+}

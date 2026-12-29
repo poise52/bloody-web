@@ -1,0 +1,28 @@
+# Maintainer: poise52 <https://github.com/poise52>
+pkgname=bloody-web-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Cross-platform desktop webview runtime written in Blood"
+arch=('x86_64' 'aarch64')
+url="https://github.com/poise52/bloody-web"
+license=('MIT')
+depends=('gtk3' 'webkit2gtk-4.1' 'libsoup3')
+provides=('bloody-web')
+conflicts=('bloody-web')
+options=('!strip')
+
+source_x86_64=("bloody-web-linux-x86_64::https://github.com/poise52/bloody-web/releases/download/v${pkgver}/bloody-web-linux-x86_64")
+sha256sums_x86_64=('0000000000000000000000000000000000000000000000000000000000000000')
+
+source_aarch64=("bloody-web-linux-arm64::https://github.com/poise52/bloody-web/releases/download/v${pkgver}/bloody-web-linux-arm64")
+sha256sums_aarch64=('0000000000000000000000000000000000000000000000000000000000000000')
+
+package() {
+  local _binary
+  if [[ "${CARCH}" == "aarch64" ]]; then
+    _binary="bloody-web-linux-arm64"
+  else
+    _binary="bloody-web-linux-x86_64"
+  fi
+  install -Dm755 "${srcdir}/${_binary}" "${pkgdir}/usr/bin/bloody-web"
+}

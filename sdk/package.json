@@ -1,7 +1,7 @@
 {
   "name": "@bloody-web/api",
   "version": "0.1.0",
-  "description": "Zero-dependency strict TypeScript frontend SDK for bloody-web JSON-RPC, binary IPC, events, and window controls.",
+  "description": "Zero-dependency strict TypeScript frontend SDK for bloody-web JSON-RPC, binary IPC, events, window controls, and plugins.",
   "license": "MIT",
   "type": "module",
   "sideEffects": false,
@@ -12,7 +12,28 @@
     ".": {
       "types": "./dist/src/index.d.ts",
       "import": "./dist/src/index.js"
-    }
+    },
+    "./core": {
+      "types": "./dist/src/core.d.ts",
+      "import": "./dist/src/core.js"
+    },
+    "./window": {
+      "types": "./dist/src/window.d.ts",
+      "import": "./dist/src/window.js"
+    },
+    "./event": {
+      "types": "./dist/src/events.d.ts",
+      "import": "./dist/src/events.js"
+    },
+    "./plugins": {
+      "types": "./dist/src/plugins.d.ts",
+      "import": "./dist/src/plugins.js"
+    },
+    "./mocks": {
+      "types": "./dist/src/mocks.d.ts",
+      "import": "./dist/src/mocks.js"
+    },
+    "./package.json": "./package.json"
   },
   "files": [
     "dist/src"
@@ -20,11 +41,25 @@
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "build": "tsc -p tsconfig.json",
+    "prepack": "npm run build",
     "test": "node --test tests/*.test.ts"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/poise52/bloody-web.git",
+    "directory": "sdk"
+  },
+  "homepage": "https://github.com/poise52/bloody-web/tree/main/sdk#readme",
+  "bugs": {
+    "url": "https://github.com/poise52/bloody-web/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
   },
   "dependencies": {},
   "devDependencies": {
-    "typescript": "^6.0.0"
+    "typescript": "^5.9.3"
   },
   "engines": {
     "node": ">=22.18.0"

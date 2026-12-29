@@ -1,0 +1,177 @@
+// Headless tests for isolation nonce validation, constant-time compare, envelopes, and CSP.
+namespace web_core
+
+@budget(max_heap_allocs: 0)
+priv fn iso_test_const_eq_zero_alloc(a: [u8], b: [u8], c: [u8]) -> bool {
+    iso_const_eq_bytes(a, b) && !iso_const_eq_bytes(a, c) && iso_const_eq_bytes(b, a)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn iso_test_nonce_zero_alloc(good16: str, good64: str, bad: str) -> bool {
+    validate_isolation_nonce(good16)
+        && validate_isolation_nonce(good64)
+        && !validate_isolation_nonce(bad)
+}
+
+test "isolation nonce requires strict 16 to 64 hex characters" {
+    assert validate_isolation_nonce("0123456789abcdef")
+    assert validate_isolation_nonce("0123456789ABCDEF")
+    assert validate_isolation_nonce("0123456789abcdef0123456789abcdef")
+    assert validate_isolation_nonce("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    assert !validate_isolation_nonce("")
+    assert !validate_isolation_nonce("0123456789abcde")
+    assert validate_isolation_nonce("0123456789abcdef0")
+    assert !validate_isolation_nonce("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0")
+    assert !validate_isolation_nonce("0123456789abcdeg")
+    assert !validate_isolation_nonce("0123456789abcde ")
+    assert !validate_isolation_nonce(" 0123456789abcdef")
+    assert !validate_isolation_nonce("0123456789abcde-")
+    assert !validate_isolation_nonce("0123456789abcde_")
+}
+
+test "IsolationConfig validates enabled nonce and iframe origin" {
+    let cfg = IsolationConfig.new(true, "0123456789abcdef", "isolation://localhost")
+    assert cfg.enabled
+    assert cfg.session_nonce == "0123456789abcdef"
+    assert cfg.iframe_origin == "isolation://localhost"
+    assert IsolationConfig.is_valid(cfg)
+    assert IsolationConfig.is_active(cfg)
+    let off = IsolationConfig.disabled()
+    assert !off.enabled
+    assert IsolationConfig.is_valid(off)
+    assert !IsolationConfig.is_active(off)
+    let empty_nonce = IsolationConfig.new(true, "", "isolation://localhost")
+    assert !IsolationConfig.is_valid(empty_nonce)
+    assert !IsolationConfig.is_active(empty_nonce)
+    let script_origin = IsolationConfig.new(true, "0123456789abcdef", "javascript://evil")
+    assert !IsolationConfig.is_valid(script_origin)
+    let injected_origin = IsolationConfig.new(
+        true,
+        "0123456789abcdef",
+        "https://isolation.localhost; script-src *",
+    )
+    assert !IsolationConfig.is_valid(injected_origin)
+    assert IsolationConfig.is_valid(IsolationConfig.new(
+        true,
+        "0123456789abcdef",
+        "https://isolation.localhost:8443",
+    ))
+    assert IsolationConfig.is_valid(IsolationConfig.new(
+        true,
+        "0123456789abcdef",
+        "bloody://isolation",
+    ))
+    assert IsolationConfig.is_valid(IsolationConfig.new(
+        true,
+        "0123456789abcdef",
+        "http://127.0.0.1:5173",
+    ))
+    let empty_host = IsolationConfig.new(true, "0123456789abcdef", "https://")
+    assert !IsolationConfig.is_valid(empty_host)
+    let trailing_colon = IsolationConfig.new(true, "0123456789abcdef", "https://host:")
+    assert !IsolationConfig.is_valid(trailing_colon)
+    let empty_host_path = IsolationConfig.new(true, "0123456789abcdef", "https:///path")
+    assert !IsolationConfig.is_valid(empty_host_path)
+}
+
+test "isolation envelope round trips authenticated payload" {
+    let cfg = IsolationConfig.new(true, "0123456789abcdef", "isolation://localhost")
+    let payload = "{\"cmd\":\"ping\",\"n\":1}"
+    let wrapped = wrap_isolation_envelope(cfg, payload) ?? ""
+    assert wrapped.len() > payload.len()
+    assert wrapped.starts_with(ISOLATION_ENVELOPE_PREFIX)
+    assert wrapped.contains("0123456789abcdef")
+    let round = unwrap_isolation_envelope(cfg, wrapped) ?? "__missing__"
+    assert round == payload
+    let empty_wrapped = wrap_isolation_envelope(cfg, "") ?? ""
+    assert empty_wrapped == "__BLOODY_ISOLATION__:0123456789abcdef:"
+    let empty_round = unwrap_isolation_envelope(cfg, empty_wrapped) ?? "__missing__"
+    assert empty_round == ""
+    let disabled = IsolationConfig.disabled()
+    assert wrap_isolation_envelope(disabled, payload) is .None
+    assert unwrap_isolation_envelope(disabled, wrapped) is .None
+    let bad_nonce = IsolationConfig.new(true, "", "isolation://localhost")
+    assert wrap_isolation_envelope(bad_nonce, payload) is .None
+    assert unwrap_isolation_envelope(bad_nonce, wrapped) is .None
+    let invalid_nonce = IsolationConfig.new(true, "zzzzzzzzzzzzzzzz", "isolation://localhost")
+    assert wrap_isolation_envelope(invalid_nonce, payload) is .None
+    assert unwrap_isolation_envelope(invalid_nonce, wrapped) is .None
+}
+
+test "isolation envelope rejects tampered nonce and malformed frames" {
+    let cfg = IsolationConfig.new(true, "0123456789abcdef", "isolation://localhost")
+    let payload = "hello"
+    let wrong_nonce = unwrap_isolation_envelope(cfg, "__BLOODY_ISOLATION__:ffffffffffffffff:hello")
+    assert wrong_nonce is .None
+    let one_bit = unwrap_isolation_envelope(cfg, "__BLOODY_ISOLATION__:0123456789abcdee:hello")
+    assert one_bit is .None
+    let upper_nonce = unwrap_isolation_envelope(cfg, "__BLOODY_ISOLATION__:0123456789ABCDEF:hello")
+    assert upper_nonce is .None
+    let empty_nonce = unwrap_isolation_envelope(cfg, "__BLOODY_ISOLATION__::hello")
+    assert empty_nonce is .None
+    let short_nonce = unwrap_isolation_envelope(cfg, "__BLOODY_ISOLATION__:abcd:hello")
+    assert short_nonce is .None
+    let long_nonce = unwrap_isolation_envelope(
+        cfg,
+        "__BLOODY_ISOLATION__:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0:hello",
+    )
+    assert long_nonce is .None
+    let no_separator = unwrap_isolation_envelope(cfg, "__BLOODY_ISOLATION__:0123456789abcdef")
+    assert no_separator is .None
+    let bad_prefix = unwrap_isolation_envelope(cfg, "x__BLOODY_ISOLATION__:0123456789abcdef:hello")
+    assert bad_prefix is .None
+    let empty_frame = unwrap_isolation_envelope(cfg, "")
+    assert empty_frame is .None
+    let no_prefix = unwrap_isolation_envelope(cfg, "0123456789abcdef:hello")
+    assert no_prefix is .None
+    let other = IsolationConfig.new(true, "fedcba9876543210", "isolation://localhost")
+    let wrapped = wrap_isolation_envelope(cfg, payload) ?? ""
+    let other_result = unwrap_isolation_envelope(other, wrapped)
+    assert other_result is .None
+    let round = unwrap_isolation_envelope(cfg, wrapped) ?? "__missing__"
+    assert round == payload
+}
+
+test "isolation constant-time compare and nonce validation allocate zero heap" {
+    let nonce_bytes = std.bytes.of_str("0123456789abcdef")
+    let same_bytes = std.bytes.of_str("0123456789abcdef")
+    let diff_bytes = std.bytes.of_str("0123456789abcdee")
+    let short_bytes = std.bytes.of_str("0123456789abcde")
+    assert iso_test_const_eq_zero_alloc(
+        nonce_bytes.view_of(),
+        same_bytes.view_of(),
+        diff_bytes.view_of(),
+    )
+    assert !iso_const_eq_bytes(nonce_bytes.view_of(), short_bytes.view_of())
+    assert iso_test_nonce_zero_alloc(
+        "0123456789abcdef",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "0123456789abcdeg",
+    )
+}
+
+test "isolation CSP replaces frame-src with authenticated iframe origin" {
+    let csp = build_isolation_csp(DEFAULT_CSP, "isolation://localhost") ?? ""
+    assert csp.len() > DEFAULT_CSP.len()
+    assert csp.starts_with("default-src 'self'")
+    assert csp.ends_with("; frame-src 'self' isolation://localhost")
+    assert csp.contains("script-src 'self'")
+    assert csp.contains("object-src 'none'")
+    assert !csp.contains("frame-src 'none'")
+    assert csp.contains("frame-ancestors 'none'")
+    let custom = build_isolation_csp(
+        "default-src 'none'; style-src 'self'",
+        "https://isolation.localhost",
+    ) ?? ""
+    assert custom == "default-src 'none'; style-src 'self'; frame-src 'self' https://isolation.localhost"
+    let injected = build_isolation_csp(DEFAULT_CSP, "https://evil.example; script-src *")
+    assert injected is .None
+    let quoted = build_isolation_csp(DEFAULT_CSP, "https://evil.example'")
+    assert quoted is .None
+    let wildcard = build_isolation_csp(DEFAULT_CSP, "*")
+    assert wildcard is .None
+    let empty_origin = build_isolation_csp(DEFAULT_CSP, "")
+    assert empty_origin is .None
+    let empty_base = build_isolation_csp("", "isolation://localhost")
+    assert empty_base is .None
+}

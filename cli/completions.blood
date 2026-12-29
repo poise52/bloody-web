@@ -1,0 +1,199 @@
+// Shell completion script generation for bash, zsh, fish, and PowerShell.
+namespace cli
+
+@derive(Copy, Eq, Show)
+pub enum ShellKind {
+    Bash
+    Zsh
+    Fish
+    PowerShell
+}
+
+priv fn comp_shell_kind_name(shell: ShellKind) -> str {
+    match shell {
+        .Bash => "bash"
+        .Zsh => "zsh"
+        .Fish => "fish"
+        .PowerShell => "powershell"
+    }
+}
+
+priv fn comp_parse_shell_kind(raw: str) -> Option<ShellKind> {
+    if raw == "bash" {
+        return .Some(.Bash)
+    }
+    if raw == "zsh" {
+        return .Some(.Zsh)
+    }
+    if raw == "fish" {
+        return .Some(.Fish)
+    }
+    if raw == "powershell" || raw == "pwsh" {
+        return .Some(.PowerShell)
+    }
+    .None
+}
+
+priv fn comp_bash() -> str {
+    let out = "_bloody_web() {\n"
+    out.push("    local cur cmd\n")
+    out.push("    COMPREPLY=()\n")
+    out.push("    cur=\"$${COMP_WORDS[COMP_CWORD]}\"\n")
+    out.push("    if [ \"$$COMP_CWORD\" -eq 1 ]; then\n")
+    out.push("        COMPREPLY=( $$(compgen -W \"init dev build bundle codegen icon info signer completions help --help --version\" -- \"$$cur\") )\n")
+    out.push("        return 0\n")
+    out.push("    fi\n")
+    out.push("    cmd=\"$${COMP_WORDS[1]}\"\n")
+    out.push("    case \"$$cmd\" in\n")
+    out.push("        init)\n")
+    out.push("            COMPREPLY=( $$(compgen -W \"--name --dir --force --help\" -- \"$$cur\") )\n")
+    out.push("            ;;\n")
+    out.push("        dev)\n")
+    out.push("            COMPREPLY=( $$(compgen -W \"--url --port --allow-remote --help\" -- \"$$cur\") )\n")
+    out.push("            ;;\n")
+    out.push("        build)\n")
+    out.push("            COMPREPLY=( $$(compgen -W \"--entry --out --output --assets --opt --lto --dev --release --help\" -- \"$$cur\") )\n")
+    out.push("            ;;\n")
+    out.push("        bundle)\n")
+    out.push("            COMPREPLY=( $$(compgen -W \"--target --out --assets --sign --help\" -- \"$$cur\") )\n")
+    out.push("            ;;\n")
+    out.push("        codegen)\n")
+    out.push("            COMPREPLY=( $$(compgen -W \"--out --help\" -- \"$$cur\") )\n")
+    out.push("            ;;\n")
+    out.push("        icon)\n")
+    out.push("            COMPREPLY=( $$(compgen -W \"--source --out --platform --help\" -- \"$$cur\") )\n")
+    out.push("            ;;\n")
+    out.push("        info)\n")
+    out.push("            COMPREPLY=( $$(compgen -W \"--json --help\" -- \"$$cur\") )\n")
+    out.push("            ;;\n")
+    out.push("        signer)\n")
+    out.push("            COMPREPLY=( $$(compgen -W \"--key --key-id --hash --manifest --help\" -- \"$$cur\") )\n")
+    out.push("            ;;\n")
+    out.push("        completions)\n")
+    out.push("            COMPREPLY=( $$(compgen -W \"bash zsh fish powershell pwsh\" -- \"$$cur\") )\n")
+    out.push("            ;;\n")
+    out.push("    esac\n")
+    out.push("}\n")
+    out.push("complete -F _bloody_web bloody-web\n")
+    out
+}
+
+priv fn comp_zsh() -> str {
+    let out = "#compdef bloody-web\n"
+    out.push("\n")
+    out.push("_bloody_web() {\n")
+    out.push("    local -a commands\n")
+    out.push("    commands=(\n")
+    out.push("        'init:Scaffold a new bloody-web app'\n")
+    out.push("        'dev:Run the local development proxy'\n")
+    out.push("        'build:Build a release or development plan'\n")
+    out.push("        'bundle:Package platform bundles'\n")
+    out.push("        'codegen:Generate TypeScript bindings from Blood commands'\n")
+    out.push("        'icon:Generate platform icon assets'\n")
+    out.push("        'info:Print diagnostic system information'\n")
+    out.push("        'signer:Manage update signing keys and manifests'\n")
+    out.push("        'completions:Generate shell completion scripts'\n")
+    out.push("    )\n")
+    out.push("    if (( CURRENT == 2 )); then\n")
+    out.push("        _describe 'command' commands\n")
+    out.push("        return\n")
+    out.push("    fi\n")
+    out.push("    case $$words[2] in\n")
+    out.push("        init)\n")
+    out.push("            _arguments '--name[Application name]:name:' '--dir[Target directory]:dir:' '--force[Overwrite existing config]'\n")
+    out.push("            ;;\n")
+    out.push("        dev)\n")
+    out.push("            _arguments '--url[Dev server URL]:url:' '--port[Dev server port]:port:' '--allow-remote[Allow non-localhost origin]'\n")
+    out.push("            ;;\n")
+    out.push("        build)\n")
+    out.push("            _arguments '--entry[Entry symbol]:entry:' '--out[Output path]:path:' '--output[Output path]:path:' '--assets[Assets directory]:dir:' '--opt[Optimization level]:level:(0 1 2 3 s z)' '--lto[LTO mode]:mode:(none thin full)' '--dev[Development profile]' '--release[Release profile]'\n")
+    out.push("            ;;\n")
+    out.push("        bundle)\n")
+    out.push("            _arguments '--target[Bundle target]:target:(macos linux windows)' '--out[Output directory]:dir:' '--assets[Assets directory]:dir:' '--sign[Code signing identity]:identity:'\n")
+    out.push("            ;;\n")
+    out.push("        codegen)\n")
+    out.push("            _arguments '--out[Output file]:file:'\n")
+    out.push("            ;;\n")
+    out.push("        icon)\n")
+    out.push("            _arguments '--source[Source PNG path]:file:' '--out[Output directory]:dir:' '--platform[Icon platform]:platform:(macos linux windows)'\n")
+    out.push("            ;;\n")
+    out.push("        info)\n")
+    out.push("            _arguments '--json[Emit JSON output]'\n")
+    out.push("            ;;\n")
+    out.push("        signer)\n")
+    out.push("            _arguments '--key[Signing key hex]:hex:' '--key-id[Public key identifier]:hex:' '--hash[Hash a file]:file:' '--manifest[Manifest path]:file:'\n")
+    out.push("            ;;\n")
+    out.push("        completions)\n")
+    out.push("            _arguments '1:shell:(bash zsh fish powershell pwsh)'\n")
+    out.push("            ;;\n")
+    out.push("    esac\n")
+    out.push("}\n")
+    out.push("_bloody_web \"$$@\"\n")
+    out
+}
+
+priv fn comp_fish() -> str {
+    let out = "complete -c bloody-web -f\n"
+    out.push("complete -c bloody-web -n '__fish_use_subcommand' -a init -d 'Scaffold a new bloody-web app'\n")
+    out.push("complete -c bloody-web -n '__fish_use_subcommand' -a dev -d 'Run the local development proxy'\n")
+    out.push("complete -c bloody-web -n '__fish_use_subcommand' -a build -d 'Build a release or development plan'\n")
+    out.push("complete -c bloody-web -n '__fish_use_subcommand' -a bundle -d 'Package platform bundles'\n")
+    out.push("complete -c bloody-web -n '__fish_use_subcommand' -a codegen -d 'Generate TypeScript bindings from Blood commands'\n")
+    out.push("complete -c bloody-web -n '__fish_use_subcommand' -a icon -d 'Generate platform icon assets'\n")
+    out.push("complete -c bloody-web -n '__fish_use_subcommand' -a info -d 'Print diagnostic system information'\n")
+    out.push("complete -c bloody-web -n '__fish_use_subcommand' -a signer -d 'Manage update signing keys and manifests'\n")
+    out.push("complete -c bloody-web -n '__fish_use_subcommand' -a completions -d 'Generate shell completion scripts'\n")
+    out.push("complete -c bloody-web -n '__fish_seen_subcommand_from init' -l name -d 'Application name'\n")
+    out.push("complete -c bloody-web -n '__fish_seen_subcommand_from init' -l dir -d 'Target directory'\n")
+    out.push("complete -c bloody-web -n '__fish_seen_subcommand_from init' -l force -d 'Overwrite existing config'\n")
+    out.push("complete -c bloody-web -n '__fish_seen_subcommand_from dev' -l url -d 'Dev server URL'\n")
+    out.push("complete -c bloody-web -n '__fish_seen_subcommand_from dev' -l port -d 'Dev server port'\n")
+    out.push("complete -c bloody-web -n '__fish_seen_subcommand_from dev' -l allow-remote -d 'Allow non-localhost origin'\n")
+    out.push("complete -c bloody-web -n '__fish_seen_subcommand_from build' -l entry -d 'Entry symbol'\n")
+    out.push("complete -c bloody-web -n '__fish_seen_subcommand_from build' -l out -d 'Output path'\n")
+    out.push("complete -c bloody-web -n '__fish_seen_subcommand_from build' -l output -d 'Output path'\n")
+    out.push("complete -c bloody-web -n '__fish_seen_subcommand_from build' -l assets -d 'Assets directory'\n")
+    out.push("complete -c bloody-web -n '__fish_seen_subcommand_from build' -l opt -r -a '0 1 2 3 s z' -d 'Optimization level'\n")
+    out.push("complete -c bloody-web -n '__fish_seen_subcommand_from build' -l lto -r -a 'none thin full' -d 'LTO mode'\n")
+    out.push("complete -c bloody-web -n '__fish_seen_subcommand_from build' -l dev -d 'Development profile'\n")
+    out.push("complete -c bloody-web -n '__fish_seen_subcommand_from build' -l release -d 'Release profile'\n")
+    out.push("complete -c bloody-web -n '__fish_seen_subcommand_from bundle' -l target -r -a 'macos linux windows' -d 'Bundle target'\n")
+    out.push("complete -c bloody-web -n '__fish_seen_subcommand_from bundle' -l out -d 'Output directory'\n")
+    out.push("complete -c bloody-web -n '__fish_seen_subcommand_from bundle' -l assets -d 'Assets directory'\n")
+    out.push("complete -c bloody-web -n '__fish_seen_subcommand_from bundle' -l sign -d 'Code signing identity'\n")
+    out.push("complete -c bloody-web -n '__fish_seen_subcommand_from codegen' -l out -d 'Output file'\n")
+    out.push("complete -c bloody-web -n '__fish_seen_subcommand_from icon' -l source -d 'Source PNG path'\n")
+    out.push("complete -c bloody-web -n '__fish_seen_subcommand_from icon' -l out -d 'Output directory'\n")
+    out.push("complete -c bloody-web -n '__fish_seen_subcommand_from icon' -l platform -r -a 'macos linux windows' -d 'Icon platform'\n")
+    out.push("complete -c bloody-web -n '__fish_seen_subcommand_from info' -l json -d 'Emit JSON output'\n")
+    out.push("complete -c bloody-web -n '__fish_seen_subcommand_from signer' -l key -d 'Signing key hex'\n")
+    out.push("complete -c bloody-web -n '__fish_seen_subcommand_from signer' -l key-id -d 'Public key identifier'\n")
+    out.push("complete -c bloody-web -n '__fish_seen_subcommand_from signer' -l hash -d 'Hash a file'\n")
+    out.push("complete -c bloody-web -n '__fish_seen_subcommand_from signer' -l manifest -d 'Manifest path'\n")
+    out.push("complete -c bloody-web -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish powershell pwsh'\n")
+    out.push("complete -c bloody-web -s h -l help -d 'Show help'\n")
+    out.push("complete -c bloody-web -s V -l version -d 'Show version'\n")
+    out
+}
+
+priv fn comp_powershell() -> str {
+    let out = "Register-ArgumentCompleter -Native -CommandName bloody-web -ScriptBlock {\n"
+    out.push("    param($$wordToComplete, $$commandAst, $$cursorPosition)\n")
+    out.push("    $$commands = @('init', 'dev', 'build', 'bundle', 'codegen', 'icon', 'info', 'signer', 'completions')\n")
+    out.push("    $$flags = @('--help', '--version', '--name', '--dir', '--force', '--url', '--port', '--allow-remote', '--entry', '--out', '--output', '--assets', '--opt', '--lto', '--dev', '--release', '--target', '--sign', '--source', '--platform', '--json', '--key', '--key-id', '--hash', '--manifest')\n")
+    out.push("    $$candidates = if ($$commandAst.CommandElements.Count -le 2) { $$commands } else { $$flags }\n")
+    out.push("    $$candidates | Where-Object { $$_ -like \"$$wordToComplete*\" } | ForEach-Object {\n")
+    out.push("        [System.Management.Automation.CompletionResult]::new($$_, $$_, 'ParameterValue', $$_)\n")
+    out.push("    }\n")
+    out.push("}\n")
+    out
+}
+
+priv fn generate_completions(shell: ShellKind) -> str {
+    match shell {
+        .Bash => comp_bash()
+        .Zsh => comp_zsh()
+        .Fish => comp_fish()
+        .PowerShell => comp_powershell()
+    }
+}

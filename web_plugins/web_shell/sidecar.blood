@@ -1,0 +1,639 @@
+// Streaming sidecar resolution, event sessions, and scoped transfer progress.
+namespace web_shell
+
+pub const SIDECAR_DIR: str = "binaries"
+pub const MAX_SIDECAR_NAME_LEN: u64 = 128
+pub const MAX_TARGET_TRIPLE_LEN: u64 = 96
+pub const SIDECAR_READ_CHUNK: u64 = 4096
+
+@derive(Eq, Show)
+pub struct SidecarSpec {
+    pub name: str
+    pub target_triple: str = ""
+    pub args: Vec<str> = []
+    pub max_args: u64 = DEFAULT_MAX_ARGS
+    pub max_arg_len: u64 = DEFAULT_MAX_ARG_LEN
+    pub timeout_ns: u64 = DEFAULT_TIMEOUT_NS
+}
+
+@derive(Eq, Show)
+pub enum SidecarEvent {
+    Stdout(Vec<u8>)
+    Stderr(Vec<u8>)
+    Exit(i32)
+    Error(str)
+}
+
+pub struct SidecarSession {
+    pub id: u64
+    pub running: bool
+    pub output: Vec<SidecarEvent>
+    priv child_handle: u64 = 0
+    priv pid: u32 = 0
+    priv exit_code: i32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct TransferProgress {
+    pub transferred_bytes: u64
+    pub total_bytes: u64
+    pub done: bool
+}
+
+pub service Sidecar {
+    fn spawn(spec: SidecarSpec) -> SidecarSession fails { web_core.WebError }
+    fn poll(mut session: SidecarSession) -> Option<SidecarEvent> fails { web_core.WebError }
+    fn write(mut session: SidecarSession, bytes: [u8]) -> bool fails { web_core.WebError }
+    fn kill(mut session: SidecarSession) -> bool fails { web_core.WebError }
+    fn wait(mut session: SidecarSession) -> i32 fails { web_core.WebError }
+}
+
+pub fn SidecarSpec.new(name: str, target_triple: str) -> SidecarSpec {
+    SidecarSpec {
+        name: name.clone()
+        target_triple: target_triple.clone()
+        args: Vec.new<str>()
+        max_args: DEFAULT_MAX_ARGS
+        max_arg_len: DEFAULT_MAX_ARG_LEN
+        timeout_ns: DEFAULT_TIMEOUT_NS
+    }
+}
+
+pub fn SidecarSpec.with_args(spec: SidecarSpec, args: Vec<str>) -> SidecarSpec {
+    SidecarSpec {
+        name: spec.name.clone()
+        target_triple: spec.target_triple.clone()
+        args: args.clone()
+        max_args: spec.max_args
+        max_arg_len: spec.max_arg_len
+        timeout_ns: spec.timeout_ns
+    }
+}
+
+pub fn SidecarSpec.with_timeout(spec: SidecarSpec, timeout_ns: u64) -> SidecarSpec {
+    SidecarSpec {
+        name: spec.name.clone()
+        target_triple: spec.target_triple.clone()
+        args: spec.args.clone()
+        max_args: spec.max_args
+        max_arg_len: spec.max_arg_len
+        timeout_ns: timeout_ns
+    }
+}
+
+pub fn SidecarSpec.binary_path(spec: SidecarSpec) -> Option<str> {
+    resolve_sidecar_path(spec.name, spec.target_triple)
+}
+
+pub fn SidecarSpec.validate(spec: SidecarSpec) -> () fails { web_core.WebError } {
+    if resolve_sidecar_path(spec.name, spec.target_triple) is .None {
+        fail web_core.WebError { kind: .ProtocolRejected, detail: "unsafe sidecar name or target triple" }
+    }
+    if spec.args.len() > spec.max_args {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "too many sidecar arguments" }
+    }
+    for arg in spec.args {
+        if !is_safe_argument(arg, spec.max_arg_len) {
+            fail web_core.WebError { kind: .ProtocolRejected, detail: "unsafe sidecar argument" }
+        }
+    }
+}
+
+priv fn sidecar_is_component_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || (b >= 48 && b <= 57)
+        || b == 46
+        || b == 95
+        || b == 45
+}
+
+pub fn is_valid_sidecar_component(value: str, max_len: u64) -> bool {
+    let n = value.len()
+    if n == 0 || n > max_len {
+        return false
+    }
+    if value.byte(0) == 46 || value.byte(n - 1) == 46 {
+        return false
+    }
+    let prev_dot = false
+    let i: u64 = 0
+    while i < n {
+        let b = value.byte(i)
+        if !sidecar_is_component_byte(b) {
+            return false
+        }
+        if b == 46 && prev_dot {
+            return false
+        }
+        prev_dot = b == 46
+        i += 1
+    }
+    true
+}
+
+pub fn resolve_sidecar_path(name: str, target_triple: str) -> Option<str> {
+    if !is_valid_sidecar_component(name, MAX_SIDECAR_NAME_LEN) {
+        return .None
+    }
+    if !is_valid_sidecar_component(target_triple, MAX_TARGET_TRIPLE_LEN) {
+        return .None
+    }
+    .Some("$SIDECAR_DIR/${name}-${target_triple}")
+}
+
+pub fn SidecarSession.new(id: u64) -> SidecarSession {
+    SidecarSession {
+        id: id
+        running: true
+        output: Vec.new<SidecarEvent>()
+    }
+}
+
+pub fn SidecarSession.push_event(mut session: SidecarSession, move event: SidecarEvent) {
+    session.output.push(event)
+}
+
+pub fn SidecarSession.push_stdout(mut session: SidecarSession, move bytes: Vec<u8>) {
+    session.output.push(SidecarEvent.Stdout(bytes))
+}
+
+pub fn SidecarSession.push_stderr(mut session: SidecarSession, move bytes: Vec<u8>) {
+    session.output.push(SidecarEvent.Stderr(bytes))
+}
+
+pub fn SidecarSession.finish(mut session: SidecarSession, exit_code: i32) {
+    session.running = false
+    session.exit_code = exit_code
+    session.output.push(SidecarEvent.Exit(exit_code))
+}
+
+pub fn SidecarSession.fail(mut session: SidecarSession, message: str) {
+    session.running = false
+    session.output.push(SidecarEvent.Error(message.clone()))
+}
+
+pub fn SidecarSession.next_event(mut session: SidecarSession) -> Option<SidecarEvent> {
+    match session.output.try_remove(0) {
+        .Some(event) => .Some(event)
+        .None => .None
+    }
+}
+
+pub fn SidecarSession.poll(mut session: SidecarSession) -> Option<SidecarEvent> {
+    SidecarSession.next_event(mut session)
+}
+
+pub fn SidecarSession.pending(session: SidecarSession) -> u64 {
+    session.output.len()
+}
+
+pub fn SidecarSession.is_running(session: SidecarSession) -> bool {
+    session.running
+}
+
+pub fn SidecarSession.close(move session: SidecarSession) needs { std.sys.Process } {
+    if session.child_handle != 0 {
+        match std.hot.try_box_take<std.sys.IoChild>(session.child_handle) {
+            .Some(child) => std.sys.IoChild.abort(move child)
+            .None => ()
+        }
+    }
+}
+
+pub fn TransferProgress.new(total_bytes: u64) -> TransferProgress {
+    TransferProgress {
+        transferred_bytes: 0
+        total_bytes: total_bytes
+        done: total_bytes == 0
+    }
+}
+
+pub fn TransferProgress.remaining(progress: TransferProgress) -> u64 {
+    progress.total_bytes - progress.transferred_bytes
+}
+
+pub fn TransferProgress.is_valid(progress: TransferProgress) -> bool {
+    progress.transferred_bytes <= progress.total_bytes
+        && progress.done == (progress.transferred_bytes == progress.total_bytes)
+}
+
+pub fn TransferProgress.advance(
+    mut progress: TransferProgress,
+    delta: u64,
+) -> () fails { web_core.WebError } {
+    if progress.transferred_bytes > progress.total_bytes {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "transfer progress is corrupt" }
+    }
+    let remaining = progress.total_bytes - progress.transferred_bytes
+    if delta > remaining {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "transfer progress exceeds total size" }
+    }
+    progress.transferred_bytes += delta
+    progress.done = progress.transferred_bytes == progress.total_bytes
+}
+
+pub fn TransferProgress.complete(
+    mut progress: TransferProgress,
+) -> () fails { web_core.WebError } {
+    if progress.transferred_bytes != progress.total_bytes {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "transfer ended before completion" }
+    }
+    progress.done = true
+}
+
+pub fn validate_transfer_progress(
+    progress: TransferProgress,
+    max_bytes: u64,
+) -> () fails { web_core.WebError } {
+    if progress.total_bytes > max_bytes {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "transfer size exceeds configured limit" }
+    }
+    if !TransferProgress.is_valid(progress) {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "invalid transfer progress state" }
+    }
+}
+
+pub fn HttpPolicy.validate_upload(
+    policy: HttpPolicy,
+    request: HttpRequest,
+) -> () fails { web_core.WebError } {
+    if request.method != "POST" && request.method != "PUT" && request.method != "PATCH" {
+        fail web_core.WebError { kind: .ProtocolRejected, detail: "upload requires an upload HTTP method" }
+    }
+    HttpPolicy.validate_request(policy, request)?
+}
+
+pub fn HttpPolicy.validate_download(
+    policy: HttpPolicy,
+    url: str,
+    expected_bytes: u64,
+) -> () fails { web_core.WebError } {
+    HttpPolicy.validate_url(policy, url)?
+    HttpPolicy.check_response_size(policy, expected_bytes)?
+}
+
+pub fn HttpPolicy.begin_upload(
+    policy: HttpPolicy,
+    request: HttpRequest,
+) -> TransferProgress fails { web_core.WebError } {
+    HttpPolicy.validate_upload(policy, request)?
+    let progress = TransferProgress.new(request.body.len())
+    validate_transfer_progress(progress, policy.max_request_bytes)?
+    progress
+}
+
+pub fn HttpPolicy.begin_download(
+    policy: HttpPolicy,
+    url: str,
+    expected_bytes: u64,
+) -> TransferProgress fails { web_core.WebError } {
+    HttpPolicy.validate_download(policy, url, expected_bytes)?
+    let progress = TransferProgress.new(expected_bytes)
+    validate_transfer_progress(progress, policy.max_response_bytes)?
+    progress
+}
+
+priv fn sidecar_stub_next(shared: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    let assigned: u64 = 0
+    std.sync.Shared.with_mutex<u64, ()>(shared, |mut next: u64| {
+        assigned = next
+        next = next + 1
+    })
+    assigned
+}
+
+pub layer SidecarStub: Sidecar {
+    let next_id: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(1)
+
+    fn spawn(spec: SidecarSpec) -> SidecarSession fails { web_core.WebError } {
+        SidecarSpec.validate(spec)?
+        let id = sidecar_stub_next(next_id)
+        SidecarSession {
+            id: id
+            running: true
+            output: Vec.new<SidecarEvent>()
+        }
+    }
+
+    fn poll(mut session: SidecarSession) -> Option<SidecarEvent> {
+        SidecarSession.next_event(mut session)
+    }
+
+    fn write(mut session: SidecarSession, bytes: [u8]) -> bool {
+        if !session.running {
+            return false
+        }
+        if bytes.len() > 0 {
+            session.output.push(SidecarEvent.Stdout(copy_bytes(bytes)))
+        }
+        true
+    }
+
+    fn kill(mut session: SidecarSession) -> bool {
+        if !session.running {
+            return false
+        }
+        session.running = false
+        session.exit_code = -9
+        session.output.push(SidecarEvent.Exit(-9))
+        true
+    }
+
+    fn wait(mut session: SidecarSession) -> i32 {
+        if session.running {
+            session.running = false
+            session.exit_code = 0
+            session.output.push(SidecarEvent.Exit(0))
+        }
+        session.exit_code
+    }
+}
+
+priv fn copy_bytes(bytes: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(bytes.len())
+    out.push_bytes(bytes)
+    out
+}
+
+priv fn sidecar_map_process_error(e: std.sys.IoError) -> web_core.WebError {
+    match e.kind {
+        .NotFound => web_core.WebError { kind: .HostUnavailable, detail: "sidecar binary not found" }
+        .Denied => web_core.WebError { kind: .PermissionDenied, detail: "sidecar permission denied" }
+        .NotPermitted => web_core.WebError { kind: .PermissionDenied, detail: "sidecar operation not permitted" }
+        .TimedOut => web_core.WebError { kind: .WindowFailed, detail: "sidecar operation timed out" }
+        .Invalid => web_core.WebError { kind: .InvalidPayload, detail: "invalid sidecar invocation" }
+        .BrokenPipe => web_core.WebError { kind: .ProtocolRejected, detail: "sidecar pipe closed" }
+        _ => web_core.WebError { kind: .Unknown, detail: "sidecar operation failed" }
+    }
+}
+
+priv fn sidecar_exit_code(status: std.sys.Exit) -> i32 {
+    match status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => 0 - number.to_i32()
+        .Unknown => -1
+    }
+}
+
+priv fn sidecar_resolved_path(spec: SidecarSpec) -> str fails { web_core.WebError } {
+    match resolve_sidecar_path(spec.name, spec.target_triple) {
+        .Some(path) => path
+        .None => fail web_core.WebError { kind: .ProtocolRejected, detail: "unsafe sidecar name or target triple" }
+    }
+}
+
+priv fn sidecar_live_poll(mut session: SidecarSession) -> Option<SidecarEvent> {
+    if session.output.len() > 0 {
+        return SidecarSession.next_event(mut session)
+    }
+    if !session.running {
+        return .None
+    }
+    if session.child_handle == 0 {
+        session.running = false
+        session.output.push(SidecarEvent.Error("sidecar session has no live process"))
+        return SidecarSession.next_event(mut session)
+    }
+    let out_buf = std.bytes.Bytes.with_capacity(SIDECAR_READ_CHUNK)
+    let err_buf = std.bytes.Bytes.with_capacity(SIDECAR_READ_CHUNK)
+    let out_got: u64 = 0
+    let err_got: u64 = 0
+    let exited = false
+    let exit_code: i32 = 0
+    let io_failed = false
+    let io_error: std.sys.IoError = std.sys.IoError { kind: .Other { code: 0 }, path: "" }
+    let active = std.hot.try_with_box_mut<std.sys.IoChild, ()>(session.child_handle, |mut child: std.sys.IoChild| {
+        if !io_failed && out_got == 0 {
+            let got = try {
+                child.read_stdout_within(mut out_buf, 0)?
+            } catch {
+                e => {
+                    io_failed = true
+                    io_error = e
+                    0
+                }
+            }
+            out_got = got
+        }
+        if !io_failed && err_got == 0 {
+            let got = try {
+                child.read_stderr_within(mut err_buf, 0)?
+            } catch {
+                e => {
+                    io_failed = true
+                    io_error = e
+                    0
+                }
+            }
+            err_got = got
+        }
+        if !io_failed && !exited {
+            let waited = try {
+                child.try_wait()?
+            } catch {
+                e => {
+                    io_failed = true
+                    io_error = e
+                    .None
+                }
+            }
+            match waited {
+                .Some(status) => {
+                    exited = true
+                    exit_code = sidecar_exit_code(status)
+                }
+                .None => ()
+            }
+        }
+    })
+    if active is .None {
+        session.running = false
+        session.child_handle = 0
+        session.output.push(SidecarEvent.Error("sidecar process handle is unavailable"))
+        return SidecarSession.next_event(mut session)
+    }
+    if io_failed {
+        session.running = false
+        session.output.push(SidecarEvent.Error(sidecar_io_detail(io_error)))
+        return SidecarSession.next_event(mut session)
+    }
+    if exited {
+        session.running = false
+        session.exit_code = exit_code
+    }
+    if out_got > 0 {
+        session.output.push(SidecarEvent.Stdout(std.bytes.Bytes.into_vec(move out_buf)))
+        if exited {
+            session.output.push(SidecarEvent.Exit(exit_code))
+        }
+        return SidecarSession.next_event(mut session)
+    }
+    if err_got > 0 {
+        session.output.push(SidecarEvent.Stderr(std.bytes.Bytes.into_vec(move err_buf)))
+        if exited {
+            session.output.push(SidecarEvent.Exit(exit_code))
+        }
+        return SidecarSession.next_event(mut session)
+    }
+    if exited {
+        session.output.push(SidecarEvent.Exit(exit_code))
+        return SidecarSession.next_event(mut session)
+    }
+    .None
+}
+
+priv fn sidecar_io_detail(e: std.sys.IoError) -> str {
+    let mapped = sidecar_map_process_error(e)
+    mapped.detail
+}
+
+priv fn sidecar_live_write(mut session: SidecarSession, bytes: [u8]) -> bool fails { web_core.WebError } {
+    if !session.running || session.child_handle == 0 {
+        return false
+    }
+    let write_failed = false
+    let write_error: std.sys.IoError = std.sys.IoError { kind: .Other { code: 0 }, path: "" }
+    let active = std.hot.try_with_box_mut<std.sys.IoChild, ()>(session.child_handle, |mut child: std.sys.IoChild| {
+        try {
+            child.write_all(bytes)?
+        } catch {
+            e => {
+                write_failed = true
+                write_error = e
+            }
+        }
+    })
+    if active is .None {
+        return false
+    }
+    if write_failed {
+        fail sidecar_map_process_error(write_error)
+    }
+    true
+}
+
+priv fn sidecar_live_kill(mut session: SidecarSession) -> bool needs { std.sys.Process } fails { web_core.WebError } {
+    if !session.running {
+        if session.child_handle != 0 {
+            let stale = session.child_handle
+            session.child_handle = 0
+            match std.hot.try_box_take<std.sys.IoChild>(stale) {
+                .Some(child) => std.sys.IoChild.abort(move child)
+                .None => ()
+            }
+        }
+        return false
+    }
+    session.running = false
+    session.exit_code = -9
+    if session.pid != 0 {
+        try {
+            std.sys.Process.kill(session.pid.to_u64(), std.sys.SIGKILL)?
+        } catch {
+            e => fail web_core.WebError { kind: .WindowFailed, detail: "failed to kill sidecar process" }
+        }
+    }
+    if session.child_handle != 0 {
+        let handle = session.child_handle
+        session.child_handle = 0
+        match std.hot.try_box_take<std.sys.IoChild>(handle) {
+            .Some(child) => std.sys.IoChild.abort(move child)
+            .None => ()
+        }
+    }
+    session.output.push(SidecarEvent.Exit(-9))
+    true
+}
+
+priv fn sidecar_live_wait(mut session: SidecarSession) -> i32 needs { std.sys.Process } fails { web_core.WebError } {
+    if !session.running {
+        if session.child_handle != 0 {
+            let stale = session.child_handle
+            session.child_handle = 0
+            match std.hot.try_box_take<std.sys.IoChild>(stale) {
+                .Some(child) => std.sys.IoChild.abort(move child)
+                .None => ()
+            }
+        }
+        return session.exit_code
+    }
+    if session.child_handle == 0 {
+        session.running = false
+        session.output.push(SidecarEvent.Error("sidecar session has no live process"))
+        return -1
+    }
+    let handle = session.child_handle
+    session.child_handle = 0
+    let child = match std.hot.try_box_take<std.sys.IoChild>(handle) {
+        .Some(c) => c
+        .None => {
+            session.running = false
+            session.output.push(SidecarEvent.Error("sidecar process handle is unavailable"))
+            return -1
+        }
+    }
+    let status = try {
+        std.sys.IoChild.wait(move child)?
+    } catch {
+        e => fail sidecar_map_process_error(e)
+    }
+    let code = sidecar_exit_code(status)
+    session.running = false
+    session.exit_code = code
+    session.output.push(SidecarEvent.Exit(code))
+    code
+}
+
+pub layer SidecarLive: Sidecar needs { std.sys.Process } {
+    fn spawn(spec: SidecarSpec) -> SidecarSession fails { web_core.WebError } {
+        SidecarSpec.validate(spec)?
+        let path = sidecar_resolved_path(spec)?
+        let cmd = std.sys.command(path)
+        for arg in spec.args {
+            std.sys.arg(mut cmd, arg)
+        }
+        if spec.timeout_ns > 0 {
+            std.sys.timeout(mut cmd, spec.timeout_ns)
+        }
+        let child = try {
+            std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        } catch {
+            e => fail sidecar_map_process_error(e)
+        }
+        let pid = child.pid()
+        let handle: u64 = 0
+        match std.hot.try_box_new<std.sys.IoChild>(move child) {
+            .Ok(raw) => {
+                handle = raw
+            }
+            .Err(back) => {
+                std.sys.IoChild.abort(move back)
+                fail web_core.WebError { kind: .HostUnavailable, detail: "sidecar handle allocation failed" }
+            }
+        }
+        SidecarSession {
+            id: pid.to_u64()
+            running: true
+            output: Vec.new<SidecarEvent>()
+            child_handle: handle
+            pid: pid
+        }
+    }
+
+    fn poll(mut session: SidecarSession) -> Option<SidecarEvent> {
+        sidecar_live_poll(mut session)
+    }
+
+    fn write(mut session: SidecarSession, bytes: [u8]) -> bool fails { web_core.WebError } {
+        sidecar_live_write(mut session, bytes)?
+    }
+
+    fn kill(mut session: SidecarSession) -> bool fails { web_core.WebError } {
+        sidecar_live_kill(mut session)?
+    }
+
+    fn wait(mut session: SidecarSession) -> i32 fails { web_core.WebError } {
+        sidecar_live_wait(mut session)?
+    }
+}

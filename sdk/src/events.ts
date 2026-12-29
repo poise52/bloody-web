@@ -3,6 +3,8 @@
  * Installs a single safe dispatcher per window and isolates listener failures.
  */
 
+import { getRuntimeWindow, hasInvokeTransport, invoke } from "./ipc.ts";
+
 type EventListener = (payload: unknown) => void;
 
 interface EmitterHost {
@@ -86,22 +88,48 @@ function parseEmittedArgs(args: readonly unknown[]): ParsedEvent | undefined {
   return fromObject(first);
 }
 
-function dispatchEmitted(args: readonly unknown[]): void {
-  const parsed = parseEmittedArgs(args);
-  if (parsed === undefined) {
-    return;
-  }
-  const subscribers = listeners.get(parsed.event);
+function dispatchToListeners(event: string, payload: unknown): void {
+  const subscribers = listeners.get(event);
   if (subscribers === undefined || subscribers.size === 0) {
     return;
   }
   for (const listener of [...subscribers]) {
     try {
-      listener(parsed.payload);
+      listener(payload);
     } catch {
       void 0;
     }
   }
+}
+
+function dispatchEmitted(args: readonly unknown[]): void {
+  const parsed = parseEmittedArgs(args);
+  if (parsed === undefined) {
+    return;
+  }
+  dispatchToListeners(parsed.event, parsed.payload);
+}
+
+function assertEventName(event: unknown): asserts event is string {
+  if (typeof event !== "string" || event.trim().length === 0 || /[\u0000-\u001f\u007f]/.test(event)) {
+    throw new TypeError("bloody-web event name must be a non-empty string without control characters");
+  }
+}
+
+function assertWindowLabel(label: unknown): asserts label is string {
+  if (typeof label !== "string" || label.trim().length === 0 || /[\u0000-\u001f\u007f]/.test(label)) {
+    throw new TypeError("bloody-web window label must be a non-empty string without control characters");
+  }
+}
+
+function currentWindowLabel(): string {
+  const runtime = getRuntimeWindow();
+  const label = runtime?.__BLOODY_WINDOW_LABEL__;
+  return typeof label === "string" && label.length > 0 ? label : "main";
+}
+
+export function clearEventListeners(): void {
+  listeners.clear();
 }
 
 /**
@@ -179,4 +207,55 @@ export function listen<T = unknown>(event: string, callback: (payload: T) => voi
       listeners.delete(event);
     }
   };
+}
+
+export function once<T = unknown>(event: string, callback: (payload: T) => void): () => void {
+  if (typeof callback !== "function") {
+    throw new TypeError("bloody-web once: callback must be a function");
+  }
+  let active = true;
+  let unsubscribe: (() => void) | undefined;
+  const wrapped = (payload: unknown): void => {
+    if (!active) {
+      return;
+    }
+    active = false;
+    const current = unsubscribe;
+    unsubscribe = undefined;
+    if (current !== undefined) {
+      current();
+    }
+    callback(payload as T);
+  };
+  unsubscribe = listen<T>(event, wrapped);
+  const cancel = (): void => {
+    active = false;
+    const current = unsubscribe;
+    unsubscribe = undefined;
+    if (current !== undefined) {
+      current();
+    }
+  };
+  return cancel;
+}
+
+export async function emit<T = unknown>(event: string, payload?: T): Promise<void> {
+  assertEventName(event);
+  if (hasInvokeTransport()) {
+    await invoke<unknown>("event.emit", { event, payload });
+    return;
+  }
+  dispatchToListeners(event, payload);
+}
+
+export async function emitTo<T = unknown>(windowLabel: string, event: string, payload?: T): Promise<void> {
+  assertWindowLabel(windowLabel);
+  assertEventName(event);
+  if (hasInvokeTransport()) {
+    await invoke<unknown>("event.emitTo", { target: windowLabel, event, payload });
+    return;
+  }
+  if (windowLabel === currentWindowLabel()) {
+    dispatchToListeners(event, payload);
+  }
 }

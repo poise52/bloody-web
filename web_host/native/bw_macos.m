@@ -2,8 +2,27 @@
 #import "bw_abi.h"
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
+#import <objc/message.h>
 
 @class BWWindow;
+
+@protocol BWUNCenterClassProto <NSObject>
++ (id)currentNotificationCenter;
+@end
+
+@protocol BWUNCenterProto <NSObject>
+- (void)requestAuthorizationWithOptions:(NSUInteger)options completionHandler:(void (^)(BOOL granted, NSError *error))completionHandler;
+- (void)addNotificationRequest:(id)request withCompletionHandler:(void (^)(NSError *error))completionHandler;
+@end
+
+@protocol BWUNContentProto <NSObject>
+- (void)setTitle:(NSString *)title;
+- (void)setBody:(NSString *)body;
+@end
+
+@protocol BWUNRequestClassProto <NSObject>
++ (id)requestWithIdentifier:(NSString *)identifier content:(id)content trigger:(id)trigger;
+@end
 
 enum {
     BW_EVENT_RING_CAPACITY = 64,
@@ -19,6 +38,9 @@ static const uint64_t BW_MAX_MIME_BYTES = 512u;
 static const uint64_t BW_MAX_CSP_BYTES = 8192u;
 static const uint64_t BW_MAX_BODY_BYTES = 33554432u;
 static const uint64_t BW_MAX_ORIGIN_BYTES = 1024u;
+static const uint64_t BW_MAX_TEXT_BYTES = 65536u;
+static const uint64_t BW_MAX_MENU_JSON_BYTES = 65536u;
+static const uint64_t BW_MAX_CLIPBOARD_BYTES = 4194304u;
 
 static NSMutableArray<NSValue *> *bw_windows = nil;
 static uint64_t bw_window_id_counter = 0u;
@@ -44,6 +66,44 @@ static uint32_t bw_dimension(CGFloat value) {
         return 4294967295u;
     }
     return (uint32_t)value;
+}
+
+static uint32_t bw_scale_x100(CGFloat factor) {
+    double scaled = (double)factor * 100.0;
+    if (scaled <= 0.0) {
+        return 0u;
+    }
+    if (scaled >= 4294967295.0) {
+        return 4294967295u;
+    }
+    return (uint32_t)(scaled + 0.5);
+}
+
+static CGFloat bw_primary_height(void) {
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    NSScreen *primary = nil;
+    if (screens != nil && screens.count > 0u) {
+        primary = [screens objectAtIndex:0u];
+    } else {
+        primary = [NSScreen mainScreen];
+    }
+    if (primary == nil) {
+        return 0.0;
+    }
+    return primary.frame.size.height;
+}
+
+static uint32_t bw_theme_from_appearance(NSAppearance *appearance) {
+    if (appearance == nil) {
+        return BW_THEME_LIGHT;
+    }
+    if (@available(macOS 10.14, *)) {
+        NSAppearanceName match = [appearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]];
+        if (match != nil && [match isEqualToString:NSAppearanceNameDarkAqua]) {
+            return BW_THEME_DARK;
+        }
+    }
+    return BW_THEME_LIGHT;
 }
 
 static BOOL bw_has_crlf(const uint8_t *bytes, uint64_t len) {
@@ -203,6 +263,9 @@ static NSString *bw_bootstrap_script(void) {
 @property (nonatomic, assign) uint64_t nextCallId;
 @property (nonatomic, assign) BOOL open;
 @property (nonatomic, assign) BOOL messageHandlerRegistered;
+@property (nonatomic, assign) BOOL closeIntercept;
+@property (nonatomic, strong) NSStatusItem *statusItem;
+@property (nonatomic, strong) NSMenu *trayMenu;
 @property (nonatomic, assign) bw_protocol_callback protocolCallback;
 @property (nonatomic, assign) void *protocolContext;
 @property (nonatomic, assign) bw_ipc_callback ipcCallback;
@@ -210,6 +273,8 @@ static NSString *bw_bootstrap_script(void) {
 - (instancetype)initWithWindowId:(uint64_t)windowId;
 - (BOOL)configureWithWidth:(uint32_t)width height:(uint32_t)height flags:(uint32_t)flags title:(NSString *)title url:(NSURL *)url;
 - (void)pushEvent:(bw_event)event;
+- (void)pushSimpleEvent:(uint32_t)kind flags:(uint32_t)flags;
+- (void)trayItemClicked:(NSMenuItem *)sender;
 - (BOOL)popEvent:(bw_event *)outEvent;
 - (void)handleStartSchemeTask:(id<WKURLSchemeTask>)task;
 - (void)handleStopSchemeTask:(id<WKURLSchemeTask>)task;
@@ -278,6 +343,9 @@ static void bw_unregister_window(void *ptr) {
         _eventHead = 0u;
         _eventTail = 0u;
         _eventCount = 0u;
+        _closeIntercept = NO;
+        _statusItem = nil;
+        _trayMenu = nil;
         _protocolTasks = [[NSMutableArray alloc] initWithCapacity:8u];
         _ipcCalls = [[NSMutableArray alloc] initWithCapacity:8u];
         _protocolCallback = NULL;
@@ -387,6 +455,42 @@ static void bw_unregister_window(void *ptr) {
     _events[_eventTail] = event;
     _eventTail = (_eventTail + 1u) % (uint32_t)BW_EVENT_RING_CAPACITY;
     _eventCount += 1u;
+}
+
+- (void)pushSimpleEvent:(uint32_t)kind flags:(uint32_t)flags {
+    NSRect bounds = NSZeroRect;
+    if (self.webView != nil) {
+        bounds = self.webView.bounds;
+    }
+    bw_event event;
+    event.kind = kind;
+    event.flags = flags;
+    event.width = bw_dimension(bounds.size.width);
+    event.height = bw_dimension(bounds.size.height);
+    event.window_id = self.windowId;
+    event.payload_len = 0u;
+    [self pushEvent:event];
+}
+
+- (void)trayItemClicked:(NSMenuItem *)sender {
+    if (sender == nil) {
+        return;
+    }
+    if (!self.open) {
+        return;
+    }
+    uint32_t index = 0u;
+    if (sender.tag > 0) {
+        index = (uint32_t)sender.tag;
+    }
+    bw_event event;
+    event.kind = BW_EVENT_TRAY_CLICK;
+    event.flags = index;
+    event.width = 0u;
+    event.height = 0u;
+    event.window_id = self.windowId;
+    event.payload_len = 0u;
+    [self pushEvent:event];
 }
 
 - (BOOL)popEvent:(bw_event *)outEvent {
@@ -722,6 +826,13 @@ static void bw_unregister_window(void *ptr) {
 
 - (void)teardown {
     self.open = NO;
+    self.closeIntercept = NO;
+    NSStatusItem *statusItem = self.statusItem;
+    if (statusItem != nil) {
+        [[NSStatusBar systemStatusBar] removeStatusItem:statusItem];
+        self.statusItem = nil;
+    }
+    self.trayMenu = nil;
     NSWindow *window = self.window;
     WKWebView *webView = self.webView;
     WKUserContentController *ucc = self.contentController;
@@ -810,6 +921,18 @@ static void bw_unregister_window(void *ptr) {
     event.window_id = self.windowId;
     event.payload_len = 0u;
     [self pushEvent:event];
+}
+
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+    (void)sender;
+    if (!self.open) {
+        return YES;
+    }
+    if (!self.closeIntercept) {
+        return YES;
+    }
+    [self pushSimpleEvent:BW_EVENT_CLOSE_REQUESTED flags:0u];
+    return NO;
 }
 
 - (void)windowWillClose:(NSNotification *)notification {
@@ -1266,6 +1389,937 @@ int32_t bw_window_respond_ipc(bw_handle win, uint64_t call_id, uint32_t ok, cons
     int32_t rc = BW_OK;
     @autoreleasepool {
         rc = [state respondIpcWithId:call_id ok:ok body:body bodyLen:body_len];
+    }
+    return rc;
+}
+
+uint32_t bw_abi_features(void) {
+    return (uint32_t)(BW_FEAT_WINDOW_V2 | BW_FEAT_DESKTOP_NATIVE | BW_FEAT_WAKE);
+}
+
+int32_t bw_window_show(bw_handle win) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    [state.window makeKeyAndOrderFront:nil];
+    return BW_OK;
+}
+
+int32_t bw_window_hide(bw_handle win) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    [state.window orderOut:nil];
+    return BW_OK;
+}
+
+int32_t bw_window_focus(bw_handle win) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    NSApplication *app = [NSApplication sharedApplication];
+    [state.window makeKeyAndOrderFront:nil];
+    if (@available(macOS 14.0, *)) {
+        [app activate];
+    }
+    return BW_OK;
+}
+
+int32_t bw_window_minimize(bw_handle win) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    [state.window miniaturize:nil];
+    return BW_OK;
+}
+
+int32_t bw_window_unminimize(bw_handle win) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    [state.window deminiaturize:nil];
+    return BW_OK;
+}
+
+int32_t bw_window_maximize(bw_handle win) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (![state.window isZoomed]) {
+        [state.window zoom:nil];
+    }
+    return BW_OK;
+}
+
+int32_t bw_window_unmaximize(bw_handle win) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if ([state.window isZoomed]) {
+        [state.window zoom:nil];
+    }
+    return BW_OK;
+}
+
+int32_t bw_window_set_fullscreen(bw_handle win, uint32_t enabled) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    BOOL want = enabled != 0u;
+    BOOL isFull = (state.window.styleMask & NSWindowStyleMaskFullScreen) != 0u;
+    if (want != isFull) {
+        [state.window toggleFullScreen:nil];
+    }
+    return BW_OK;
+}
+
+int32_t bw_window_center(bw_handle win) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    [state.window center];
+    return BW_OK;
+}
+
+int32_t bw_window_set_size(bw_handle win, uint32_t width, uint32_t height) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (width == 0u || height == 0u) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    if (width > 16384u) {
+        width = 16384u;
+    }
+    if (height > 16384u) {
+        height = 16384u;
+    }
+    NSRect frame = state.window.frame;
+    frame.size = NSMakeSize((CGFloat)width, (CGFloat)height);
+    [state.window setFrame:frame display:YES];
+    return BW_OK;
+}
+
+int32_t bw_window_set_position(bw_handle win, int32_t x, int32_t y) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    if (screens == nil || screens.count == 0u) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    CGFloat primaryHeight = bw_primary_height();
+    NSRect frame = state.window.frame;
+    CGFloat bottomY = primaryHeight - (CGFloat)y - frame.size.height;
+    [state.window setFrameOrigin:NSMakePoint((CGFloat)x, bottomY)];
+    return BW_OK;
+}
+
+int32_t bw_window_set_min_size(bw_handle win, uint32_t width, uint32_t height) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (width > 16384u) {
+        width = 16384u;
+    }
+    if (height > 16384u) {
+        height = 16384u;
+    }
+    state.window.contentMinSize = NSMakeSize((CGFloat)width, (CGFloat)height);
+    return BW_OK;
+}
+
+int32_t bw_window_set_max_size(bw_handle win, uint32_t width, uint32_t height) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (width == 0u || width > 16384u) {
+        width = 16384u;
+    }
+    if (height == 0u || height > 16384u) {
+        height = 16384u;
+    }
+    state.window.contentMaxSize = NSMakeSize((CGFloat)width, (CGFloat)height);
+    return BW_OK;
+}
+
+int32_t bw_window_set_resizable(bw_handle win, uint32_t enabled) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    NSWindowStyleMask mask = state.window.styleMask;
+    if (enabled != 0u) {
+        mask |= NSWindowStyleMaskResizable;
+    } else {
+        mask &= ~NSWindowStyleMaskResizable;
+    }
+    state.window.styleMask = mask;
+    return BW_OK;
+}
+
+int32_t bw_window_set_decorations(bw_handle win, uint32_t enabled) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    NSWindowStyleMask mask = state.window.styleMask;
+    if (enabled != 0u) {
+        mask |= NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable;
+    } else {
+        mask &= ~(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable);
+    }
+    state.window.styleMask = mask;
+    return BW_OK;
+}
+
+int32_t bw_window_set_always_on_top(bw_handle win, uint32_t enabled) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    state.window.level = enabled != 0u ? NSFloatingWindowLevel : NSNormalWindowLevel;
+    return BW_OK;
+}
+
+int32_t bw_window_set_skip_taskbar(bw_handle win, uint32_t enabled) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    NSWindowCollectionBehavior behavior = state.window.collectionBehavior;
+    if (enabled != 0u) {
+        behavior |= NSWindowCollectionBehaviorTransient | NSWindowCollectionBehaviorIgnoresCycle;
+    } else {
+        behavior &= ~(NSWindowCollectionBehaviorTransient | NSWindowCollectionBehaviorIgnoresCycle);
+    }
+    state.window.collectionBehavior = behavior;
+    return BW_OK;
+}
+
+int32_t bw_window_set_shadow(bw_handle win, uint32_t enabled) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    state.window.hasShadow = enabled != 0u;
+    return BW_OK;
+}
+
+int32_t bw_window_set_theme(bw_handle win, uint32_t theme) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (theme != BW_THEME_SYSTEM && theme != BW_THEME_LIGHT && theme != BW_THEME_DARK) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    if (@available(macOS 10.14, *)) {
+        if (theme == BW_THEME_SYSTEM) {
+            state.window.appearance = nil;
+        } else if (theme == BW_THEME_LIGHT) {
+            state.window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+        } else {
+            state.window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        }
+    }
+    uint32_t resolved = bw_theme_from_appearance(state.window.effectiveAppearance);
+    [state pushSimpleEvent:BW_EVENT_THEME_CHANGED flags:resolved];
+    return BW_OK;
+}
+
+int32_t bw_window_start_dragging(bw_handle win) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    NSApplication *app = [NSApplication sharedApplication];
+    NSEvent *event = app.currentEvent;
+    if (event == nil) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    [state.window performWindowDragWithEvent:event];
+    return BW_OK;
+}
+
+int32_t bw_window_open_devtools(bw_handle win) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.webView == nil) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (@available(macOS 13.3, *)) {
+        state.webView.inspectable = YES;
+        SEL selector = NSSelectorFromString(@"_setInspectorVisible:");
+        if (selector != NULL && [state.webView respondsToSelector:selector]) {
+            typedef void (*BWInspectorCall)(void *, SEL, BOOL);
+            BWInspectorCall call = (BWInspectorCall)(void *)objc_msgSend;
+            call((__bridge void *)state.webView, selector, YES);
+        }
+        return BW_OK;
+    }
+    return BW_ERR_NOT_IMPLEMENTED;
+}
+
+int32_t bw_window_get_rect(bw_handle win, bw_rect *out) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    if (out == NULL) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    NSRect frame = state.window.frame;
+    CGFloat primaryHeight = bw_primary_height();
+    bw_rect rect;
+    rect.x = (int32_t)frame.origin.x;
+    rect.y = (int32_t)(primaryHeight - frame.origin.y - frame.size.height);
+    rect.width = bw_dimension(frame.size.width);
+    rect.height = bw_dimension(frame.size.height);
+    *out = rect;
+    return BW_OK;
+}
+
+uint32_t bw_window_get_scale_x100(bw_handle win) {
+    if (!bw_on_main_thread()) {
+        return 0u;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return 0u;
+    }
+    return bw_scale_x100(state.window.backingScaleFactor);
+}
+
+uint32_t bw_window_get_theme(bw_handle win) {
+    if (!bw_on_main_thread()) {
+        return 0u;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return 0u;
+    }
+    return bw_theme_from_appearance(state.window.effectiveAppearance);
+}
+
+uint32_t bw_window_monitor_count(bw_handle win) {
+    if (!bw_on_main_thread()) {
+        return 0u;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return 0u;
+    }
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    if (screens == nil) {
+        return 0u;
+    }
+    NSUInteger count = screens.count;
+    if (count > 4294967295u) {
+        return 4294967295u;
+    }
+    return (uint32_t)count;
+}
+
+int32_t bw_window_get_monitor(bw_handle win, uint32_t index, bw_monitor_info *out) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    if (out == NULL) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    if (screens == nil || (NSUInteger)index >= screens.count) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    NSScreen *screen = [screens objectAtIndex:(NSUInteger)index];
+    NSRect frame = screen.frame;
+    CGFloat primaryHeight = bw_primary_height();
+    bw_monitor_info info;
+    info.x = (int32_t)frame.origin.x;
+    info.y = (int32_t)(primaryHeight - frame.origin.y - frame.size.height);
+    info.width = bw_dimension(frame.size.width);
+    info.height = bw_dimension(frame.size.height);
+    info.scale_x100 = bw_scale_x100(screen.backingScaleFactor);
+    info.is_primary = index == 0u ? 1u : 0u;
+    *out = info;
+    return BW_OK;
+}
+
+int32_t bw_window_set_close_intercept(bw_handle win, uint32_t enabled) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    state.closeIntercept = enabled != 0u;
+    return BW_OK;
+}
+
+int32_t bw_window_wake(bw_handle win) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    NSEvent *event = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:[[NSProcessInfo processInfo] systemUptime] windowNumber:0 context:nil subtype:0 data1:0 data2:0];
+    if (event == nil) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    [NSApp postEvent:event atStart:YES];
+    return BW_OK;
+}
+
+int32_t bw_dialog_open_file(bw_handle win, const uint8_t *title, uint64_t title_len, uint32_t multiple, uint32_t directory, uint8_t *out_buf, uint64_t out_cap, uint64_t *out_len) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (out_len == NULL) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    *out_len = 0u;
+    if (out_buf == NULL && out_cap > 0u) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    if (title_len > BW_MAX_TEXT_BYTES) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    if (title_len > 0u && title == NULL) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    int32_t rc = BW_OK;
+    @autoreleasepool {
+        NSString *titleString = bw_decode_utf8(title, title_len);
+        if (titleString == nil) {
+            return BW_ERR_INVALID_PAYLOAD;
+        }
+        NSOpenPanel *panel = [NSOpenPanel openPanel];
+        if (panel == nil) {
+            return BW_ERR_HOST_UNAVAILABLE;
+        }
+        if (titleString.length > 0u) {
+            panel.title = titleString;
+        }
+        panel.allowsMultipleSelection = multiple != 0u;
+        panel.canChooseFiles = directory == 0u;
+        panel.canChooseDirectories = directory != 0u;
+        NSInteger response = [panel runModal];
+        if (response != NSModalResponseOK) {
+            *out_len = 0u;
+            rc = BW_OK;
+        } else {
+            NSArray<NSURL *> *urls = panel.URLs;
+            NSMutableString *joined = [[NSMutableString alloc] init];
+            BOOL first = YES;
+            for (NSURL *url in urls) {
+                NSString *path = url.path;
+                if (path == nil || path.length == 0u) {
+                    continue;
+                }
+                if (!first) {
+                    [joined appendString:@"\n"];
+                }
+                [joined appendString:path];
+                first = NO;
+            }
+            NSData *data = [joined dataUsingEncoding:NSUTF8StringEncoding];
+            if (data == nil) {
+                return BW_ERR_INVALID_PAYLOAD;
+            }
+            uint64_t len = (uint64_t)data.length;
+            *out_len = len;
+            if (len > out_cap) {
+                return BW_ERR_INVALID_PAYLOAD;
+            }
+            if (len > 0u) {
+                if (out_buf == NULL) {
+                    return BW_ERR_INVALID_PAYLOAD;
+                }
+                [data getBytes:out_buf length:(NSUInteger)len];
+            }
+            rc = BW_OK;
+        }
+    }
+    return rc;
+}
+
+int32_t bw_dialog_save_file(bw_handle win, const uint8_t *title, uint64_t title_len, const uint8_t *default_name, uint64_t default_name_len, uint8_t *out_buf, uint64_t out_cap, uint64_t *out_len) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (out_len == NULL) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    *out_len = 0u;
+    if (out_buf == NULL && out_cap > 0u) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    if (title_len > BW_MAX_TEXT_BYTES || default_name_len > BW_MAX_TEXT_BYTES) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    if ((title_len > 0u && title == NULL) || (default_name_len > 0u && default_name == NULL)) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    int32_t rc = BW_OK;
+    @autoreleasepool {
+        NSString *titleString = bw_decode_utf8(title, title_len);
+        NSString *defaultString = bw_decode_utf8(default_name, default_name_len);
+        if (titleString == nil || defaultString == nil) {
+            return BW_ERR_INVALID_PAYLOAD;
+        }
+        NSSavePanel *panel = [NSSavePanel savePanel];
+        if (panel == nil) {
+            return BW_ERR_HOST_UNAVAILABLE;
+        }
+        if (titleString.length > 0u) {
+            panel.title = titleString;
+        }
+        if (defaultString.length > 0u) {
+            panel.nameFieldStringValue = defaultString;
+        }
+        NSInteger response = [panel runModal];
+        if (response != NSModalResponseOK) {
+            *out_len = 0u;
+            rc = BW_OK;
+        } else {
+            NSURL *url = panel.URL;
+            NSString *path = url != nil ? url.path : nil;
+            if (path == nil || path.length == 0u) {
+                *out_len = 0u;
+                rc = BW_OK;
+            } else {
+                NSData *data = [path dataUsingEncoding:NSUTF8StringEncoding];
+                if (data == nil) {
+                    return BW_ERR_INVALID_PAYLOAD;
+                }
+                uint64_t len = (uint64_t)data.length;
+                *out_len = len;
+                if (len > out_cap) {
+                    return BW_ERR_INVALID_PAYLOAD;
+                }
+                if (len > 0u) {
+                    if (out_buf == NULL) {
+                        return BW_ERR_INVALID_PAYLOAD;
+                    }
+                    [data getBytes:out_buf length:(NSUInteger)len];
+                }
+                rc = BW_OK;
+            }
+        }
+    }
+    return rc;
+}
+
+int32_t bw_dialog_message(bw_handle win, const uint8_t *title, uint64_t title_len, const uint8_t *body, uint64_t body_len, uint32_t kind) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (kind != BW_DIALOG_INFO && kind != BW_DIALOG_WARNING && kind != BW_DIALOG_ERROR) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    if (title_len > BW_MAX_TEXT_BYTES || body_len > BW_MAX_TEXT_BYTES) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    if ((title_len > 0u && title == NULL) || (body_len > 0u && body == NULL)) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    int32_t rc = BW_OK;
+    @autoreleasepool {
+        NSString *titleString = bw_decode_utf8(title, title_len);
+        NSString *bodyString = bw_decode_utf8(body, body_len);
+        if (titleString == nil || bodyString == nil) {
+            return BW_ERR_INVALID_PAYLOAD;
+        }
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = titleString;
+        alert.informativeText = bodyString;
+        if (kind == BW_DIALOG_WARNING) {
+            alert.alertStyle = NSAlertStyleWarning;
+        } else if (kind == BW_DIALOG_ERROR) {
+            alert.alertStyle = NSAlertStyleCritical;
+        } else {
+            alert.alertStyle = NSAlertStyleInformational;
+        }
+        [alert addButtonWithTitle:@"OK"];
+        (void)[alert runModal];
+        rc = BW_OK;
+    }
+    return rc;
+}
+
+int32_t bw_clipboard_read(uint8_t *out_buf, uint64_t out_cap, uint64_t *out_len) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_HOST_UNAVAILABLE;
+    }
+    if (out_len == NULL) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    *out_len = 0u;
+    if (out_buf == NULL && out_cap > 0u) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    int32_t rc = BW_OK;
+    @autoreleasepool {
+        NSPasteboard *pasteboard = [NSPasteboard generalPasteboard];
+        if (pasteboard == nil) {
+            rc = BW_ERR_HOST_UNAVAILABLE;
+        } else {
+            NSString *text = [pasteboard stringForType:NSPasteboardTypeString];
+            if (text == nil || text.length == 0u) {
+                *out_len = 0u;
+                rc = BW_OK;
+            } else {
+                NSData *data = [text dataUsingEncoding:NSUTF8StringEncoding];
+                if (data == nil) {
+                    rc = BW_ERR_INVALID_PAYLOAD;
+                } else {
+                    uint64_t len = (uint64_t)data.length;
+                    *out_len = len;
+                    if (len > out_cap || (len > 0u && out_buf == NULL)) {
+                        rc = BW_ERR_INVALID_PAYLOAD;
+                    } else if (len > 0u) {
+                        [data getBytes:out_buf length:(NSUInteger)len];
+                    }
+                }
+            }
+        }
+    }
+    return rc;
+}
+
+int32_t bw_clipboard_write(const uint8_t *text, uint64_t text_len) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_HOST_UNAVAILABLE;
+    }
+    if (text_len > BW_MAX_CLIPBOARD_BYTES) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    if (text_len > 0u && text == NULL) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    int32_t rc = BW_OK;
+    @autoreleasepool {
+        NSString *string = bw_decode_utf8(text, text_len);
+        if (string == nil) {
+            return BW_ERR_INVALID_PAYLOAD;
+        }
+        NSPasteboard *pasteboard = [NSPasteboard generalPasteboard];
+        if (pasteboard == nil) {
+            return BW_ERR_HOST_UNAVAILABLE;
+        }
+        [pasteboard clearContents];
+        if (![pasteboard setString:string forType:NSPasteboardTypeString]) {
+            rc = BW_ERR_HOST_UNAVAILABLE;
+        }
+    }
+    return rc;
+}
+
+int32_t bw_notify_send(const uint8_t *title, uint64_t title_len, const uint8_t *body, uint64_t body_len) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_HOST_UNAVAILABLE;
+    }
+    if (title_len > BW_MAX_TEXT_BYTES || body_len > BW_MAX_TEXT_BYTES) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    if ((title_len > 0u && title == NULL) || (body_len > 0u && body == NULL)) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    int32_t rc = BW_OK;
+    @autoreleasepool {
+        NSString *titleString = bw_decode_utf8(title, title_len);
+        NSString *bodyString = bw_decode_utf8(body, body_len);
+        if (titleString == nil || bodyString == nil) {
+            return BW_ERR_INVALID_PAYLOAD;
+        }
+        NSBundle *bundle = [NSBundle mainBundle];
+        NSString *bundleId = bundle.bundleIdentifier;
+        BOOL bundled = bundleId != nil && bundleId.length > 0u && [bundle.bundleURL.pathExtension.lowercaseString isEqualToString:@"app"];
+        Class centerClass = NSClassFromString(@"UNUserNotificationCenter");
+        Class contentClass = NSClassFromString(@"UNMutableNotificationContent");
+        Class requestClass = NSClassFromString(@"UNNotificationRequest");
+        if (!bundled || centerClass == nil || contentClass == nil || requestClass == nil) {
+            return BW_ERR_HOST_UNAVAILABLE;
+        }
+        @try {
+            id<BWUNCenterClassProto> centerType = (id<BWUNCenterClassProto>)centerClass;
+            id centerRaw = [centerType currentNotificationCenter];
+            if (centerRaw == nil) {
+                rc = BW_ERR_HOST_UNAVAILABLE;
+            } else {
+                id contentRaw = [[contentClass alloc] init];
+                if (contentRaw == nil) {
+                    rc = BW_ERR_HOST_UNAVAILABLE;
+                } else {
+                    id<BWUNContentProto> content = (id<BWUNContentProto>)contentRaw;
+                    [content setTitle:titleString];
+                    [content setBody:bodyString];
+                    id<BWUNRequestClassProto> requestType = (id<BWUNRequestClassProto>)requestClass;
+                    id request = [requestType requestWithIdentifier:@"bloody.notify" content:contentRaw trigger:nil];
+                    if (request == nil) {
+                        rc = BW_ERR_HOST_UNAVAILABLE;
+                    } else {
+                        id<BWUNCenterProto> center = (id<BWUNCenterProto>)centerRaw;
+                        [center requestAuthorizationWithOptions:(NSUInteger)(4u | 2u) completionHandler:^(BOOL granted, NSError *error) {
+                            (void)granted;
+                            (void)error;
+                        }];
+                        [center addNotificationRequest:request withCompletionHandler:^(NSError *error) {
+                            (void)error;
+                        }];
+                    }
+                }
+            }
+        } @catch (NSException *exception) {
+            (void)exception;
+            rc = BW_ERR_HOST_UNAVAILABLE;
+        }
+    }
+    return rc;
+}
+
+int32_t bw_tray_set(bw_handle win, const uint8_t *tooltip, uint64_t tooltip_len, const uint8_t *menu_json, uint64_t menu_json_len) {
+    if (!bw_on_main_thread()) {
+        return BW_ERR_WINDOW_FAILED;
+    }
+    void *statePtr = bw_lookup_ptr(win);
+    BWWindow *__unsafe_unretained state = (__bridge BWWindow *)statePtr;
+    if (state == nil || state.window == nil) {
+        return BW_ERR_INVALID_HANDLE;
+    }
+    if (tooltip_len > BW_MAX_TEXT_BYTES || menu_json_len > BW_MAX_MENU_JSON_BYTES) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    if ((tooltip_len > 0u && tooltip == NULL) || (menu_json_len > 0u && menu_json == NULL)) {
+        return BW_ERR_INVALID_PAYLOAD;
+    }
+    int32_t rc = BW_OK;
+    @autoreleasepool {
+        NSString *tooltipString = bw_decode_utf8(tooltip, tooltip_len);
+        if (tooltipString == nil) {
+            return BW_ERR_INVALID_PAYLOAD;
+        }
+        NSArray *entries = nil;
+        if (menu_json_len > 0u) {
+            NSData *jsonData = [NSData dataWithBytes:menu_json length:(NSUInteger)menu_json_len];
+            NSError *jsonError = nil;
+            id parsed = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:&jsonError];
+            if (parsed == nil || ![parsed isKindOfClass:[NSArray class]]) {
+                return BW_ERR_INVALID_PAYLOAD;
+            }
+            entries = (NSArray *)parsed;
+        }
+        if (state.statusItem != nil) {
+            [[NSStatusBar systemStatusBar] removeStatusItem:state.statusItem];
+            state.statusItem = nil;
+            state.trayMenu = nil;
+        }
+        if (tooltip_len == 0u && menu_json_len == 0u) {
+            rc = BW_OK;
+        } else {
+            NSStatusBar *bar = [NSStatusBar systemStatusBar];
+            NSStatusItem *item = bar != nil ? [bar statusItemWithLength:NSSquareStatusItemLength] : nil;
+            if (item == nil) {
+                rc = BW_ERR_HOST_UNAVAILABLE;
+            } else {
+                NSButton *button = item.button;
+                if (button != nil) {
+                    button.toolTip = tooltipString.length > 0u ? tooltipString : nil;
+                    if (@available(macOS 11.0, *)) {
+                        NSImage *icon = [NSImage imageWithSystemSymbolName:@"globe" accessibilityDescription:@"bloody-web"];
+                        if (icon != nil) {
+                            icon.template = YES;
+                            button.image = icon;
+                        } else {
+                            button.title = @"B";
+                        }
+                    } else {
+                        button.title = @"B";
+                    }
+                }
+                if (entries != nil) {
+                    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"bloody-web"];
+                    menu.autoenablesItems = NO;
+                    NSUInteger actionIndex = 0u;
+                    for (id rawEntry in entries) {
+                        if ([rawEntry isKindOfClass:[NSString class]]) {
+                            NSString *label = (NSString *)rawEntry;
+                            if (label.length == 0u) {
+                                continue;
+                            }
+                            NSMenuItem *menuItem = [[NSMenuItem alloc] initWithTitle:label action:@selector(trayItemClicked:) keyEquivalent:@""];
+                            menuItem.target = state;
+                            menuItem.tag = (NSInteger)actionIndex;
+                            actionIndex += 1u;
+                            [menu addItem:menuItem];
+                            continue;
+                        }
+                        if (![rawEntry isKindOfClass:[NSDictionary class]]) {
+                            continue;
+                        }
+                        NSDictionary *entry = (NSDictionary *)rawEntry;
+                        id separatorFlag = entry[@"separator"];
+                        if ([separatorFlag isKindOfClass:[NSNumber class]] && [(NSNumber *)separatorFlag boolValue]) {
+                            [menu addItem:[NSMenuItem separatorItem]];
+                            continue;
+                        }
+                        id labelValue = entry[@"label"];
+                        if (![labelValue isKindOfClass:[NSString class]]) {
+                            labelValue = entry[@"title"];
+                        }
+                        if (![labelValue isKindOfClass:[NSString class]]) {
+                            continue;
+                        }
+                        NSString *label = (NSString *)labelValue;
+                        if (label.length == 0u) {
+                            continue;
+                        }
+                        NSMenuItem *menuItem = [[NSMenuItem alloc] initWithTitle:label action:@selector(trayItemClicked:) keyEquivalent:@""];
+                        menuItem.target = state;
+                        menuItem.tag = (NSInteger)actionIndex;
+                        actionIndex += 1u;
+                        id disabledFlag = entry[@"disabled"];
+                        if ([disabledFlag isKindOfClass:[NSNumber class]] && [(NSNumber *)disabledFlag boolValue]) {
+                            menuItem.enabled = NO;
+                        }
+                        [menu addItem:menuItem];
+                    }
+                    item.menu = menu;
+                    state.trayMenu = menu;
+                }
+                state.statusItem = item;
+                rc = BW_OK;
+            }
+        }
     }
     return rc;
 }
