@@ -1,0 +1,22 @@
+{
+  "name": "@bloody-web/cli-darwin-arm64",
+  "version": "0.1.0",
+  "description": "Prebuilt bloody-web native CLI binary for macOS arm64.",
+  "license": "MIT",
+  "os": ["darwin"],
+  "cpu": ["arm64"],
+  "preferUnplugged": true,
+  "files": ["bloody-web"],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/poise52/bloody-web.git",
+    "directory": "packages/cli-darwin-arm64"
+  },
+  "homepage": "https://github.com/poise52/bloody-web#readme",
+  "bugs": {
+    "url": "https://github.com/poise52/bloody-web/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

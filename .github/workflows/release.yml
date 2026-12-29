@@ -182,10 +182,11 @@ jobs:
           persist-credentials: false
 
       - name: Set up Node.js
-        # Node 22.14+ is required for npm OIDC Trusted Publishing.
+        # Supports both NPM_TOKEN (amae flow) and npm OIDC Trusted Publishing.
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22.18.0"
+          registry-url: "https://registry.npmjs.org"
 
       - name: Install npm CLI with OIDC Trusted Publishing support
         shell: bash
@@ -193,6 +194,40 @@ jobs:
           set -euo pipefail
           npm install --global npm@11.5.1
           npm --version
+
+      - name: Sync npm package versions from release tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          node - "${VERSION}" <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const version = process.argv[2];
+          const dirs = [
+            'sdk',
+            'packages/cli',
+            'packages/create-bloody-web',
+            'packages/cli-darwin-arm64',
+            'packages/cli-darwin-x64',
+            'packages/cli-linux-x64-gnu',
+            'packages/cli-linux-arm64-gnu',
+            'packages/cli-win32-x64-msvc',
+          ];
+          for (const dir of dirs) {
+            const p = path.join(dir, 'package.json');
+            const pkg = JSON.parse(fs.readFileSync(p, 'utf8'));
+            pkg.version = version;
+            if (pkg.optionalDependencies) {
+              for (const dep of Object.keys(pkg.optionalDependencies)) {
+                if (dep.startsWith('@bloody-web/')) {
+                  pkg.optionalDependencies[dep] = version;
+                }
+              }
+            }
+            fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + '\n');
+          }
+          NODE
 
       - name: Download release artifacts
         uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
@@ -216,47 +251,13 @@ jobs:
             { target: 'win32-x64-msvc', ext: '.exe' },
           ];
 
-          const packagesRoot = 'packages';
-          const packageDirs = new Map();
-          const walk = (dir, depth) => {
-            if (depth > 2) {
-              return;
-            }
-            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-              if (!entry.isDirectory() || entry.name === 'node_modules') {
-                continue;
-              }
-              const child = path.join(dir, entry.name);
-              const manifestPath = path.join(child, 'package.json');
-              if (fs.existsSync(manifestPath)) {
-                const pkg = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-                if (typeof pkg.name === 'string') {
-                  packageDirs.set(pkg.name, child);
-                }
-              }
-              walk(child, depth + 1);
-            }
-          };
-          walk(packagesRoot, 0);
-
           for (const { target, ext } of targets) {
-            const pkgName = `@bloody-web/cli-${target}`;
-            const conventionalDir = path.join(packagesRoot, `cli-${target}`);
-            const dir = packageDirs.get(pkgName) ?? (fs.existsSync(path.join(conventionalDir, 'package.json')) ? conventionalDir : null);
-            if (!dir) {
-              throw new Error(`missing platform package for ${target}`);
-            }
+            const dir = path.join('packages', `cli-${target}`);
             const artifact = path.join('artifacts', `bloody-web-${target}${ext}`);
             if (!fs.existsSync(artifact)) {
               throw new Error(`missing native binary artifact: ${artifact}`);
             }
-            const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
-            const binField = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.['bloody-web'];
-            let destination = path.join(dir, 'bin', `bloody-web${ext}`);
-            if (typeof binField === 'string' && !/\.(?:c|m)?js$/.test(binField)) {
-              destination = path.join(dir, binField);
-            }
-            fs.mkdirSync(path.dirname(destination), { recursive: true });
+            const destination = path.join(dir, `bloody-web${ext}`);
             fs.copyFileSync(artifact, destination);
             if (ext === '') {
               fs.chmodSync(destination, 0o755);
@@ -275,6 +276,8 @@ jobs:
           done
 
       - name: Publish platform CLI packages
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
@@ -284,12 +287,18 @@ jobs:
 
       - name: Publish @bloody-web/cli
         working-directory: packages/cli
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: npm publish --provenance --access public
 
       - name: Publish @bloody-web/api
         working-directory: sdk
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: npm publish --provenance --access public
 
       - name: Publish create-bloody-web
         working-directory: packages/create-bloody-web
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: npm publish --provenance --access public

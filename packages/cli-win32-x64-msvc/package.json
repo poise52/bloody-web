@@ -1,0 +1,22 @@
+{
+  "name": "@bloody-web/cli-win32-x64-msvc",
+  "version": "0.1.0",
+  "description": "Prebuilt bloody-web native CLI binary for Windows x64.",
+  "license": "MIT",
+  "os": ["win32"],
+  "cpu": ["x64"],
+  "preferUnplugged": true,
+  "files": ["bloody-web.exe"],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/poise52/bloody-web.git",
+    "directory": "packages/cli-win32-x64-msvc"
+  },
+  "homepage": "https://github.com/poise52/bloody-web#readme",
+  "bugs": {
+    "url": "https://github.com/poise52/bloody-web/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

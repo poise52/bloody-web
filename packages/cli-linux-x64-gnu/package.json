@@ -1,0 +1,23 @@
+{
+  "name": "@bloody-web/cli-linux-x64-gnu",
+  "version": "0.1.0",
+  "description": "Prebuilt bloody-web native CLI binary for Linux x64 (glibc).",
+  "license": "MIT",
+  "os": ["linux"],
+  "cpu": ["x64"],
+  "libc": ["glibc"],
+  "preferUnplugged": true,
+  "files": ["bloody-web"],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/poise52/bloody-web.git",
+    "directory": "packages/cli-linux-x64-gnu"
+  },
+  "homepage": "https://github.com/poise52/bloody-web#readme",
+  "bugs": {
+    "url": "https://github.com/poise52/bloody-web/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

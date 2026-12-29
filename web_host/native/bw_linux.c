@@ -1972,11 +1972,11 @@ int32_t bw_window_open_devtools(bw_handle win) {
 
 int32_t bw_window_get_rect(bw_handle win, bw_rect *out) {
     if (out == NULL) return BW_ERR_INVALID_PAYLOAD;
-    memset(out, 0, sizeof(*out));
     BwWindow *w = NULL;
     void *widget = NULL;
     int32_t rc = bw_get_window(win, &w, &widget);
     if (rc != BW_OK) return rc;
+    memset(out, 0, sizeof(*out));
     int x = 0;
     int y = 0;
     int width = (int)w->width;

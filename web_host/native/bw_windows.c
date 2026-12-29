@@ -1543,7 +1543,7 @@ static HRESULT STDMETHODCALLTYPE bw_env_invoke(ICoreWebView2CreateCoreWebView2En
     return S_OK;
 }
 
-static const ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandlerVtbl bw_env_handler_vtbl = {
+static ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandlerVtbl bw_env_handler_vtbl = {
     .QueryInterface = bw_env_qi,
     .AddRef = bw_env_addref,
     .Release = bw_env_release,
@@ -1610,7 +1610,7 @@ static HRESULT STDMETHODCALLTYPE bw_controller_invoke(ICoreWebView2CreateCoreWeb
     return S_OK;
 }
 
-static const ICoreWebView2CreateCoreWebView2ControllerCompletedHandlerVtbl bw_controller_handler_vtbl = {
+static ICoreWebView2CreateCoreWebView2ControllerCompletedHandlerVtbl bw_controller_handler_vtbl = {
     .QueryInterface = bw_controller_qi,
     .AddRef = bw_controller_addref,
     .Release = bw_controller_release,
@@ -1678,7 +1678,7 @@ static HRESULT STDMETHODCALLTYPE bw_res_invoke(ICoreWebView2WebResourceRequested
     return S_OK;
 }
 
-static const ICoreWebView2WebResourceRequestedEventHandlerVtbl bw_res_handler_vtbl = {
+static ICoreWebView2WebResourceRequestedEventHandlerVtbl bw_res_handler_vtbl = {
     .QueryInterface = bw_res_qi,
     .AddRef = bw_res_addref,
     .Release = bw_res_release,
@@ -1746,7 +1746,7 @@ static HRESULT STDMETHODCALLTYPE bw_msg_invoke(ICoreWebView2WebMessageReceivedEv
     return S_OK;
 }
 
-static const ICoreWebView2WebMessageReceivedEventHandlerVtbl bw_msg_handler_vtbl = {
+static ICoreWebView2WebMessageReceivedEventHandlerVtbl bw_msg_handler_vtbl = {
     .QueryInterface = bw_msg_qi,
     .AddRef = bw_msg_addref,
     .Release = bw_msg_release,
@@ -1780,8 +1780,12 @@ static void bw_attach_webview(BwWindow *win, ICoreWebView2Controller *controller
     }
     ICoreWebView2Controller_put_IsVisible(controller, TRUE);
     if ((win->flags & 4u) != 0u) {
-        COREWEBVIEW2_COLOR background = { 0u, 0u, 0u, 0u };
-        ICoreWebView2Controller_put_DefaultBackgroundColor(controller, background);
+        ICoreWebView2Controller2 *controller2 = NULL;
+        if (SUCCEEDED(ICoreWebView2Controller_QueryInterface(controller, &IID_ICoreWebView2Controller2, (void **)&controller2)) && controller2 != NULL) {
+            COREWEBVIEW2_COLOR background = { 0u, 0u, 0u, 0u };
+            ICoreWebView2Controller2_put_DefaultBackgroundColor(controller2, background);
+            ICoreWebView2Controller2_Release(controller2);
+        }
     }
     ICoreWebView2 *webview = NULL;
     if (FAILED(ICoreWebView2Controller_get_CoreWebView2(controller, &webview)) || webview == NULL) {
@@ -1873,7 +1877,6 @@ static void bw_window_teardown(BwWindow *win) {
             ICoreWebView2_remove_WebResourceRequested(win->webview, win->res_token);
             win->has_res_token = 0;
         }
-        ICoreWebView2_Close(win->webview);
         ICoreWebView2_Release(win->webview);
         win->webview = NULL;
     }
@@ -2006,7 +2009,7 @@ bw_handle bw_window_create(uint32_t width, uint32_t height, uint32_t flags, cons
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = bw_wnd_proc;
     wc.hInstance = GetModuleHandleW(NULL);
-    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512));
     wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     wc.lpszClassName = L"BloodyWebViewWindow";
     if (RegisterClassExW(&wc) == 0u && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
@@ -2658,7 +2661,7 @@ int32_t bw_window_set_shadow(bw_handle win_handle, uint32_t enabled) {
     if (win->hwnd == NULL) {
         return BW_ERR_WINDOW_FAILED;
     }
-    DWMNCRENDERINGPOLICY policy = enabled != 0u ? DWMNCRP_ENABLED : DWMNCRP_DISABLED;
+    enum DWMNCRENDERINGPOLICY policy = enabled != 0u ? DWMNCRP_ENABLED : DWMNCRP_DISABLED;
     HRESULT hr = DwmSetWindowAttribute(win->hwnd, DWMWA_NCRENDERING_POLICY, &policy, (DWORD)sizeof(policy));
     if (FAILED(hr)) {
         return BW_ERR_WINDOW_FAILED;
@@ -2712,11 +2715,11 @@ int32_t bw_window_get_rect(bw_handle win_handle, bw_rect *out) {
     if (out == NULL) {
         return BW_ERR_INVALID_PAYLOAD;
     }
-    memset(out, 0, sizeof(*out));
     BwWindow *win = bw_handle_to_window(win_handle);
     if (win == NULL) {
         return BW_ERR_INVALID_HANDLE;
     }
+    memset(out, 0, sizeof(*out));
     if (win->hwnd == NULL) {
         return BW_ERR_WINDOW_FAILED;
     }
@@ -2852,11 +2855,11 @@ int32_t bw_dialog_open_file(bw_handle win_handle, const uint8_t *title, uint64_t
         }
         wchar_t *folder = (wchar_t *)calloc((size_t)BW_DIALOG_PATH_CHARS, sizeof(wchar_t));
         if (folder == NULL) {
-            CoTaskMemFree(pidl);
+            CoTaskMemFree((LPVOID)(uintptr_t)pidl);
             return BW_ERR_WINDOW_FAILED;
         }
         BOOL got = SHGetPathFromIDListW(pidl, folder);
-        CoTaskMemFree(pidl);
+        CoTaskMemFree((LPVOID)(uintptr_t)pidl);
         if (got == 0) {
             free(folder);
             return BW_ERR_WINDOW_FAILED;
@@ -3184,7 +3187,7 @@ int32_t bw_tray_set(bw_handle win_handle, const uint8_t *tooltip, uint64_t toolt
     nid.uID = 1u;
     nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
     nid.uCallbackMessage = BW_TRAY_CALLBACK_MSG;
-    nid.hIcon = LoadIconW(NULL, IDI_APPLICATION);
+    nid.hIcon = LoadIconW(NULL, MAKEINTRESOURCEW(32512));
     if (tip_w != NULL) {
         bw_copy_wide_bounded(nid.szTip, 128u, tip_w);
     } else {
