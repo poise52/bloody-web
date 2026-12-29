@@ -9,7 +9,8 @@
   },
   "workspaces": [
     "sdk",
-    "packages/*",
+    "packages/cli",
+    "packages/create-bloody-web",
     "e2e"
   ],
   "scripts": {
