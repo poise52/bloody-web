@@ -6,6 +6,28 @@ priv fn check_root_boundaries() -> bool {
     path_in_root("/sandbox/file", "/sandbox") && path_in_root("/sandbox", "/sandbox") && !path_in_root("/sandbox2/file", "/sandbox") && !path_in_root("/etc/passwd", "/sandbox")
 }
 
+priv fn entries_have(entries: Vec<DirEntryInfo>, name: str, is_file: bool, is_dir: bool) -> bool {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].name == name && entries[i].is_file == is_file && entries[i].is_dir == is_dir {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn events_have(events: Vec<WatchEvent>, path: str, kind: WatchEventKind) -> bool {
+    let i: u64 = 0
+    while i < events.len() {
+        if events[i].path == path && events[i].kind == kind {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
 test "path_in_root matches segment boundaries with zero heap allocations" {
     assert check_root_boundaries()
 }
@@ -118,5 +140,271 @@ test "ScopedFsLive rejects symlink escapes with MemFs" {
         std.sys.Fs.symlink("/outside/secret.txt", "/inside/link.txt")?
         let escaped = try { ScopedFs.read("/inside/link.txt")?; false } catch { err => err.kind == .PermissionDenied }
         assert escaped
+    }
+}
+
+test "path_parent and path_leaf handle canonical paths" {
+    let parent = path_parent("/alpha/beta") ?? ""
+    assert parent == "/alpha"
+    let root_parent = path_parent("/alpha") ?? ""
+    assert root_parent == "/"
+    assert path_parent("/").is_none()
+    assert path_leaf("/alpha/beta.txt") == "beta.txt"
+    assert path_leaf("/alpha") == "alpha"
+    assert path_leaf("/") == ""
+}
+
+test "BaseDirectory enum covers Tauri variants and BaseDirMap resolves safely" {
+    let policy = ScopedFsPolicy.single("/sandbox", 64)
+    let map = BaseDirMap.new()
+    map.set(.AppData, "/sandbox/appdata")
+    map.set(.AppConfig, "/sandbox/appconfig")
+    map.set(.AppCache, "/sandbox/appcache")
+    map.set(.AppLocalData, "/sandbox/applocal")
+    map.set(.Config, "/sandbox/config")
+    map.set(.Cache, "/sandbox/cache")
+    map.set(.Data, "/sandbox/data")
+    map.set(.Desktop, "/sandbox/desktop")
+    map.set(.Document, "/sandbox/docs")
+    map.set(.Download, "/sandbox/downloads")
+    map.set(.Home, "/sandbox/profile")
+    map.set(.Temp, "/sandbox/temp")
+    map.set(.Resource, "/sandbox/resource")
+    assert BaseDirMap.resolve(map, policy, .AppData, "f")? == "/sandbox/appdata/f"
+    assert BaseDirMap.resolve(map, policy, .AppConfig, "f")? == "/sandbox/appconfig/f"
+    assert BaseDirMap.resolve(map, policy, .AppCache, "f")? == "/sandbox/appcache/f"
+    assert BaseDirMap.resolve(map, policy, .AppLocalData, "f")? == "/sandbox/applocal/f"
+    assert BaseDirMap.resolve(map, policy, .Config, "f")? == "/sandbox/config/f"
+    assert BaseDirMap.resolve(map, policy, .Cache, "f")? == "/sandbox/cache/f"
+    assert BaseDirMap.resolve(map, policy, .Data, "f")? == "/sandbox/data/f"
+    assert BaseDirMap.resolve(map, policy, .Desktop, "f")? == "/sandbox/desktop/f"
+    assert BaseDirMap.resolve(map, policy, .Document, "f")? == "/sandbox/docs/f"
+    assert BaseDirMap.resolve(map, policy, .Download, "f")? == "/sandbox/downloads/f"
+    assert BaseDirMap.resolve(map, policy, .Home, "f")? == "/sandbox/profile/f"
+    assert BaseDirMap.resolve(map, policy, .Temp, "f")? == "/sandbox/temp/f"
+    assert BaseDirMap.resolve(map, policy, .Resource, "f")? == "/sandbox/resource/f"
+    map.set(.Home, "/sandbox/profile2")
+    assert BaseDirMap.resolve(map, policy, .Home, "")? == "/sandbox/profile2"
+    assert BaseDirMap.resolve(map, policy, .Home, ".")? == "/sandbox/profile2"
+    assert BaseDirMap.resolve(map, policy, .Home, "sub/./file.txt")? == "/sandbox/profile2/sub/file.txt"
+    let dotdot = try { BaseDirMap.resolve(map, policy, .Home, "../secret")?; false } catch { err => err.kind == .PermissionDenied }
+    assert dotdot
+    let absolute = try { BaseDirMap.resolve(map, policy, .Home, "/etc/passwd")?; false } catch { err => err.kind == .PermissionDenied }
+    assert absolute
+    let backslash = try { BaseDirMap.resolve(map, policy, .Home, "bad\\name")?; false } catch { err => err.kind == .PermissionDenied }
+    assert backslash
+    let nul = try { BaseDirMap.resolve(map, policy, .Home, "bad\x00name")?; false } catch { err => err.kind == .PermissionDenied }
+    assert nul
+    let empty = BaseDirMap.new()
+    assert empty.lookup(.Desktop).is_none()
+    let missing = try { BaseDirMap.resolve(empty, policy, .Desktop, "x")?; false } catch { err => err.kind == .InvalidPayload }
+    assert missing
+    let outside_map = BaseDirMap.new()
+    outside_map.set(.Home, "/outside")
+    let outside = try { BaseDirMap.resolve(outside_map, policy, .Home, "x")?; false } catch { err => err.kind == .PermissionDenied }
+    assert outside
+    outside_map.set(.Temp, "relative-root")
+    assert outside_map.lookup(.Temp).is_none()
+    let root_policy = ScopedFsPolicy.single("/", 64)
+    let root_map = BaseDirMap.new()
+    root_map.set(.Resource, "/")
+    assert BaseDirMap.resolve(root_map, root_policy, .Resource, "alpha/beta")? == "/alpha/beta"
+    let root_abs = try { BaseDirMap.resolve(root_map, root_policy, .Resource, "/etc/passwd")?; false } catch { err => err.kind == .PermissionDenied }
+    assert root_abs
+    let root_dotdot = try { BaseDirMap.resolve(root_map, root_policy, .Resource, "../alpha")?; false } catch { err => err.kind == .PermissionDenied }
+    assert root_dotdot
+    let spec = WatchSpec.new("/sandbox/profile", true, 25)
+    assert spec.path == "/sandbox/profile" && spec.recursive && spec.delay_ms == 25
+}
+
+test "ScopedFsStub supports mkdir stat append copy rename read_dir_info remove_recursive" {
+    let policy = ScopedFsPolicy.single("/sandbox", 256)
+    provide { ScopedFsStub(policy) } {
+        ScopedFs.mkdir("/sandbox", true)?
+        ScopedFs.mkdir("/sandbox/a", false)?
+        let dir_stat = ScopedFs.stat("/sandbox/a")?
+        assert dir_stat.is_dir && !dir_stat.is_file && dir_stat.size == 0
+        let dup = try { ScopedFs.mkdir("/sandbox/a", false)?; false } catch { err => err.kind == .InvalidPayload }
+        assert dup
+        ScopedFs.mkdir("/sandbox/a", true)?
+        let missing_parent = try { ScopedFs.mkdir("/sandbox/deep/leaf", false)?; false } catch { err => err.kind == .InvalidPayload }
+        assert missing_parent
+        ScopedFs.mkdir("/sandbox/deep/leaf", true)?
+        assert ScopedFs.stat("/sandbox/deep/leaf")?.is_dir
+        ScopedFs.write("/sandbox/a/file.txt", b"hello")?
+        let file_stat = ScopedFs.stat("/sandbox/a/file.txt")?
+        assert file_stat.is_file && !file_stat.is_dir && file_stat.size == 5
+        ScopedFs.append_file("/sandbox/a/file.txt", b" world")?
+        assert ScopedFs.read_text("/sandbox/a/file.txt")? == "hello world"
+        assert ScopedFs.stat("/sandbox/a/file.txt")?.size == 11
+        ScopedFs.append_file("/sandbox/a/new.txt", b"fresh")?
+        assert ScopedFs.read_text("/sandbox/a/new.txt")? == "fresh"
+        let append_missing_parent = try { ScopedFs.append_file("/sandbox/none/x.txt", b"x")?; false } catch { err => err.kind == .InvalidPayload }
+        assert append_missing_parent
+        ScopedFs.copy_file("/sandbox/a/file.txt", "/sandbox/a/copy.txt")?
+        assert ScopedFs.read_text("/sandbox/a/copy.txt")? == "hello world"
+        let copy_out = try { ScopedFs.copy_file("/sandbox/a/file.txt", "/etc/passwd")?; false } catch { err => err.kind == .PermissionDenied }
+        assert copy_out
+        let copy_missing = try { ScopedFs.copy_file("/sandbox/a/nope.txt", "/sandbox/a/x.txt")?; false } catch { err => err.kind == .InvalidPayload }
+        assert copy_missing
+        ScopedFs.rename("/sandbox/a/copy.txt", "/sandbox/a/moved.txt")?
+        assert !ScopedFs.exists("/sandbox/a/copy.txt")?
+        assert ScopedFs.read_text("/sandbox/a/moved.txt")? == "hello world"
+        ScopedFs.rename("/sandbox/a", "/sandbox/b")?
+        assert !ScopedFs.exists("/sandbox/a")?
+        assert ScopedFs.read_text("/sandbox/b/moved.txt")? == "hello world"
+        let entries = ScopedFs.read_dir_info("/sandbox/b")?
+        assert entries_have(entries, "file.txt", true, false)
+        assert entries_have(entries, "moved.txt", true, false)
+        let dir_entries = ScopedFs.read_dir_info("/sandbox")?
+        assert entries_have(dir_entries, "b", false, true)
+        assert entries_have(dir_entries, "deep", false, true)
+        let rename_out = try { ScopedFs.rename("/sandbox/b/file.txt", "/etc/passwd")?; false } catch { err => err.kind == .PermissionDenied }
+        assert rename_out
+        let rename_in = try { ScopedFs.rename("/etc/passwd", "/sandbox/b/x.txt")?; false } catch { err => err.kind == .PermissionDenied }
+        assert rename_in
+        let rename_dotdot = try { ScopedFs.rename("/sandbox/b/file.txt", "/sandbox/../escape.txt")?; false } catch { err => err.kind == .PermissionDenied }
+        assert rename_dotdot
+        let copy_dotdot = try { ScopedFs.copy_file("/sandbox/b/file.txt", "/sandbox/../escape.txt")?; false } catch { err => err.kind == .PermissionDenied }
+        assert copy_dotdot
+        let mkdir_out = try { ScopedFs.mkdir("/outside/dir", true)?; false } catch { err => err.kind == .PermissionDenied }
+        assert mkdir_out
+        let stat_out = try { let _ = ScopedFs.stat("/etc/passwd")?; false } catch { err => err.kind == .PermissionDenied }
+        assert stat_out
+        let dir_out = try { let _ = ScopedFs.read_dir_info("/etc")?; false } catch { err => err.kind == .PermissionDenied }
+        assert dir_out
+        let append_out = try { ScopedFs.append_file("/outside.txt", b"x")?; false } catch { err => err.kind == .PermissionDenied }
+        assert append_out
+        let remove_out = try { ScopedFs.remove_recursive("/outside")?; false } catch { err => err.kind == .PermissionDenied }
+        assert remove_out
+        ScopedFs.remove_recursive("/sandbox/b")?
+        let gone = try { let _ = ScopedFs.stat("/sandbox/b")?; false } catch { err => err.kind == .InvalidPayload }
+        assert gone
+        let remove_missing = try { ScopedFs.remove_recursive("/sandbox/b")?; false } catch { err => err.kind == .InvalidPayload }
+        assert remove_missing
+    }
+}
+
+test "ScopedFsStub watches created modified and removed entries" {
+    let policy = ScopedFsPolicy.single("/sandbox", 256)
+    provide { ScopedFsStub(policy) } {
+        ScopedFs.mkdir("/sandbox", true)?
+        ScopedFs.mkdir("/sandbox/w", false)?
+        ScopedFs.write("/sandbox/w/base.txt", b"one")?
+        let id = ScopedFs.watch(WatchSpec.new("/sandbox/w", true, 10))?
+        assert ScopedFs.poll_watch(id)?.len() == 0
+        ScopedFs.write("/sandbox/w/added.txt", b"two")?
+        let created = ScopedFs.poll_watch(id)?
+        assert events_have(created, "/sandbox/w/added.txt", .Created)
+        assert ScopedFs.poll_watch(id)?.len() == 0
+        ScopedFs.append_file("/sandbox/w/added.txt", b"!")?
+        let modified = ScopedFs.poll_watch(id)?
+        assert events_have(modified, "/sandbox/w/added.txt", .Modified)
+        ScopedFs.remove("/sandbox/w/added.txt")?
+        let removed = ScopedFs.poll_watch(id)?
+        assert events_have(removed, "/sandbox/w/added.txt", .Removed)
+        ScopedFs.unwatch(id)?
+        let gone = try { let _ = ScopedFs.poll_watch(id)?; false } catch { err => err.kind == .InvalidPayload }
+        assert gone
+        let outside = try { let _ = ScopedFs.watch(WatchSpec.new("/outside", true, 10))?; false } catch { err => err.kind == .PermissionDenied }
+        assert outside
+        let missing = try { let _ = ScopedFs.watch(WatchSpec.new("/sandbox/w/none", false, 10))?; false } catch { err => err.kind == .InvalidPayload }
+        assert missing
+    }
+}
+
+test "ScopedFsLive supports mkdir stat append copy rename read_dir_info remove_recursive with MemFs" {
+    let policy = ScopedFsPolicy.single("/sandbox", 256)
+    provide { std.sys.MemFs, ScopedFsLive(policy) } {
+        std.sys.Fs.make_dir_all("/sandbox")?
+        ScopedFs.mkdir("/sandbox/a", false)?
+        let dir_stat = ScopedFs.stat("/sandbox/a")?
+        assert dir_stat.is_dir && !dir_stat.is_file && dir_stat.size == 0
+        let dup = try { ScopedFs.mkdir("/sandbox/a", false)?; false } catch { err => err.kind == .InvalidPayload }
+        assert dup
+        ScopedFs.mkdir("/sandbox/a", true)?
+        let missing_parent = try { ScopedFs.mkdir("/sandbox/deep/leaf", false)?; false } catch { err => err.kind == .InvalidPayload }
+        assert missing_parent
+        ScopedFs.mkdir("/sandbox/deep/leaf", true)?
+        assert ScopedFs.stat("/sandbox/deep/leaf")?.is_dir
+        ScopedFs.write("/sandbox/a/file.txt", b"hello")?
+        let file_stat = ScopedFs.stat("/sandbox/a/file.txt")?
+        assert file_stat.is_file && !file_stat.is_dir && file_stat.size == 5
+        ScopedFs.append_file("/sandbox/a/file.txt", b" world")?
+        assert ScopedFs.read_text("/sandbox/a/file.txt")? == "hello world"
+        assert ScopedFs.stat("/sandbox/a/file.txt")?.size == 11
+        ScopedFs.append_file("/sandbox/a/new.txt", b"fresh")?
+        assert ScopedFs.read_text("/sandbox/a/new.txt")? == "fresh"
+        let append_missing_parent = try { ScopedFs.append_file("/sandbox/none/x.txt", b"x")?; false } catch { err => err.kind == .InvalidPayload }
+        assert append_missing_parent
+        ScopedFs.copy_file("/sandbox/a/file.txt", "/sandbox/a/copy.txt")?
+        assert ScopedFs.read_text("/sandbox/a/copy.txt")? == "hello world"
+        let copy_out = try { ScopedFs.copy_file("/sandbox/a/file.txt", "/etc/passwd")?; false } catch { err => err.kind == .PermissionDenied }
+        assert copy_out
+        let copy_missing = try { ScopedFs.copy_file("/sandbox/a/nope.txt", "/sandbox/a/x.txt")?; false } catch { err => err.kind == .InvalidPayload }
+        assert copy_missing
+        ScopedFs.rename("/sandbox/a/copy.txt", "/sandbox/a/moved.txt")?
+        assert !ScopedFs.exists("/sandbox/a/copy.txt")?
+        assert ScopedFs.read_text("/sandbox/a/moved.txt")? == "hello world"
+        ScopedFs.rename("/sandbox/a", "/sandbox/b")?
+        assert !ScopedFs.exists("/sandbox/a")?
+        assert ScopedFs.read_text("/sandbox/b/moved.txt")? == "hello world"
+        let entries = ScopedFs.read_dir_info("/sandbox/b")?
+        assert entries_have(entries, "file.txt", true, false)
+        assert entries_have(entries, "moved.txt", true, false)
+        let dir_entries = ScopedFs.read_dir_info("/sandbox")?
+        assert entries_have(dir_entries, "b", false, true)
+        assert entries_have(dir_entries, "deep", false, true)
+        let rename_out = try { ScopedFs.rename("/sandbox/b/file.txt", "/etc/passwd")?; false } catch { err => err.kind == .PermissionDenied }
+        assert rename_out
+        let rename_in = try { ScopedFs.rename("/etc/passwd", "/sandbox/b/x.txt")?; false } catch { err => err.kind == .PermissionDenied }
+        assert rename_in
+        let rename_dotdot = try { ScopedFs.rename("/sandbox/b/file.txt", "/sandbox/../escape.txt")?; false } catch { err => err.kind == .PermissionDenied }
+        assert rename_dotdot
+        let copy_dotdot = try { ScopedFs.copy_file("/sandbox/b/file.txt", "/sandbox/../escape.txt")?; false } catch { err => err.kind == .PermissionDenied }
+        assert copy_dotdot
+        let mkdir_out = try { ScopedFs.mkdir("/outside/dir", true)?; false } catch { err => err.kind == .PermissionDenied }
+        assert mkdir_out
+        let stat_out = try { let _ = ScopedFs.stat("/etc/passwd")?; false } catch { err => err.kind == .PermissionDenied }
+        assert stat_out
+        let dir_out = try { let _ = ScopedFs.read_dir_info("/etc")?; false } catch { err => err.kind == .PermissionDenied }
+        assert dir_out
+        let append_out = try { ScopedFs.append_file("/outside.txt", b"x")?; false } catch { err => err.kind == .PermissionDenied }
+        assert append_out
+        let remove_out = try { ScopedFs.remove_recursive("/outside")?; false } catch { err => err.kind == .PermissionDenied }
+        assert remove_out
+        ScopedFs.remove_recursive("/sandbox/b")?
+        let gone = try { let _ = ScopedFs.stat("/sandbox/b")?; false } catch { err => err.kind == .InvalidPayload }
+        assert gone
+        let remove_missing = try { ScopedFs.remove_recursive("/sandbox/b")?; false } catch { err => err.kind == .InvalidPayload }
+        assert remove_missing
+    }
+}
+
+test "ScopedFsLive watches created modified and removed entries with MemFs" {
+    let policy = ScopedFsPolicy.single("/sandbox", 256)
+    provide { std.sys.MemFs, ScopedFsLive(policy) } {
+        std.sys.Fs.make_dir_all("/sandbox")?
+        ScopedFs.mkdir("/sandbox/w", false)?
+        ScopedFs.write("/sandbox/w/base.txt", b"one")?
+        let id = ScopedFs.watch(WatchSpec.new("/sandbox/w", true, 10))?
+        assert ScopedFs.poll_watch(id)?.len() == 0
+        ScopedFs.write("/sandbox/w/added.txt", b"two")?
+        let created = ScopedFs.poll_watch(id)?
+        assert events_have(created, "/sandbox/w/added.txt", .Created)
+        assert ScopedFs.poll_watch(id)?.len() == 0
+        ScopedFs.append_file("/sandbox/w/added.txt", b"!")?
+        let modified = ScopedFs.poll_watch(id)?
+        assert events_have(modified, "/sandbox/w/added.txt", .Modified)
+        ScopedFs.remove("/sandbox/w/added.txt")?
+        let removed = ScopedFs.poll_watch(id)?
+        assert events_have(removed, "/sandbox/w/added.txt", .Removed)
+        ScopedFs.unwatch(id)?
+        let gone = try { let _ = ScopedFs.poll_watch(id)?; false } catch { err => err.kind == .InvalidPayload }
+        assert gone
+        let outside = try { let _ = ScopedFs.watch(WatchSpec.new("/outside", true, 10))?; false } catch { err => err.kind == .PermissionDenied }
+        assert outside
+        let missing = try { let _ = ScopedFs.watch(WatchSpec.new("/sandbox/w/none", false, 10))?; false } catch { err => err.kind == .InvalidPayload }
+        assert missing
     }
 }

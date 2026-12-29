@@ -1,0 +1,536 @@
+// Scoped asset:// protocol with strict zero-alloc range parsing, URL decoding, and ETag handling.
+namespace web_core
+
+@derive(Copy, Eq, Show)
+pub enum AssetByteRange {
+    Full
+    Invalid
+    Unsatisfiable
+    Partial { start: u64, end: u64 }
+}
+
+pub struct AssetHttpResponse {
+    pub status: u32
+    pub content_type: str
+    pub content_range: str
+    pub accept_ranges: str
+    pub etag: str
+    pub csp: str
+    pub body: Vec<u8>
+}
+
+pub struct AssetProtocolPolicy {
+    priv scope: PathScope
+}
+
+pub fn AssetProtocolPolicy.new(pattern: str) -> AssetProtocolPolicy fails { WebError } {
+    let scope = PathScope.new(pattern)?
+    AssetProtocolPolicy { scope: move scope }
+}
+
+pub fn AssetProtocolPolicy.from_scope(move scope: PathScope) -> AssetProtocolPolicy {
+    AssetProtocolPolicy { scope: move scope }
+}
+
+pub fn AssetProtocolPolicy.allows(policy: AssetProtocolPolicy, asset_url: str) -> bool {
+    let decoded = ap_decode_asset_path(asset_url)
+    let .Some(path) = decoded else { return false }
+    policy.scope.allows(path)
+}
+
+pub fn parse_byte_range(header: str, total_len: u64) -> AssetByteRange {
+    let n = header.len()
+    if n == 0 {
+        return .Full
+    }
+    let start = ap_trim_left(header, 0, n)
+    let end = ap_trim_right(header, start, n)
+    if start >= end {
+        return .Invalid
+    }
+    if !ap_range_unit_prefix(header, start, end) {
+        return .Invalid
+    }
+    let spec_start = start + 6
+    if spec_start >= end {
+        return .Invalid
+    }
+    let scan = spec_start
+    while scan < end {
+        if header.byte(scan) == ',' {
+            return .Invalid
+        }
+        scan += 1
+    }
+    if header.byte(spec_start) == '-' {
+        let suffix = ap_parse_u64_range(header, spec_start + 1, end)
+        let .Some(suffix_len) = suffix else { return .Invalid }
+        if suffix_len == 0 || total_len == 0 {
+            return .Unsatisfiable
+        }
+        if suffix_len >= total_len {
+            return .Partial { start: 0, end: total_len - 1 }
+        }
+        return .Partial { start: total_len - suffix_len, end: total_len - 1 }
+    }
+    let dash = ap_find_dash(header, spec_start, end)
+    let .Some(dash_pos) = dash else { return .Invalid }
+    let first = ap_parse_u64_range(header, spec_start, dash_pos)
+    let .Some(first_pos) = first else { return .Invalid }
+    if dash_pos + 1 == end {
+        if first_pos >= total_len {
+            return .Unsatisfiable
+        }
+        return .Partial { start: first_pos, end: total_len - 1 }
+    }
+    if header.byte(dash_pos + 1) == '-' {
+        return .Invalid
+    }
+    let last = ap_parse_u64_range(header, dash_pos + 1, end)
+    let .Some(last_pos) = last else { return .Invalid }
+    if last_pos < first_pos {
+        return .Invalid
+    }
+    if first_pos >= total_len {
+        return .Unsatisfiable
+    }
+    let bound = if last_pos >= total_len { total_len - 1 } else { last_pos }
+    .Partial { start: first_pos, end: bound }
+}
+
+pub fn if_none_match_matches(header: str, etag: str) -> bool {
+    let n = header.len()
+    if n == 0 {
+        return false
+    }
+    let cursor: u64 = 0
+    while cursor <= n {
+        let seg_start = ap_trim_left(header, cursor, n)
+        let seg_stop = seg_start
+        while seg_stop < n && header.byte(seg_stop) != ',' {
+            seg_stop += 1
+        }
+        let seg_end = ap_trim_right(header, seg_start, seg_stop)
+        if seg_end > seg_start && ap_match_etag_token(header, seg_start, seg_end, etag) {
+            return true
+        }
+        if seg_stop >= n {
+            break
+        }
+        cursor = seg_stop + 1
+    }
+    false
+}
+
+pub fn serve_asset_bytes(
+    policy: AssetProtocolPolicy,
+    asset_url: str,
+    range_header: str,
+    if_none_match: str,
+    file_bytes: [u8],
+) -> AssetHttpResponse {
+    let decoded = ap_decode_asset_path(asset_url)
+    let .Some(path) = decoded else {
+        return ap_error_response(400)
+    }
+    if !policy.scope.allows(path) {
+        return ap_error_response(403)
+    }
+    let total = file_bytes.len()
+    if total == 0 {
+        return ap_error_response(404)
+    }
+    let etag = ap_etag_for(file_bytes)
+    if if_none_match_matches(if_none_match, etag) {
+        return AssetHttpResponse {
+            status: 304
+            content_type: mime_for_path(path)
+            content_range: ""
+            accept_ranges: "bytes"
+            etag: etag.clone()
+            csp: DEFAULT_CSP
+            body: []
+        }
+    }
+    let parsed = parse_byte_range(range_header, total)
+    match parsed {
+        .Invalid => ap_error_response(400),
+        .Unsatisfiable => AssetHttpResponse {
+            status: 416
+            content_type: mime_for_path(path)
+            content_range: ap_unsatisfied_range(total)
+            accept_ranges: "bytes"
+            etag: etag.clone()
+            csp: DEFAULT_CSP
+            body: []
+        },
+        .Full => {
+            let body = ap_copy_slice(file_bytes, 0, total)
+            AssetHttpResponse {
+                status: 200
+                content_type: mime_for_path(path)
+                content_range: ""
+                accept_ranges: "bytes"
+                etag: etag.clone()
+                csp: DEFAULT_CSP
+                body: move body
+            }
+        }
+        .Partial { start, end } => {
+            let length = end - start + 1
+            let body = ap_copy_slice(file_bytes, start, start + length)
+            AssetHttpResponse {
+                status: 206
+                content_type: mime_for_path(path)
+                content_range: ap_partial_range(start, end, total)
+                accept_ranges: "bytes"
+                etag: etag.clone()
+                csp: DEFAULT_CSP
+                body: move body
+            }
+        }
+    }
+}
+
+priv fn ap_is_ows(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn ap_trim_left(s: str, start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && ap_is_ows(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn ap_trim_right(s: str, start: u64, end: u64) -> u64 {
+    let i = end
+    while i > start && ap_is_ows(s.byte(i - 1)) {
+        i -= 1
+    }
+    i
+}
+
+priv fn ap_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn ap_range_unit_prefix(s: str, start: u64, end: u64) -> bool {
+    if end - start < 6 {
+        return false
+    }
+    let units = "bytes="
+    let i: u64 = 0
+    while i < 6 {
+        if ap_ascii_lower(s.byte(start + i)) != units.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn ap_parse_u64_range(s: str, start: u64, end: u64) -> Option<u64> {
+    if start >= end {
+        return .None
+    }
+    let value: u64 = 0
+    let i = start
+    while i < end {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let digit = (b - '0').to_u64()
+        if value > 1844674407370955161 {
+            return .None
+        }
+        if value == 1844674407370955161 && digit > 5 {
+            return .None
+        }
+        value = value * 10 + digit
+        i += 1
+    }
+    .Some(value)
+}
+
+priv fn ap_find_dash(s: str, start: u64, end: u64) -> Option<u64> {
+    let i = start
+    while i < end {
+        if s.byte(i) == '-' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn ap_find_url_delim(s: str, start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end {
+        let b = s.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            return i
+        }
+        i += 1
+    }
+    end
+}
+
+priv fn ap_find_query_or_fragment(s: str, start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end {
+        let b = s.byte(i)
+        if b == '?' || b == '#' {
+            return i
+        }
+        i += 1
+    }
+    end
+}
+
+priv fn ap_eq_range(s: str, start: u64, end: u64, literal: str) -> bool {
+    if end - start != literal.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < literal.len() {
+        if s.byte(start + i) != literal.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn ap_extract_raw_path(url: str) -> Option<str> {
+    let n = url.len()
+    if n == 0 {
+        return .None
+    }
+    let path_start: u64 = 0
+    if url.byte(0) == '/' {
+        path_start = 0
+    } else if url.starts_with("asset://") {
+        let auth_start: u64 = 8
+        let auth_end = ap_find_url_delim(url, auth_start, n)
+        if !ap_eq_range(url, auth_start, auth_end, "localhost") {
+            return .None
+        }
+        if auth_end < n && url.byte(auth_end) == '/' {
+            path_start = auth_end
+        } else {
+            return .Some("/")
+        }
+    } else {
+        return .None
+    }
+    let path_end = ap_find_query_or_fragment(url, path_start, n)
+    if path_start >= path_end {
+        return .None
+    }
+    .Some(url[path_start..path_end].clone())
+}
+
+priv fn ap_contains_percent(raw: str) -> bool {
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw.byte(i) == '%' {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn ap_hex_value(b: u8) -> i32 {
+    if b >= '0' && b <= '9' {
+        return (b - '0').to_i32()
+    }
+    if b >= 'a' && b <= 'f' {
+        return (b - 87).to_i32()
+    }
+    if b >= 'A' && b <= 'F' {
+        return (b - 55).to_i32()
+    }
+    -1
+}
+
+priv fn ap_validate_path_bytes(path: [u8]) -> bool {
+    let n = path.len()
+    if n == 0 || path[0] != '/' {
+        return false
+    }
+    if n == 1 {
+        return true
+    }
+    let seg_start: u64 = 1
+    let i: u64 = 1
+    while i <= n {
+        let at_end = i == n
+        let slash = !at_end && path[i] == '/'
+        if at_end || slash {
+            let seg_len = i - seg_start
+            if seg_len == 0 {
+                return false
+            }
+            if seg_len == 1 && path[seg_start] == '.' {
+                return false
+            }
+            if slash {
+                seg_start = i + 1
+            }
+        } else {
+            let b = path[i]
+            if b == 0 || b == '\\' || b < 32 || b == 127 {
+                return false
+            }
+            if b == '.' && i + 1 < n && path[i + 1] == '.' {
+                return false
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn ap_decode_path(raw: str) -> Option<str> {
+    let n = raw.len()
+    if n == 0 {
+        return .None
+    }
+    if !ap_contains_percent(raw) {
+        if !ap_validate_path_bytes(raw) {
+            return .None
+        }
+        return .Some(raw.clone())
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if b == '%' {
+            if i + 2 >= n {
+                return .None
+            }
+            let hi = ap_hex_value(raw.byte(i + 1))
+            let lo = ap_hex_value(raw.byte(i + 2))
+            if hi < 0 || lo < 0 {
+                return .None
+            }
+            out.push_byte((hi * 16 + lo).to_u8())
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    if !ap_validate_path_bytes(out.view_of()) {
+        return .None
+    }
+    let text = out.to_str() ?? ""
+    if text.len() == 0 {
+        return .None
+    }
+    .Some(text)
+}
+
+priv fn ap_decode_asset_path(asset_url: str) -> Option<str> {
+    let raw = ap_extract_raw_path(asset_url)
+    let .Some(raw_path) = raw else { return .None }
+    ap_decode_path(raw_path)
+}
+
+priv fn ap_error_response(status: u32) -> AssetHttpResponse {
+    AssetHttpResponse {
+        status: status
+        content_type: "text/plain"
+        content_range: ""
+        accept_ranges: ""
+        etag: ""
+        csp: DEFAULT_CSP
+        body: []
+    }
+}
+
+@overflow(wrap)
+priv fn ap_hash_bytes(data: [u8]) -> u64 {
+    let hash: u64 = 14695981039346656037
+    let i: u64 = 0
+    while i < data.len() {
+        hash = (hash ^ data[i].to_u64()) * 1099511628211
+        i += 1
+    }
+    hash
+}
+
+priv fn ap_hex_nibble(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' - 10 + n }
+}
+
+priv fn ap_push_hex_u64(mut out: std.bytes.Bytes, value: u64) {
+    let i: u64 = 0
+    while i < 16 {
+        let shift = (15 - i) * 4
+        let nibble = ((value >> shift) & 15).to_u8()
+        out.push_byte(ap_hex_nibble(nibble))
+        i += 1
+    }
+}
+
+priv fn ap_etag_for(data: [u8]) -> str {
+    let hash = ap_hash_bytes(data)
+    let out = std.bytes.Bytes.with_capacity(40)
+    out.push_byte('"')
+    ap_push_hex_u64(mut out, hash)
+    out.push_byte('-')
+    out.push_u64(data.len())
+    out.push_byte('"')
+    out.to_str() ?? ""
+}
+
+priv fn ap_match_etag_token(s: str, start: u64, end: u64, etag: str) -> bool {
+    if end - start == 1 && s.byte(start) == '*' {
+        return true
+    }
+    let k: u64 = start
+    if end - start >= 2 && (s.byte(start) == 'W' || s.byte(start) == 'w') && s.byte(start + 1) == '/' {
+        k = start + 2
+    }
+    if end - k != etag.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < etag.len() {
+        if s.byte(k + i) != etag.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn ap_copy_slice(data: [u8], start: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(end - start)
+    out.push_bytes(data[start..end])
+    out
+}
+
+priv fn ap_partial_range(start: u64, end: u64, total: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(48)
+    out.push_str("bytes ")
+    out.push_u64(start)
+    out.push_byte('-')
+    out.push_u64(end)
+    out.push_byte('/')
+    out.push_u64(total)
+    out.to_str() ?? ""
+}
+
+priv fn ap_unsatisfied_range(total: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_str("bytes */")
+    out.push_u64(total)
+    out.to_str() ?? ""
+}

@@ -1,0 +1,10 @@
+// Process control and single-instance plugin manifest with Fs and Process access.
+Package {
+    name: "web_process"
+    version: "0.1.0"
+    caps: [.Fs, .Process]
+    test_caps: []
+    deps: [
+        Dep { name: "web_core" }
+    ]
+}

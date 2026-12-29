@@ -6,13 +6,35 @@ priv struct StubFile {
     priv data: Vec<u8>
 }
 
+priv struct StubWatchEntry {
+    priv path: str
+    priv is_dir: bool
+    priv size: u64
+    priv digest: u64
+}
+
+priv struct StubWatch {
+    priv id: u64
+    priv root: str
+    priv recursive: bool
+    priv entries: Vec<StubWatchEntry>
+}
+
 priv struct StubStore {
     priv files: Vec<StubFile>
+    priv dirs: Vec<str>
+    priv watches: Vec<StubWatch>
+    priv next_watch_id: u64
 }
 
 pub layer ScopedFsStub(move policy: ScopedFsPolicy): ScopedFs {
     let files: std.sync.Shared<std.sync.Mutex<StubStore>> =
-        std.sync.Shared.new_mutex<StubStore>(StubStore { files: Vec.new<StubFile>() })
+        std.sync.Shared.new_mutex<StubStore>(StubStore {
+            files: Vec.new<StubFile>()
+            dirs: Vec.new<str>()
+            watches: Vec.new<StubWatch>()
+            next_watch_id: 1
+        })
 
     fn read(path: str) -> Vec<u8> fails { web_core.WebError } {
         stub_read(files, policy, path)?
@@ -42,6 +64,46 @@ pub layer ScopedFsStub(move policy: ScopedFsPolicy): ScopedFs {
     fn remove(path: str) fails { web_core.WebError } {
         stub_remove(files, policy, path)?
     }
+
+    fn mkdir(path: str, recursive: bool) fails { web_core.WebError } {
+        stub_mkdir(files, policy, path, recursive)?
+    }
+
+    fn rename(from: str, to: str) fails { web_core.WebError } {
+        stub_rename(files, policy, from, to)?
+    }
+
+    fn copy_file(from: str, to: str) fails { web_core.WebError } {
+        stub_copy_file(files, policy, from, to)?
+    }
+
+    fn stat(path: str) -> FileStat fails { web_core.WebError } {
+        stub_stat(files, policy, path)?
+    }
+
+    fn append_file(path: str, data: [u8]) fails { web_core.WebError } {
+        stub_append_file(files, policy, path, data)?
+    }
+
+    fn read_dir_info(path: str) -> Vec<DirEntryInfo> fails { web_core.WebError } {
+        stub_read_dir_info(files, policy, path)?
+    }
+
+    fn remove_recursive(path: str) fails { web_core.WebError } {
+        stub_remove_recursive(files, policy, path)?
+    }
+
+    fn watch(spec: WatchSpec) -> u64 fails { web_core.WebError } {
+        stub_watch_register(files, policy, spec)?
+    }
+
+    fn poll_watch(id: u64) -> Vec<WatchEvent> fails { web_core.WebError } {
+        stub_poll_watch(files, id)?
+    }
+
+    fn unwatch(id: u64) fails { web_core.WebError } {
+        stub_unwatch(files, id)?
+    }
 }
 
 priv fn stub_find(store: StubStore, canonical: str) -> Option<u64> {
@@ -53,6 +115,64 @@ priv fn stub_find(store: StubStore, canonical: str) -> Option<u64> {
         i += 1
     }
     .None
+}
+
+priv fn stub_store_file_exists(store: StubStore, canonical: str) -> bool {
+    match stub_find(store, canonical) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+priv fn stub_store_dir_exists(store: StubStore, canonical: str) -> bool {
+    if canonical == "/" {
+        return true
+    }
+    let i: u64 = 0
+    while i < store.dirs.len() {
+        if store.dirs[i] == canonical {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn stub_store_ensure_dir(mut store: StubStore, canonical: str) -> () fails { web_core.WebError } {
+    if stub_store_dir_exists(store, canonical) {
+        return ()
+    }
+    if stub_find(store, canonical).is_some() {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "path component is not a directory" }
+    }
+    match path_parent(canonical) {
+        .Some(p) => stub_store_ensure_dir(mut store, p)?
+        .None => fail web_core.WebError { kind: .InvalidPayload, detail: "path must be absolute" }
+    }
+    if !stub_store_dir_exists(store, canonical) {
+        store.dirs.push(canonical.clone())
+    }
+}
+
+priv fn stub_store_ensure_parents(mut store: StubStore, canonical: str) -> () fails { web_core.WebError } {
+    match path_parent(canonical) {
+        .Some(p) => stub_store_ensure_dir(mut store, p)?
+        .None => ()
+    }
+}
+
+priv fn stub_store_parent_ready(store: StubStore, canonical: str) -> () fails { web_core.WebError } {
+    match path_parent(canonical) {
+        .Some(p) => {
+            if stub_find(store, p).is_some() {
+                fail web_core.WebError { kind: .InvalidPayload, detail: "path component is not a directory" }
+            }
+            if !stub_store_dir_exists(store, p) {
+                fail web_core.WebError { kind: .InvalidPayload, detail: "parent directory not found" }
+            }
+        }
+        .None => fail web_core.WebError { kind: .InvalidPayload, detail: "path must be absolute" }
+    }
 }
 
 priv fn stub_store_read(mut store: StubStore, canonical: str, max_bytes: u64) -> Vec<u8> fails { web_core.WebError } {
@@ -69,7 +189,11 @@ priv fn stub_store_read(mut store: StubStore, canonical: str, max_bytes: u64) ->
     out
 }
 
-priv fn stub_store_write(mut store: StubStore, canonical: str, bytes: [u8]) -> () {
+priv fn stub_store_write(mut store: StubStore, canonical: str, bytes: [u8]) -> () fails { web_core.WebError } {
+    if stub_store_dir_exists(store, canonical) {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "path is a directory" }
+    }
+    stub_store_ensure_parents(mut store, canonical)?
     let data = Vec.with_capacity<u8>(bytes.len())
     data.push_bytes(bytes)
     match stub_find(store, canonical) {
@@ -83,10 +207,10 @@ priv fn stub_store_write(mut store: StubStore, canonical: str, bytes: [u8]) -> (
 }
 
 priv fn stub_store_exists(store: StubStore, canonical: str) -> bool {
-    match stub_find(store, canonical) {
-        .Some(_) => true
-        .None => false
+    if stub_find(store, canonical).is_some() {
+        return true
     }
+    stub_store_dir_exists(store, canonical)
 }
 
 priv fn stub_store_list(store: StubStore, canonical: str) -> Vec<str> {
@@ -100,6 +224,9 @@ priv fn stub_store_list(store: StubStore, canonical: str) -> Vec<str> {
 }
 
 priv fn stub_store_remove(mut store: StubStore, canonical: str) -> () fails { web_core.WebError } {
+    if stub_store_dir_exists(store, canonical) {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "path is a directory" }
+    }
     let idx = match stub_find(store, canonical) {
         .Some(i) => i
         .None => fail web_core.WebError { kind: .InvalidPayload, detail: "file not found" }
@@ -108,6 +235,338 @@ priv fn stub_store_remove(mut store: StubStore, canonical: str) -> () fails { we
         let _ = store.files.remove(idx)?
     } catch {
         std.NotFound { .. } => fail web_core.WebError { kind: .InvalidPayload, detail: "file not found" }
+    }
+}
+
+priv fn stub_store_mkdir(mut store: StubStore, canonical: str, recursive: bool) -> () fails { web_core.WebError } {
+    if stub_store_dir_exists(store, canonical) {
+        if recursive {
+            return ()
+        }
+        fail web_core.WebError { kind: .InvalidPayload, detail: "path already exists" }
+    }
+    if stub_find(store, canonical).is_some() {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "path already exists" }
+    }
+    if recursive {
+        stub_store_ensure_dir(mut store, canonical)?
+        return ()
+    }
+    stub_store_parent_ready(store, canonical)?
+    store.dirs.push(canonical.clone())
+}
+
+priv fn stub_store_rename(mut store: StubStore, from: str, to: str) -> () fails { web_core.WebError } {
+    if from == to {
+        if stub_store_file_exists(store, from) || stub_store_dir_exists(store, from) {
+            return ()
+        }
+        fail web_core.WebError { kind: .InvalidPayload, detail: "file not found" }
+    }
+    let source_file = stub_store_file_exists(store, from)
+    let source_dir = stub_store_dir_exists(store, from)
+    if !source_file && !source_dir {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "file not found" }
+    }
+    if path_in_root(to, from) {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "cannot move a path into itself" }
+    }
+    stub_store_parent_ready(store, to)?
+    if source_dir {
+        if stub_store_dir_exists(store, to) || stub_find(store, to).is_some() {
+            fail web_core.WebError { kind: .InvalidPayload, detail: "path already exists" }
+        }
+        let from_len = from.len()
+        let i: u64 = 0
+        while i < store.files.len() {
+            let old_path = store.files[i].path.clone()
+            if path_in_root(old_path, from) {
+                store.files[i].path = std.text.concat(to, old_path[from_len..])
+            }
+            i += 1
+        }
+        let j: u64 = 0
+        while j < store.dirs.len() {
+            let old_dir = store.dirs[j].clone()
+            if path_in_root(old_dir, from) {
+                let new_dir = if old_dir.len() == from_len {
+                    to.clone()
+                } else {
+                    std.text.concat(to, old_dir[from_len..])
+                }
+                store.dirs[j] = new_dir
+            }
+            j += 1
+        }
+        return ()
+    }
+    if stub_store_dir_exists(store, to) {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "path is a directory" }
+    }
+    match stub_find(store, to) {
+        .Some(dest) => {
+            try {
+                let _ = store.files.remove(dest)?
+            } catch {
+                std.NotFound { .. } => fail web_core.WebError { kind: .Unknown, detail: "failed to replace destination file" }
+            }
+        }
+        .None => ()
+    }
+    match stub_find(store, from) {
+        .Some(src) => {
+            store.files[src].path = to.clone()
+        }
+        .None => fail web_core.WebError { kind: .InvalidPayload, detail: "file not found" }
+    }
+}
+
+priv fn stub_store_copy_file(mut store: StubStore, from: str, to: str) -> () fails { web_core.WebError } {
+    let src = match stub_find(store, from) {
+        .Some(i) => i
+        .None => {
+            if stub_store_dir_exists(store, from) {
+                fail web_core.WebError { kind: .InvalidPayload, detail: "path is a directory" }
+            }
+            fail web_core.WebError { kind: .InvalidPayload, detail: "file not found" }
+        }
+    }
+    if stub_store_dir_exists(store, to) {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "path is a directory" }
+    }
+    stub_store_parent_ready(store, to)?
+    let copied = store.files[src].data.clone()
+    match stub_find(store, to) {
+        .Some(dest) => {
+            store.files[dest].data = copied
+        }
+        .None => {
+            store.files.push(StubFile { path: to.clone(), data: copied })
+        }
+    }
+}
+
+priv fn stub_store_append_file(mut store: StubStore, canonical: str, bytes: [u8]) -> () fails { web_core.WebError } {
+    if stub_store_dir_exists(store, canonical) {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "path is a directory" }
+    }
+    match stub_find(store, canonical) {
+        .Some(idx) => {
+            store.files[idx].data.push_bytes(bytes)
+        }
+        .None => {
+            stub_store_parent_ready(store, canonical)?
+            let data = Vec.with_capacity<u8>(bytes.len())
+            data.push_bytes(bytes)
+            store.files.push(StubFile { path: canonical.clone(), data: data })
+        }
+    }
+}
+
+priv fn stub_store_stat(store: StubStore, canonical: str) -> FileStat fails { web_core.WebError } {
+    match stub_find(store, canonical) {
+        .Some(idx) => FileStat {
+            size: store.files[idx].data.len()
+            is_file: true
+            is_dir: false
+        }
+        .None => {
+            if stub_store_dir_exists(store, canonical) {
+                FileStat { size: 0, is_file: false, is_dir: true }
+            } else {
+                fail web_core.WebError { kind: .InvalidPayload, detail: "file not found" }
+            }
+        }
+    }
+}
+
+priv fn stub_store_read_dir_info(store: StubStore, canonical: str) -> Vec<DirEntryInfo> fails { web_core.WebError } {
+    if !stub_store_dir_exists(store, canonical) {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "directory not found" }
+    }
+    let out = Vec.new<DirEntryInfo>()
+    for dir in store.dirs {
+        if dir != canonical && stub_is_direct_child(dir, canonical) {
+            out.push(DirEntryInfo { name: path_leaf(dir), is_file: false, is_dir: true })
+        }
+    }
+    for file in store.files {
+        if stub_is_direct_child(file.path, canonical) {
+            out.push(DirEntryInfo { name: path_leaf(file.path), is_file: true, is_dir: false })
+        }
+    }
+    out
+}
+
+priv fn stub_store_remove_recursive(mut store: StubStore, canonical: str) -> () fails { web_core.WebError } {
+    let file_exists = stub_find(store, canonical).is_some()
+    let dir_exists = stub_store_dir_exists(store, canonical)
+    if !file_exists && !dir_exists {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "file not found" }
+    }
+    let i = store.files.len()
+    while i > 0 {
+        i -= 1
+        if path_in_root(store.files[i].path, canonical) {
+            try {
+                let _ = store.files.remove(i)?
+            } catch {
+                std.NotFound { .. } => fail web_core.WebError { kind: .Unknown, detail: "failed to remove directory entry" }
+            }
+        }
+    }
+    let j = store.dirs.len()
+    while j > 0 {
+        j -= 1
+        if path_in_root(store.dirs[j], canonical) {
+            try {
+                let _ = store.dirs.remove(j)?
+            } catch {
+                std.NotFound { .. } => fail web_core.WebError { kind: .Unknown, detail: "failed to remove directory entry" }
+            }
+        }
+    }
+}
+
+priv fn stub_is_direct_child(path: str, parent: str) -> bool {
+    match path_parent(path) {
+        .Some(p) => p == parent
+        .None => false
+    }
+}
+
+priv fn stub_digest(bytes: [u8]) -> u64 {
+    let h: u64 = 1469598103934665603u64
+    let i: u64 = 0
+    while i < bytes.len() {
+        h = std.u64.wrapping_mul(h ^ bytes[i].to_u64(), 1099511628211u64)
+        i += 1
+    }
+    h
+}
+
+priv fn stub_watch_scan(store: StubStore, root: str, recursive: bool) -> Vec<StubWatchEntry> {
+    let out = Vec.new<StubWatchEntry>()
+    if stub_store_dir_exists(store, root) {
+        out.push(StubWatchEntry { path: root.clone(), is_dir: true, size: 0, digest: 0 })
+        for file in store.files {
+            if file.path != root && path_in_root(file.path, root) {
+                if recursive || stub_is_direct_child(file.path, root) {
+                    out.push(StubWatchEntry {
+                        path: file.path.clone()
+                        is_dir: false
+                        size: file.data.len()
+                        digest: stub_digest(file.data.view_of())
+                    })
+                }
+            }
+        }
+        for dir in store.dirs {
+            if dir != root && path_in_root(dir, root) {
+                if recursive || stub_is_direct_child(dir, root) {
+                    out.push(StubWatchEntry { path: dir.clone(), is_dir: true, size: 0, digest: 0 })
+                }
+            }
+        }
+    } else {
+        match stub_find(store, root) {
+            .Some(i) => out.push(StubWatchEntry {
+                path: root.clone()
+                is_dir: false
+                size: store.files[i].data.len()
+                digest: stub_digest(store.files[i].data.view_of())
+            })
+            .None => ()
+        }
+    }
+    out
+}
+
+priv fn stub_watch_locate(store: StubStore, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < store.watches.len() {
+        if store.watches[i].id == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn stub_watch_entry_index(entries: Vec<StubWatchEntry>, path: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].path == path {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn stub_watch_same(a: StubWatchEntry, b: StubWatchEntry) -> bool {
+    a.is_dir == b.is_dir && a.size == b.size && a.digest == b.digest
+}
+
+priv fn stub_watch_diff(prior: Vec<StubWatchEntry>, current: Vec<StubWatchEntry>) -> Vec<WatchEvent> {
+    let events = Vec.new<WatchEvent>()
+    for cur in current {
+        match stub_watch_entry_index(prior, cur.path) {
+            .Some(i) => {
+                if !stub_watch_same(prior[i], cur) {
+                    events.push(WatchEvent { path: cur.path.clone(), kind: .Modified })
+                }
+            }
+            .None => events.push(WatchEvent { path: cur.path.clone(), kind: .Created })
+        }
+    }
+    for old in prior {
+        match stub_watch_entry_index(current, old.path) {
+            .Some(_) => ()
+            .None => events.push(WatchEvent { path: old.path.clone(), kind: .Removed })
+        }
+    }
+    events
+}
+
+priv fn stub_store_watch_register(
+    mut store: StubStore,
+    canonical: str,
+    recursive: bool,
+) -> u64 fails { web_core.WebError } {
+    if !stub_store_file_exists(store, canonical) && !stub_store_dir_exists(store, canonical) {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "file not found" }
+    }
+    let entries = stub_watch_scan(store, canonical, recursive)
+    let id = store.next_watch_id
+    store.next_watch_id = id + 1
+    store.watches.push(StubWatch { id, root: canonical.clone(), recursive, entries })
+    id
+}
+
+priv fn stub_store_poll_watch(mut store: StubStore, id: u64) -> Vec<WatchEvent> fails { web_core.WebError } {
+    let idx = match stub_watch_locate(store, id) {
+        .Some(i) => i
+        .None => fail web_core.WebError { kind: .InvalidPayload, detail: "watch not found" }
+    }
+    let root = store.watches[idx].root.clone()
+    let recursive = store.watches[idx].recursive
+    let current = stub_watch_scan(store, root, recursive)
+    let events = stub_watch_diff(store.watches[idx].entries, current)
+    store.watches[idx].entries = current
+    events
+}
+
+priv fn stub_store_unwatch(mut store: StubStore, id: u64) -> () fails { web_core.WebError } {
+    match stub_watch_locate(store, id) {
+        .Some(i) => {
+            try {
+                let _ = store.watches.remove(i)?
+            } catch {
+                std.NotFound { .. } => fail web_core.WebError { kind: .InvalidPayload, detail: "watch not found" }
+            }
+        }
+        .None => fail web_core.WebError { kind: .InvalidPayload, detail: "watch not found" }
     }
 }
 
@@ -138,9 +597,19 @@ priv fn stub_write(
     bytes: [u8],
 ) -> () fails { web_core.WebError } {
     let canonical = resolve_scoped_path(policy, path)?
+    let got: Result<(), web_core.WebError> = Result<(), web_core.WebError>.Ok(())
     std.sync.Shared.with_mutex<StubStore, ()>(files, |mut store: StubStore| {
-        stub_store_write(mut store, canonical, bytes)
+        got = try {
+            stub_store_write(mut store, canonical, bytes)?
+            Result<(), web_core.WebError>.Ok(())
+        } catch {
+            e => Result<(), web_core.WebError>.Err(e)
+        }
     })
+    match got {
+        .Ok(_) => ()
+        .Err(err) => fail err
+    }
 }
 
 priv fn stub_exists(
@@ -179,6 +648,217 @@ priv fn stub_remove(
     std.sync.Shared.with_mutex<StubStore, ()>(files, |mut store: StubStore| {
         got = try {
             stub_store_remove(mut store, canonical)?
+            Result<(), web_core.WebError>.Ok(())
+        } catch {
+            e => Result<(), web_core.WebError>.Err(e)
+        }
+    })
+    match got {
+        .Ok(_) => ()
+        .Err(err) => fail err
+    }
+}
+
+priv fn stub_mkdir(
+    files: std.sync.Shared<std.sync.Mutex<StubStore>>,
+    policy: ScopedFsPolicy,
+    path: str,
+    recursive: bool,
+) -> () fails { web_core.WebError } {
+    let canonical = resolve_scoped_path(policy, path)?
+    let got: Result<(), web_core.WebError> = Result<(), web_core.WebError>.Ok(())
+    std.sync.Shared.with_mutex<StubStore, ()>(files, |mut store: StubStore| {
+        got = try {
+            stub_store_mkdir(mut store, canonical, recursive)?
+            Result<(), web_core.WebError>.Ok(())
+        } catch {
+            e => Result<(), web_core.WebError>.Err(e)
+        }
+    })
+    match got {
+        .Ok(_) => ()
+        .Err(err) => fail err
+    }
+}
+
+priv fn stub_rename(
+    files: std.sync.Shared<std.sync.Mutex<StubStore>>,
+    policy: ScopedFsPolicy,
+    from: str,
+    to: str,
+) -> () fails { web_core.WebError } {
+    let from_canonical = resolve_scoped_path(policy, from)?
+    let to_canonical = resolve_scoped_path(policy, to)?
+    let got: Result<(), web_core.WebError> = Result<(), web_core.WebError>.Ok(())
+    std.sync.Shared.with_mutex<StubStore, ()>(files, |mut store: StubStore| {
+        got = try {
+            stub_store_rename(mut store, from_canonical, to_canonical)?
+            Result<(), web_core.WebError>.Ok(())
+        } catch {
+            e => Result<(), web_core.WebError>.Err(e)
+        }
+    })
+    match got {
+        .Ok(_) => ()
+        .Err(err) => fail err
+    }
+}
+
+priv fn stub_copy_file(
+    files: std.sync.Shared<std.sync.Mutex<StubStore>>,
+    policy: ScopedFsPolicy,
+    from: str,
+    to: str,
+) -> () fails { web_core.WebError } {
+    let from_canonical = resolve_scoped_path(policy, from)?
+    let to_canonical = resolve_scoped_path(policy, to)?
+    let got: Result<(), web_core.WebError> = Result<(), web_core.WebError>.Ok(())
+    std.sync.Shared.with_mutex<StubStore, ()>(files, |mut store: StubStore| {
+        got = try {
+            stub_store_copy_file(mut store, from_canonical, to_canonical)?
+            Result<(), web_core.WebError>.Ok(())
+        } catch {
+            e => Result<(), web_core.WebError>.Err(e)
+        }
+    })
+    match got {
+        .Ok(_) => ()
+        .Err(err) => fail err
+    }
+}
+
+priv fn stub_stat(
+    files: std.sync.Shared<std.sync.Mutex<StubStore>>,
+    policy: ScopedFsPolicy,
+    path: str,
+) -> FileStat fails { web_core.WebError } {
+    let canonical = resolve_scoped_path(policy, path)?
+    let got: Result<FileStat, web_core.WebError> =
+        Result<FileStat, web_core.WebError>.Ok(FileStat { size: 0, is_file: false, is_dir: false })
+    std.sync.Shared.with_mutex<StubStore, ()>(files, |mut store: StubStore| {
+        got = try {
+            Result<FileStat, web_core.WebError>.Ok(stub_store_stat(store, canonical)?)
+        } catch {
+            e => Result<FileStat, web_core.WebError>.Err(e)
+        }
+    })
+    match got {
+        .Ok(info) => info
+        .Err(err) => fail err
+    }
+}
+
+priv fn stub_append_file(
+    files: std.sync.Shared<std.sync.Mutex<StubStore>>,
+    policy: ScopedFsPolicy,
+    path: str,
+    data: [u8],
+) -> () fails { web_core.WebError } {
+    let canonical = resolve_scoped_path(policy, path)?
+    let got: Result<(), web_core.WebError> = Result<(), web_core.WebError>.Ok(())
+    std.sync.Shared.with_mutex<StubStore, ()>(files, |mut store: StubStore| {
+        got = try {
+            stub_store_append_file(mut store, canonical, data)?
+            Result<(), web_core.WebError>.Ok(())
+        } catch {
+            e => Result<(), web_core.WebError>.Err(e)
+        }
+    })
+    match got {
+        .Ok(_) => ()
+        .Err(err) => fail err
+    }
+}
+
+priv fn stub_read_dir_info(
+    files: std.sync.Shared<std.sync.Mutex<StubStore>>,
+    policy: ScopedFsPolicy,
+    path: str,
+) -> Vec<DirEntryInfo> fails { web_core.WebError } {
+    let canonical = resolve_scoped_path(policy, path)?
+    let got: Result<Vec<DirEntryInfo>, web_core.WebError> =
+        Result<Vec<DirEntryInfo>, web_core.WebError>.Ok(Vec.new<DirEntryInfo>())
+    std.sync.Shared.with_mutex<StubStore, ()>(files, |mut store: StubStore| {
+        got = try {
+            Result<Vec<DirEntryInfo>, web_core.WebError>.Ok(stub_store_read_dir_info(store, canonical)?)
+        } catch {
+            e => Result<Vec<DirEntryInfo>, web_core.WebError>.Err(e)
+        }
+    })
+    match got {
+        .Ok(entries) => entries
+        .Err(err) => fail err
+    }
+}
+
+priv fn stub_remove_recursive(
+    files: std.sync.Shared<std.sync.Mutex<StubStore>>,
+    policy: ScopedFsPolicy,
+    path: str,
+) -> () fails { web_core.WebError } {
+    let canonical = resolve_scoped_path(policy, path)?
+    let got: Result<(), web_core.WebError> = Result<(), web_core.WebError>.Ok(())
+    std.sync.Shared.with_mutex<StubStore, ()>(files, |mut store: StubStore| {
+        got = try {
+            stub_store_remove_recursive(mut store, canonical)?
+            Result<(), web_core.WebError>.Ok(())
+        } catch {
+            e => Result<(), web_core.WebError>.Err(e)
+        }
+    })
+    match got {
+        .Ok(_) => ()
+        .Err(err) => fail err
+    }
+}
+
+priv fn stub_watch_register(
+    files: std.sync.Shared<std.sync.Mutex<StubStore>>,
+    policy: ScopedFsPolicy,
+    spec: WatchSpec,
+) -> u64 fails { web_core.WebError } {
+    let canonical = resolve_scoped_path(policy, spec.path)?
+    let got: Result<u64, web_core.WebError> = Result<u64, web_core.WebError>.Ok(0u64)
+    std.sync.Shared.with_mutex<StubStore, ()>(files, |mut store: StubStore| {
+        got = try {
+            Result<u64, web_core.WebError>.Ok(stub_store_watch_register(mut store, canonical, spec.recursive)?)
+        } catch {
+            e => Result<u64, web_core.WebError>.Err(e)
+        }
+    })
+    match got {
+        .Ok(id) => id
+        .Err(err) => fail err
+    }
+}
+
+priv fn stub_poll_watch(
+    files: std.sync.Shared<std.sync.Mutex<StubStore>>,
+    id: u64,
+) -> Vec<WatchEvent> fails { web_core.WebError } {
+    let got: Result<Vec<WatchEvent>, web_core.WebError> =
+        Result<Vec<WatchEvent>, web_core.WebError>.Ok(Vec.new<WatchEvent>())
+    std.sync.Shared.with_mutex<StubStore, ()>(files, |mut store: StubStore| {
+        got = try {
+            Result<Vec<WatchEvent>, web_core.WebError>.Ok(stub_store_poll_watch(mut store, id)?)
+        } catch {
+            e => Result<Vec<WatchEvent>, web_core.WebError>.Err(e)
+        }
+    })
+    match got {
+        .Ok(events) => events
+        .Err(err) => fail err
+    }
+}
+
+priv fn stub_unwatch(
+    files: std.sync.Shared<std.sync.Mutex<StubStore>>,
+    id: u64,
+) -> () fails { web_core.WebError } {
+    let got: Result<(), web_core.WebError> = Result<(), web_core.WebError>.Ok(())
+    std.sync.Shared.with_mutex<StubStore, ()>(files, |mut store: StubStore| {
+        got = try {
+            stub_store_unwatch(mut store, id)?
             Result<(), web_core.WebError>.Ok(())
         } catch {
             e => Result<(), web_core.WebError>.Err(e)

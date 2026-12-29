@@ -1,0 +1,247 @@
+// Headless tests for scoped asset:// protocol, byte ranges, ETag, and traversal guards.
+namespace web_core
+
+priv fn ap_test_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn ap_test_weak(etag: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(etag.len() + 2)
+    out.push_str("W/")
+    out.push_str(etag)
+    out.to_str() ?? ""
+}
+
+priv fn ap_test_list(a: str, b: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(a.len() + b.len() + 2)
+    out.push_str(a)
+    out.push_str(", ")
+    out.push_str(b)
+    out.to_str() ?? ""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ap_test_range_zero_alloc() -> bool {
+    parse_byte_range("bytes=0-9", 100) == .Partial { start: 0, end: 9 }
+        && parse_byte_range("bytes=10-", 100) == .Partial { start: 10, end: 99 }
+        && parse_byte_range("bytes=-5", 100) == .Partial { start: 95, end: 99 }
+        && parse_byte_range("bytes=0-1000", 100) == .Partial { start: 0, end: 99 }
+        && parse_byte_range("bytes=0-0", 100) == .Partial { start: 0, end: 0 }
+        && parse_byte_range("  BYTES=1-2  ", 100) == .Partial { start: 1, end: 2 }
+        && parse_byte_range("bytes=0-1,2-3", 100) == .Invalid
+        && parse_byte_range("nibbles=0-1", 100) == .Invalid
+        && parse_byte_range("", 100) == .Full
+        && parse_byte_range("bytes=5-2", 100) == .Invalid
+        && parse_byte_range("bytes=abc", 100) == .Invalid
+        && parse_byte_range("bytes=18446744073709551616-", 100) == .Invalid
+        && parse_byte_range("bytes=18446744073709551615-", 100) == .Unsatisfiable
+        && parse_byte_range("bytes=0-18446744073709551615", 100) == .Partial { start: 0, end: 99 }
+        && parse_byte_range("bytes=100-", 100) == .Unsatisfiable
+        && parse_byte_range("bytes=-0", 100) == .Unsatisfiable
+}
+
+test "byte range header parser allocates zero heap memory" {
+    assert ap_test_range_zero_alloc()
+}
+
+test "byte range parser accepts valid single ranges strictly" {
+    assert parse_byte_range("bytes=0-9", 100) == .Partial { start: 0, end: 9 }
+    assert parse_byte_range("bytes=2-", 10) == .Partial { start: 2, end: 9 }
+    assert parse_byte_range("bytes=-4", 10) == .Partial { start: 6, end: 9 }
+    assert parse_byte_range("bytes=-20", 10) == .Partial { start: 0, end: 9 }
+    assert parse_byte_range("bytes=0-99", 10) == .Partial { start: 0, end: 9 }
+    assert parse_byte_range("", 10) == .Full
+    assert parse_byte_range("bytes=", 10) == .Invalid
+    assert parse_byte_range("bytes=-abc", 10) == .Invalid
+    assert parse_byte_range("bytes=0-", 0) == .Unsatisfiable
+    assert parse_byte_range("bytes=-5", 0) == .Unsatisfiable
+    assert parse_byte_range("bytes=1-2,3-4", 10) == .Invalid
+    assert parse_byte_range("bytes=0--1", 10) == .Invalid
+    assert parse_byte_range("bytes=-1-2", 10) == .Invalid
+    assert parse_byte_range("bytes=0-1-2", 10) == .Invalid
+    assert parse_byte_range("bytes=0- 1", 10) == .Invalid
+    assert parse_byte_range("bytes=0-1,", 10) == .Invalid
+    assert parse_byte_range("bytes=+1-2", 10) == .Invalid
+}
+
+test "asset protocol serves full 200 with etag csp and mime" {
+    let policy = AssetProtocolPolicy.new("/assets/**")?
+    let data = std.bytes.of_str("hello world")
+    let resp = serve_asset_bytes(policy, "asset://localhost/assets/app.js", "", "", data.view_of())
+    assert resp.status == 200
+    assert resp.content_type == "text/javascript"
+    assert resp.content_range == ""
+    assert resp.accept_ranges == "bytes"
+    assert resp.csp == DEFAULT_CSP
+    assert resp.etag.len() > 2
+    assert resp.etag.byte(0) == '"'
+    assert resp.etag.byte(resp.etag.len() - 1) == '"'
+    assert ap_test_bytes_eq(resp.body, data.view_of())
+    let root_path = serve_asset_bytes(policy, "/assets/style.css", "", "", data.view_of())
+    assert root_path.status == 200
+    assert root_path.content_type == "text/css"
+    let query = serve_asset_bytes(policy, "/assets/app.js?v=2#top", "", "", data.view_of())
+    assert query.status == 200
+    assert query.content_type == "text/javascript"
+}
+
+test "asset protocol serves partial 206 ranges" {
+    let policy = AssetProtocolPolicy.new("/assets/**")?
+    let data = std.bytes.of_str("hello world")
+    let bytes = data.view_of()
+    let full = serve_asset_bytes(policy, "/assets/app.txt", "", "", bytes)
+    let head = serve_asset_bytes(policy, "/assets/app.txt", "bytes=0-4", "", bytes)
+    assert head.status == 206
+    assert head.content_type == "text/plain"
+    assert head.content_range == "bytes 0-4/11"
+    assert head.accept_ranges == "bytes"
+    assert head.etag == full.etag
+    assert head.csp == DEFAULT_CSP
+    assert ap_test_bytes_eq(head.body, "hello")
+    let open = serve_asset_bytes(policy, "/assets/app.txt", "bytes=6-", "", bytes)
+    assert open.status == 206
+    assert open.content_range == "bytes 6-10/11"
+    assert ap_test_bytes_eq(open.body, "world")
+    let suffix = serve_asset_bytes(policy, "/assets/app.txt", "bytes=-5", "", bytes)
+    assert suffix.status == 206
+    assert suffix.content_range == "bytes 6-10/11"
+    assert ap_test_bytes_eq(suffix.body, "world")
+    let clamped = serve_asset_bytes(policy, "/assets/app.txt", "bytes=6-999", "", bytes)
+    assert clamped.status == 206
+    assert clamped.content_range == "bytes 6-10/11"
+    assert ap_test_bytes_eq(clamped.body, "world")
+    let big_suffix = serve_asset_bytes(policy, "/assets/app.txt", "bytes=-999", "", bytes)
+    assert big_suffix.status == 206
+    assert big_suffix.content_range == "bytes 0-10/11"
+    assert ap_test_bytes_eq(big_suffix.body, "hello world")
+}
+
+test "asset protocol returns 304 on etag match" {
+    let policy = AssetProtocolPolicy.new("/assets/**")?
+    let data = std.bytes.of_str("cached asset")
+    let bytes = data.view_of()
+    let base = serve_asset_bytes(policy, "/assets/a.txt", "", "", bytes)
+    assert base.status == 200
+    let hit = serve_asset_bytes(policy, "/assets/a.txt", "", base.etag, bytes)
+    assert hit.status == 304
+    assert hit.content_range == ""
+    assert hit.accept_ranges == "bytes"
+    assert hit.etag == base.etag
+    assert hit.csp == DEFAULT_CSP
+    assert hit.body.len() == 0
+    let star = serve_asset_bytes(policy, "/assets/a.txt", "", "*", bytes)
+    assert star.status == 304
+    let weak_header = ap_test_weak(base.etag)
+    let weak = serve_asset_bytes(policy, "/assets/a.txt", "", weak_header, bytes)
+    assert weak.status == 304
+    let other = "\"other\""
+    let listed = ap_test_list(other, base.etag)
+    let listed_hit = serve_asset_bytes(policy, "/assets/a.txt", "", listed, bytes)
+    assert listed_hit.status == 304
+    let miss = serve_asset_bytes(policy, "/assets/a.txt", "", other, bytes)
+    assert miss.status == 200
+}
+
+test "asset protocol returns 416 for unsatisfiable ranges" {
+    let policy = AssetProtocolPolicy.new("/assets/**")?
+    let data = std.bytes.of_str("hello world")
+    let bytes = data.view_of()
+    let past_end = serve_asset_bytes(policy, "/assets/app.txt", "bytes=11-", "", bytes)
+    assert past_end.status == 416
+    assert past_end.content_range == "bytes */11"
+    assert past_end.accept_ranges == "bytes"
+    assert past_end.csp == DEFAULT_CSP
+    assert past_end.body.len() == 0
+    let start_end = serve_asset_bytes(policy, "/assets/app.txt", "bytes=20-30", "", bytes)
+    assert start_end.status == 416
+    assert start_end.content_range == "bytes */11"
+    let zero_suffix = serve_asset_bytes(policy, "/assets/app.txt", "bytes=-0", "", bytes)
+    assert zero_suffix.status == 416
+}
+
+test "asset protocol rejects malformed range headers with 400" {
+    let policy = AssetProtocolPolicy.new("/assets/**")?
+    let data = std.bytes.of_str("hello world")
+    let bytes = data.view_of()
+    assert serve_asset_bytes(policy, "/assets/app.txt", "bytes=0-1,2-3", "", bytes).status == 400
+    assert serve_asset_bytes(policy, "/assets/app.txt", "items=0-1", "", bytes).status == 400
+    assert serve_asset_bytes(policy, "/assets/app.txt", "bytes=5", "", bytes).status == 400
+    assert serve_asset_bytes(policy, "/assets/app.txt", "bytes=5-2", "", bytes).status == 400
+    assert serve_asset_bytes(policy, "/assets/app.txt", "bytes=0-x", "", bytes).status == 400
+    assert serve_asset_bytes(policy, "/assets/app.txt", "bytes=18446744073709551616-", "", bytes).status == 400
+}
+
+test "asset protocol rejects out-of-scope paths with 403" {
+    let policy = AssetProtocolPolicy.new("/assets/**")?
+    let data = std.bytes.of_str("secret payload")
+    let bytes = data.view_of()
+    let other = serve_asset_bytes(policy, "asset://localhost/secret/passwd", "", "", bytes)
+    assert other.status == 403
+    assert other.body.len() == 0
+    assert other.csp == DEFAULT_CSP
+    assert serve_asset_bytes(policy, "/other/app.js", "", "", bytes).status == 403
+    assert !policy.allows("/secret/app.js")
+    assert !policy.allows("/assets/../secret.js")
+    assert !policy.allows("relative/app.js")
+    assert policy.allows("/assets/app.js")
+    assert policy.allows("asset://localhost/assets/sub/app.js")
+}
+
+test "asset protocol rejects percent-encoded traversal and unsafe bytes" {
+    let policy = AssetProtocolPolicy.new("/assets/**")?
+    let data = std.bytes.of_str("secret payload")
+    let bytes = data.view_of()
+    let lower = serve_asset_bytes(policy, "asset://localhost/assets/%2e%2e/secret.txt", "", "", bytes)
+    assert lower.status == 400
+    let upper = serve_asset_bytes(policy, "/assets/%2E%2E/secret.txt", "", "", bytes)
+    assert upper.status == 400
+    let with_slash = serve_asset_bytes(policy, "/assets/%2e%2e%2fsecret.txt", "", "", bytes)
+    assert with_slash.status == 400
+    let backslash = serve_asset_bytes(policy, "/assets/%5csecret.txt", "", "", bytes)
+    assert backslash.status == 400
+    let nul = serve_asset_bytes(policy, "/assets/%00secret.txt", "", "", bytes)
+    assert nul.status == 400
+    let control = serve_asset_bytes(policy, "/assets/a%0ab.txt", "", "", bytes)
+    assert control.status == 400
+    let bad_hex = serve_asset_bytes(policy, "/assets/%zz.js", "", "", bytes)
+    assert bad_hex.status == 400
+    let short_escape = serve_asset_bytes(policy, "/assets/app%2", "", "", bytes)
+    assert short_escape.status == 400
+    let bad_host = serve_asset_bytes(policy, "asset://evil/assets/app.js", "", "", bytes)
+    assert bad_host.status == 400
+    let relative = serve_asset_bytes(policy, "assets/app.js", "", "", bytes)
+    assert relative.status == 400
+    assert !policy.allows("/assets/%2e%2e/secret.txt")
+    let space = serve_asset_bytes(policy, "/assets/my%20file.js", "", "", bytes)
+    assert space.status == 200
+    assert space.content_type == "text/javascript"
+}
+
+test "asset protocol reports missing empty asset with 404" {
+    let policy = AssetProtocolPolicy.new("/assets/**")?
+    let empty = std.bytes.of_str("")
+    let resp = serve_asset_bytes(policy, "/assets/missing.js", "", "", empty.view_of())
+    assert resp.status == 404
+    assert resp.body.len() == 0
+    assert resp.csp == DEFAULT_CSP
+}
+
+test "asset protocol policy rejects invalid scope glob" {
+    let rejected = try {
+        let _ = AssetProtocolPolicy.new("../assets/*")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert rejected
+}

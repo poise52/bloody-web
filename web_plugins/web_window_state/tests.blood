@@ -1,0 +1,350 @@
+// Headless tests for monitor clamping, positioner presets, JSON codecs, and store layers.
+namespace web_window_state
+
+@budget(max_heap_allocs: 0)
+priv fn ws_t_zero_alloc() -> bool {
+    let primary = MonitorRect { x: 0, y: 0, width: 1920, height: 1080, scale_x100: 100 }
+    let monitors: [MonitorRect; 1] = [primary]
+    let rect = ws_clamp_geometry(5000, -400, 800, 600, monitors)
+    let inside_ok = rect.x == 1120 && rect.y == 0 && rect.width == 800 && rect.height == 600
+    let big = ws_clamp_geometry(10, 10, 3000, 2000, monitors)
+    let big_ok = big.x == 0 && big.y == 0 && big.width == 1920 && big.height == 1080
+    let empty: [MonitorRect; 0] = []
+    let none = ws_clamp_geometry(-5, 7, 300, 200, empty)
+    let none_ok = none.x == -5 && none.y == 7 && none.width == 300 && none.height == 200
+    let (px, py) = compute_position(.Center, primary, primary, 800, 600)
+    inside_ok && big_ok && none_ok && px == 560 && py == 240
+}
+
+test "geometry clamping and positioner math stay zero allocation" {
+    assert ws_t_zero_alloc()
+}
+
+test "clamp_to_monitors keeps restored windows on connected monitors" {
+    let primary = MonitorRect { x: 0, y: 0, width: 1920, height: 1080, scale_x100: 100 }
+    let secondary = MonitorRect { x: 1920, y: 0, width: 2560, height: 1440, scale_x100: 200 }
+    let both: [MonitorRect; 2] = [primary, secondary]
+    let only_primary: [MonitorRect; 1] = [primary]
+    let saved = ws_make_state("main", 2000, 100, 800, 600, false, false, true)
+    let on_secondary = clamp_to_monitors(saved, both)
+    assert on_secondary.label == "main"
+    assert on_secondary.x == 2000 && on_secondary.y == 100
+    assert on_secondary.width == 800 && on_secondary.height == 600
+    assert on_secondary.visible && !on_secondary.maximized && !on_secondary.fullscreen
+    let after_disconnect = clamp_to_monitors(saved, only_primary)
+    assert after_disconnect.label == "main"
+    assert after_disconnect.x == 1120 && after_disconnect.y == 100
+    assert after_disconnect.width == 800 && after_disconnect.height == 600
+    let flags = ws_make_state("flags", -400, -300, 640, 480, true, true, false)
+    let clamped_flags = clamp_to_monitors(flags, only_primary)
+    assert clamped_flags.x == 0 && clamped_flags.y == 0
+    assert clamped_flags.maximized && clamped_flags.fullscreen && !clamped_flags.visible
+    let huge = ws_make_state("huge", 500, 500, 4000, 3000, false, false, true)
+    let fitted = clamp_to_monitors(huge, only_primary)
+    assert fitted.x == 0 && fitted.y == 0
+    assert fitted.width == 1920 && fitted.height == 1080
+    let right = MonitorRect { x: 0, y: 0, width: 1920, height: 1080, scale_x100: 100 }
+    let left = MonitorRect { x: -1920, y: 0, width: 1920, height: 1080, scale_x100: 100 }
+    let dual: [MonitorRect; 2] = [right, left]
+    let on_left = ws_make_state("left", -1500, 100, 800, 600, false, false, true)
+    let kept = clamp_to_monitors(on_left, dual)
+    assert kept.x == -1500 && kept.y == 100
+    let empty: [MonitorRect; 0] = []
+    let detached = ws_make_state("detached", 4500, -900, 500, 400, false, false, true)
+    let unchanged = clamp_to_monitors(detached, empty)
+    assert unchanged.x == 4500 && unchanged.y == -900
+    assert unchanged.width == 500 && unchanged.height == 400
+}
+
+test "compute_position matches tauri-plugin-positioner screen presets" {
+    let monitor = MonitorRect { x: 100, y: 50, width: 1000, height: 800, scale_x100: 200 }
+    let tray = MonitorRect { x: 1200, y: 300, width: 24, height: 24, scale_x100: 100 }
+    let top_left = compute_position(.TopLeft, monitor, tray, 200, 100)
+    assert top_left.0 == 100 && top_left.1 == 50
+    let top_right = compute_position(.TopRight, monitor, tray, 200, 100)
+    assert top_right.0 == 900 && top_right.1 == 50
+    let bottom_left = compute_position(.BottomLeft, monitor, tray, 200, 100)
+    assert bottom_left.0 == 100 && bottom_left.1 == 750
+    let bottom_right = compute_position(.BottomRight, monitor, tray, 200, 100)
+    assert bottom_right.0 == 900 && bottom_right.1 == 750
+    let top_center = compute_position(.TopCenter, monitor, tray, 200, 100)
+    assert top_center.0 == 500 && top_center.1 == 50
+    let bottom_center = compute_position(.BottomCenter, monitor, tray, 200, 100)
+    assert bottom_center.0 == 500 && bottom_center.1 == 750
+    let left_center = compute_position(.LeftCenter, monitor, tray, 200, 100)
+    assert left_center.0 == 100 && left_center.1 == 400
+    let right_center = compute_position(.RightCenter, monitor, tray, 200, 100)
+    assert right_center.0 == 900 && right_center.1 == 400
+    let center = compute_position(.Center, monitor, tray, 200, 100)
+    assert center.0 == 500 && center.1 == 400
+}
+
+test "compute_position matches tauri-plugin-positioner tray presets" {
+    let monitor = MonitorRect { x: 100, y: 50, width: 1000, height: 800, scale_x100: 200 }
+    let tray = MonitorRect { x: 1200, y: 300, width: 24, height: 24, scale_x100: 100 }
+    let tray_left = compute_position(.TrayLeft, monitor, tray, 200, 100)
+    assert tray_left.0 == 1200 && tray_left.1 == 200
+    let tray_bottom_left = compute_position(.TrayBottomLeft, monitor, tray, 200, 100)
+    assert tray_bottom_left.0 == 1200 && tray_bottom_left.1 == 300
+    let tray_right = compute_position(.TrayRight, monitor, tray, 200, 100)
+    assert tray_right.0 == 1224 && tray_right.1 == 200
+    let tray_bottom_right = compute_position(.TrayBottomRight, monitor, tray, 200, 100)
+    assert tray_bottom_right.0 == 1224 && tray_bottom_right.1 == 300
+    let tray_center = compute_position(.TrayCenter, monitor, tray, 200, 100)
+    assert tray_center.0 == 1112 && tray_center.1 == 200
+    let tray_bottom_center = compute_position(.TrayBottomCenter, monitor, tray, 200, 100)
+    assert tray_bottom_center.0 == 1112 && tray_bottom_center.1 == 300
+}
+
+test "compute_position tray fallback matches target platform parity" {
+    let monitor = MonitorRect { x: 100, y: 50, width: 1000, height: 800, scale_x100: 200 }
+    let tray = MonitorRect { x: 1200, y: 10, width: 24, height: 24, scale_x100: 100 }
+    let expected_y = match std.os.target() {
+        .Windows => 34
+        .MacOs => 10
+        .Linux | .Wasm => -90
+    }
+    let tray_left = compute_position(.TrayLeft, monitor, tray, 200, 100)
+    assert tray_left.0 == 1200 && tray_left.1 == expected_y
+    let tray_right = compute_position(.TrayRight, monitor, tray, 200, 100)
+    assert tray_right.0 == 1224 && tray_right.1 == expected_y
+    let tray_center = compute_position(.TrayCenter, monitor, tray, 200, 100)
+    assert tray_center.0 == 1112 && tray_center.1 == expected_y
+    let tray_bottom = compute_position(.TrayBottomLeft, monitor, tray, 200, 100)
+    assert tray_bottom.0 == 1200 && tray_bottom.1 == 10
+}
+
+test "WindowPosition names round-trip every preset" {
+    let presets: Vec<WindowPosition> = [
+        .TopLeft,
+        .TopRight,
+        .BottomLeft,
+        .BottomRight,
+        .TopCenter,
+        .BottomCenter,
+        .LeftCenter,
+        .RightCenter,
+        .Center,
+        .TrayLeft,
+        .TrayBottomLeft,
+        .TrayRight,
+        .TrayBottomRight,
+        .TrayCenter,
+        .TrayBottomCenter,
+    ]
+    for preset in presets {
+        let name = WindowPosition.name(preset)
+        match window_position_from_name(name) {
+            .Some(back) => assert back == preset
+            .None => assert false
+        }
+    }
+    match window_position_from_name("NotAPosition") {
+        .Some(_) => assert false
+        .None => ()
+    }
+}
+
+test "SavedWindowState JSON round-trips escaping and extremes" {
+    let state = ws_make_state("main \"quoted\" \\ win", -120, 44, 1440, 900, true, false, true)
+    let json = SavedWindowState.to_json(state)
+    let back = SavedWindowState.from_json(json)?
+    assert back == state
+    let core = SavedWindowState.default_for("core")
+    assert SavedWindowState.from_json(serialize_window_state(core))? == core
+    let maxed = ws_make_state("big", 2147483647, -2147483648, 4294967295, 4294967295, false, true, false)
+    let maxed_back = deserialize_window_state(SavedWindowState.to_json(maxed))?
+    assert maxed_back == maxed
+}
+
+test "saved state map JSON round-trips multiple labels and tauri entries" {
+    let states = Vec.new<SavedWindowState>()
+    states.push(ws_make_state("main", 10, 20, 800, 600, false, false, true))
+    states.push(ws_make_state("popup", -5, 7, 320, 240, false, false, false))
+    let json = saved_states_to_json(states)
+    let back = saved_states_from_json(json)?
+    assert back.len() == 2
+    assert back[0].label == "main" && back[0].x == 10 && back[0].y == 20
+    assert back[0].width == 800 && back[0].height == 600
+    assert !back[0].maximized && !back[0].fullscreen && back[0].visible
+    assert back[1].label == "popup" && back[1].x == -5 && back[1].y == 7
+    assert back[1].width == 320 && back[1].height == 240
+    assert !back[1].visible
+    let tauri_json = "{\"main\":{\"width\":800,\"height\":600,\"x\":10,\"y\":20,\"maximized\":true,\"visible\":false,\"fullscreen\":false}}"
+    let parsed = saved_states_from_json(tauri_json)?
+    assert parsed.len() == 1
+    assert parsed[0].label == "main"
+    assert parsed[0].x == 10 && parsed[0].y == 20
+    assert parsed[0].width == 800 && parsed[0].height == 600
+    assert parsed[0].maximized && !parsed[0].fullscreen && !parsed[0].visible
+}
+
+test "JSON decoders reject malformed and out-of-range state" {
+    let empty_bad = try {
+        let _ = SavedWindowState.from_json("")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert empty_bad
+    let trailing_bad = try {
+        let _ = SavedWindowState.from_json("{\"label\":\"a\",\"x\":0,\"y\":0,\"width\":1,\"height\":1,\"maximized\":false,\"fullscreen\":false,\"visible\":true} x")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert trailing_bad
+    let missing_bad = try {
+        let _ = SavedWindowState.from_json("{\"label\":\"a\"}")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert missing_bad
+    let bool_bad = try {
+        let _ = SavedWindowState.from_json("{\"label\":\"a\",\"x\":0,\"y\":0,\"width\":1,\"height\":1,\"maximized\":1,\"fullscreen\":false,\"visible\":true}")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert bool_bad
+    let range_bad = try {
+        let _ = SavedWindowState.from_json("{\"label\":\"a\",\"x\":3000000000,\"y\":0,\"width\":1,\"height\":1,\"maximized\":false,\"fullscreen\":false,\"visible\":true}")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert range_bad
+    let negative_bad = try {
+        let _ = SavedWindowState.from_json("{\"label\":\"a\",\"x\":0,\"y\":0,\"width\":-1,\"height\":1,\"maximized\":false,\"fullscreen\":false,\"visible\":true}")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert negative_bad
+    let label_bad = try {
+        let _ = SavedWindowState.from_json("{\"label\":\"\",\"x\":0,\"y\":0,\"width\":1,\"height\":1,\"maximized\":false,\"fullscreen\":false,\"visible\":true}")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert label_bad
+    let map_bad = try {
+        let _ = saved_states_from_json("[1, 2]")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert map_bad
+}
+
+test "WindowStateStoreStub saves replaces and loads states" {
+    provide { WindowStateStoreStub } {
+        match WindowStateStore.load("main")? {
+            .Some(_) => assert false
+            .None => ()
+        }
+        let first = ws_make_state("main", 10, 20, 800, 600, false, false, true)
+        WindowStateStore.save(first)?
+        match WindowStateStore.load("main")? {
+            .Some(loaded) => assert loaded == first
+            .None => assert false
+        }
+        let second = ws_make_state("main", 30, 40, 1024, 768, true, false, false)
+        WindowStateStore.save(second)?
+        match WindowStateStore.load("main")? {
+            .Some(loaded) => assert loaded == second
+            .None => assert false
+        }
+        let other = ws_make_state("side", 1, 2, 300, 200, false, true, true)
+        WindowStateStore.save(other)?
+        match WindowStateStore.load("side")? {
+            .Some(loaded) => assert loaded == other
+            .None => assert false
+        }
+        let bad = ws_make_state("", 0, 0, 1, 1, false, false, true)
+        let rejected = try {
+            WindowStateStore.save(bad)?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert rejected
+        let bad_load = try {
+            let _ = WindowStateStore.load("bad\nlabel")?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert bad_load
+    }
+}
+
+test "WindowStateStoreLive persists states in a JSON file with MemFs" {
+    let root = "/state"
+    provide { std.sys.MemFs, WindowStateStoreLive(root) } {
+        match WindowStateStore.load("main")? {
+            .Some(_) => assert false
+            .None => ()
+        }
+        let main = ws_make_state("main", 100, 80, 1024, 768, false, false, true)
+        let side = ws_make_state("side", -10, -20, 640, 480, true, false, false)
+        WindowStateStore.save(main)?
+        WindowStateStore.save(side)?
+        match WindowStateStore.load("main")? {
+            .Some(loaded) => assert loaded == main
+            .None => assert false
+        }
+        match WindowStateStore.load("side")? {
+            .Some(loaded) => assert loaded == side
+            .None => assert false
+        }
+        let path = "/state/.window-state.json"
+        assert std.sys.Fs.exists(path)?
+        let raw = std.sys.Fs.read(path)?
+        assert raw.len() > 2
+        let updated = ws_make_state("main", 111, 222, 1280, 720, true, true, false)
+        WindowStateStore.save(updated)?
+        match WindowStateStore.load("main")? {
+            .Some(loaded) => assert loaded == updated
+            .None => assert false
+        }
+        match WindowStateStore.load("side")? {
+            .Some(loaded) => assert loaded == side
+            .None => assert false
+        }
+        let files = std.sys.Fs.list("/state")?
+        assert files.len() == 1
+        assert files[0].name == ".window-state.json"
+    }
+}
+
+test "WindowStateStoreLive rejects unsafe roots and labels" {
+    provide { std.sys.MemFs, WindowStateStoreLive("/state/../escape") } {
+        let rejected = try {
+            WindowStateStore.save(SavedWindowState.default_for("main"))?
+            false
+        } catch {
+            err => err.kind == .PermissionDenied
+        }
+        assert rejected
+    }
+    provide { std.sys.MemFs, WindowStateStoreLive("relative") } {
+        let rejected = try {
+            let _ = WindowStateStore.load("main")?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert rejected
+    }
+    provide { std.sys.MemFs, WindowStateStoreLive("/state") } {
+        let rejected = try {
+            WindowStateStore.save(SavedWindowState.default_for(""))?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert rejected
+    }
+}

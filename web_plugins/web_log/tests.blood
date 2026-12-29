@@ -1,0 +1,133 @@
+// Headless tests for web_log level filtering, injection escaping, rotation, and stub.
+namespace web_log
+
+@budget(max_heap_allocs: 0)
+priv fn log_test_level_order() -> bool {
+    LogLevel.rank(.Trace) < LogLevel.rank(.Debug)
+        && LogLevel.rank(.Debug) < LogLevel.rank(.Info)
+        && LogLevel.rank(.Info) < LogLevel.rank(.Warn)
+        && LogLevel.rank(.Warn) < LogLevel.rank(.Error)
+        && LogLevel.allows(.Error, .Info)
+        && !LogLevel.allows(.Debug, .Warn)
+}
+
+test "log levels order and filter monotonically" {
+    assert log_test_level_order()
+    assert LogLevel.rank(.Trace) == 0
+    assert LogLevel.rank(.Error) == 4
+    assert LogLevel.allows(.Info, .Info)
+    assert LogLevel.allows(.Trace, .Trace)
+    assert !LogLevel.allows(.Trace, .Error)
+    assert LogLevel.label(.Trace) == "TRACE"
+    assert LogLevel.label(.Debug) == "DEBUG"
+    assert LogLevel.label(.Info) == "INFO"
+    assert LogLevel.label(.Warn) == "WARN"
+    assert LogLevel.label(.Error) == "ERROR"
+    assert LogTarget.label(.Stdout) == "stdout"
+    assert LogTarget.label(.File) == "file"
+    assert LogTarget.label(.Webview) == "webview"
+}
+
+test "LogRecord sanitizes CRLF and control characters against log injection" {
+    let input = "line1\r\nline2\tend\x00\\x"
+    assert sanitize_message(input) == "line1\\r\\nline2\\tend\\x00\\\\x"
+    let record = LogRecord.new(.Warn, .File, "evil\r\ninjected")
+    assert record.message == "evil\r\ninjected"
+    let line = format_log_line(LogRecord {
+        level: .Error
+        target: .Webview
+        message: "a\nb\x07"
+    })
+    assert line == "[ERROR] [webview] a\\nb\\x07\n"
+    assert line.count("\n") == 1
+    assert line.count("\r") == 0
+}
+
+test "WebLogStub filters by level and retains records in memory" {
+    provide { WebLogStub } {
+        WebLog.set_min_level(.Warn)?
+        WebLog.log_record(LogRecord.new(.Trace, .Stdout, "trace-dropped"))?
+        WebLog.log_record(LogRecord.new(.Debug, .Stdout, "debug-dropped"))?
+        WebLog.log_record(LogRecord.new(.Info, .File, "info-dropped"))?
+        WebLog.log_record(LogRecord.new(.Warn, .Webview, "warn-kept\r\nforged"))?
+        WebLog.log_record(LogRecord.new(.Error, .File, "error-kept"))?
+        WebLog.flush()?
+        let records = WebLog.records()
+        assert records.len() == 2
+        assert records[0].level == .Warn
+        assert records[0].target == .Webview
+        assert records[0].message == "warn-kept\\r\\nforged"
+        assert records[1].level == .Error
+        assert records[1].message == "error-kept"
+        WebLog.set_min_level(.Trace)?
+        WebLog.log_record(LogRecord.new(.Trace, .Stdout, "trace-kept"))?
+        assert WebLog.records().len() == 3
+    }
+}
+
+test "WebLogLive filters by level and rotates files with MemFs" {
+    let config = RotatingFileLogConfig.new("/logs", "app.log", 32, 3)
+    provide { std.sys.MemFs, WebLogLive(config) } {
+        WebLog.set_min_level(.Trace)?
+        WebLog.log_record(LogRecord.new(.Info, .File, "first-record-1"))?
+        WebLog.log_record(LogRecord.new(.Info, .File, "second-record-2"))?
+        WebLog.log_record(LogRecord.new(.Warn, .File, "third-record-3"))?
+        WebLog.flush()?
+        assert std.sys.Fs.exists("/logs/app.log")?
+        assert std.sys.Fs.exists("/logs/app.log.1")?
+        assert std.sys.Fs.exists("/logs/app.log.2")?
+        assert !std.sys.Fs.exists("/logs/app.log.3")?
+        assert std.sys.Fs.read_text("/logs/app.log")? == "[WARN] [file] third-record-3\n"
+        assert std.sys.Fs.read_text("/logs/app.log.1")? == "[INFO] [file] second-record-2\n"
+        assert std.sys.Fs.read_text("/logs/app.log.2")? == "[INFO] [file] first-record-1\n"
+        WebLog.set_min_level(.Error)?
+        WebLog.log_record(LogRecord.new(.Info, .File, "dropped-after-filter"))?
+        assert std.sys.Fs.read_text("/logs/app.log")? == "[WARN] [file] third-record-3\n"
+        assert WebLog.records().len() == 0
+    }
+}
+
+test "WebLogLive keeps a single active file when max_files is one" {
+    let config = RotatingFileLogConfig.new("/logs", "solo.log", 16, 1)
+    provide { std.sys.MemFs, WebLogLive(config) } {
+        WebLog.log_record(LogRecord.new(.Info, .File, "first-line-long"))?
+        WebLog.log_record(LogRecord.new(.Info, .File, "next-line"))?
+        assert std.sys.Fs.exists("/logs/solo.log")?
+        assert !std.sys.Fs.exists("/logs/solo.log.1")?
+        assert std.sys.Fs.read_text("/logs/solo.log")? == "[INFO] [file] next-line\n"
+    }
+}
+
+test "WebLogLive rejects unsafe config paths without writing" {
+    let bad_name = RotatingFileLogConfig.new("/logs", "../escape.log", 64, 3)
+    provide { std.sys.MemFs, WebLogLive(bad_name) } {
+        let rejected = try {
+            WebLog.log_record(LogRecord.new(.Error, .File, "escape"))?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert rejected
+        assert !std.sys.Fs.exists("/escape.log")?
+    }
+    let bad_dir = RotatingFileLogConfig.new("relative/logs", "app.log", 64, 3)
+    provide { std.sys.MemFs, WebLogLive(bad_dir) } {
+        let rejected = try {
+            WebLog.log_record(LogRecord.new(.Error, .File, "relative"))?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert rejected
+    }
+    let bad_limits = RotatingFileLogConfig.new("/logs", "app.log", 0, 0)
+    provide { std.sys.MemFs, WebLogLive(bad_limits) } {
+        let rejected = try {
+            WebLog.log_record(LogRecord.new(.Error, .File, "limits"))?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert rejected
+    }
+}

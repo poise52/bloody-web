@@ -1,0 +1,739 @@
+// Process control and single-instance coordination services with live and stub layers.
+namespace web_process
+
+pub const MAX_APP_ID_LEN: u64 = 128
+pub const MAX_FORWARD_ARGS: u64 = 64
+pub const MAX_FORWARD_ARG_LEN: u64 = 4096
+pub const MAX_FORWARD_CWD_LEN: u64 = 4096
+pub const MAX_INBOX_BYTES: u64 = 262144
+pub const MAX_QUEUED_FORWARDS: u64 = 256
+pub const MAX_RELAUNCH_ARGS: u64 = 64
+pub const MAX_RELAUNCH_ARG_LEN: u64 = 4096
+pub const LOCK_FILE: str = "web_process lock"
+
+@derive(Eq, Show)
+pub struct ForwardedArgs {
+    pub args: Vec<str>
+    pub cwd: str
+}
+
+@derive(Eq, Show)
+pub struct SingleInstanceGuard {
+    pub app_id: str
+    pub lock_dir: str
+    pub lock_path: str
+    pub inbox_path: str
+    pub acquired: bool
+}
+
+pub service AppProcess {
+    fn exit(code: i32)
+    fn relaunch(args: [str]) fails { web_core.WebError }
+}
+
+pub service AppProcessStubCtrl {
+    fn exit_codes() -> Vec<i32>
+    fn relaunches() -> Vec<Vec<str>>
+    fn clear()
+}
+
+pub service SingleInstance {
+    fn acquire_lock(app_id: str, lock_dir: str) -> SingleInstanceGuard fails { web_core.WebError }
+    fn forward_args(app_id: str, lock_dir: str, args: [str], cwd: str) -> bool fails { web_core.WebError }
+    fn poll_forwarded(app_id: str, lock_dir: str) -> Option<ForwardedArgs> fails { web_core.WebError }
+    fn release_lock(app_id: str, lock_dir: str) fails { web_core.WebError }
+}
+
+priv struct ProcessInstancePaths {
+    priv app_id: str
+    priv lock_dir: str
+    priv lock_path: str
+    priv inbox_path: str
+}
+
+priv struct ProcessStubLog {
+    priv exits: Vec<i32>
+    priv relaunches: Vec<Vec<str>>
+}
+
+priv struct ProcessStubLock {
+    priv app_id: str
+    priv lock_dir: str
+}
+
+priv struct ProcessStubInbox {
+    priv app_id: str
+    priv lock_dir: str
+    priv args: Vec<str>
+    priv cwd: str
+}
+
+priv struct ProcessInstanceStubState {
+    priv locks: Vec<ProcessStubLock>
+    priv inbox: Vec<ProcessStubInbox>
+}
+
+priv fn process_is_app_id_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95
+}
+
+pub fn validate_app_id(app_id: str) fails { web_core.WebError } {
+    let n = app_id.len()
+    if n == 0 {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "app_id must not be empty" }
+    }
+    if n > MAX_APP_ID_LEN {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "app_id exceeds maximum length" }
+    }
+    if app_id.byte(0) == 46 || app_id.byte(n - 1) == 46 {
+        fail web_core.WebError { kind: .PermissionDenied, detail: "app_id must not start or end with a dot" }
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = app_id.byte(i)
+        if b == 0 {
+            fail web_core.WebError { kind: .PermissionDenied, detail: "app_id contains a NUL byte" }
+        }
+        if b == 47 || b == 92 {
+            fail web_core.WebError { kind: .PermissionDenied, detail: "app_id contains a path separator" }
+        }
+        if b == 46 {
+            if i > 0 && app_id.byte(i - 1) == 46 {
+                fail web_core.WebError { kind: .PermissionDenied, detail: "app_id contains a traversal segment" }
+            }
+            if i + 1 < n && app_id.byte(i + 1) == 46 {
+                fail web_core.WebError { kind: .PermissionDenied, detail: "app_id contains a traversal segment" }
+            }
+        } else {
+            if !process_is_app_id_byte(b) {
+                fail web_core.WebError { kind: .ProtocolRejected, detail: "app_id contains unsupported characters" }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn process_normalize_dir(raw: str) -> str fails { web_core.WebError } {
+    let n = raw.len()
+    if n == 0 || raw.byte(0) != 47 {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "lock_dir must be an absolute path" }
+    }
+    let k: u64 = 0
+    while k < n {
+        let b = raw.byte(k)
+        if b == 0 {
+            fail web_core.WebError { kind: .PermissionDenied, detail: "lock_dir contains a NUL byte" }
+        }
+        if b == 92 {
+            fail web_core.WebError { kind: .PermissionDenied, detail: "lock_dir contains a backslash" }
+        }
+        k += 1
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let start: u64 = 1
+    let i: u64 = 1
+    while i <= n {
+        let b: u8 = if i == n { 47 } else { raw.byte(i) }
+        if b == 47 {
+            let seg_len = i - start
+            if seg_len == 2 && raw.byte(start) == 46 && raw.byte(start + 1) == 46 {
+                fail web_core.WebError { kind: .PermissionDenied, detail: "lock_dir traversal segment rejected" }
+            }
+            if seg_len > 0 && !(seg_len == 1 && raw.byte(start) == 46) {
+                out.push_byte(47)
+                out.push_str_range(raw, start, seg_len)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if out.len() == 0 {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "lock_dir must be a dedicated directory" }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn process_join(root: str, name: str) -> str {
+    if root == "/" {
+        "/$name"
+    } else {
+        "$root/$name"
+    }
+}
+
+priv fn process_instance_paths(app_id: str, lock_dir: str) -> ProcessInstancePaths fails { web_core.WebError } {
+    validate_app_id(app_id)?
+    let dir = process_normalize_dir(lock_dir)?
+    let lock_name = "single-instance-$app_id.lock"
+    let inbox_name = "single-instance-$app_id.inbox"
+    let lock_path = process_join(dir, lock_name)
+    let inbox_path = process_join(dir, inbox_name)
+    ProcessInstancePaths {
+        app_id: app_id.clone()
+        lock_dir: dir
+        lock_path: lock_path
+        inbox_path: inbox_path
+    }
+}
+
+priv fn process_validate_forward_args(args: [str], cwd: str) fails { web_core.WebError } {
+    if args.len() > MAX_FORWARD_ARGS {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "forwarded argument count exceeds maximum" }
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg.len() > MAX_FORWARD_ARG_LEN {
+            fail web_core.WebError { kind: .InvalidPayload, detail: "forwarded argument exceeds maximum length" }
+        }
+        let k: u64 = 0
+        while k < arg.len() {
+            if arg.byte(k) == 0 {
+                fail web_core.WebError { kind: .PermissionDenied, detail: "forwarded argument contains a NUL byte" }
+            }
+            k += 1
+        }
+        i += 1
+    }
+    if cwd.len() == 0 {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "forwarded cwd must not be empty" }
+    }
+    if cwd.len() > MAX_FORWARD_CWD_LEN {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "forwarded cwd exceeds maximum length" }
+    }
+    if cwd.byte(0) != 47 {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "forwarded cwd must be absolute" }
+    }
+    let c: u64 = 0
+    while c < cwd.len() {
+        if cwd.byte(c) == 0 {
+            fail web_core.WebError { kind: .PermissionDenied, detail: "forwarded cwd contains a NUL byte" }
+        }
+        c += 1
+    }
+}
+
+priv fn process_encode_forward(args: [str], cwd: str) -> Vec<u8> fails { web_core.WebError } {
+    process_validate_forward_args(args, cwd)?
+    let out = Vec.with_capacity<u8>(32)
+    out.push_u32_le(args.len().to_u32())
+    for arg in args {
+        out.push_u32_le(arg.len().to_u32())
+        let encoded = std.bytes.of_str(arg)
+        out.push_bytes(encoded.view_of())
+    }
+    out.push_u32_le(cwd.len().to_u32())
+    let encoded_cwd = std.bytes.of_str(cwd)
+    out.push_bytes(encoded_cwd.view_of())
+    out
+}
+
+priv fn process_read_u32(raw: [u8], at: u64) -> u32 fails { web_core.WebError } {
+    if at > raw.len() || raw.len() - at < 4 {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "forwarded record truncated" }
+    }
+    raw[at].to_u32()
+        | (raw[at + 1].to_u32() << 8)
+        | (raw[at + 2].to_u32() << 16)
+        | (raw[at + 3].to_u32() << 24)
+}
+
+priv fn process_read_chunk(raw: [u8], at: u64, max_len: u64) -> (str, u64) fails { web_core.WebError } {
+    let len_u32 = process_read_u32(raw, at)?
+    let len = len_u32.to_u64()
+    if len > max_len {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "forwarded field exceeds maximum length" }
+    }
+    let start = at + 4
+    if start > raw.len() || raw.len() - start < len {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "forwarded record truncated" }
+    }
+    let end = start + len
+    let text = try {
+        std.text.from_utf8_slice(raw[start..end])?
+    } catch {
+        std.Malformed { .. } => fail web_core.WebError { kind: .InvalidPayload, detail: "forwarded record is not valid UTF-8" }
+    }
+    (text, end)
+}
+
+priv fn process_decode_forward(raw: [u8], at: u64) -> (ForwardedArgs, u64) fails { web_core.WebError } {
+    let count_u32 = process_read_u32(raw, at)?
+    let count = count_u32.to_u64()
+    if count > MAX_FORWARD_ARGS {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "forwarded argument count exceeds maximum" }
+    }
+    let args = Vec.new<str>()
+    let pos = at + 4
+    let i: u64 = 0
+    while i < count {
+        let (arg, next) = process_read_chunk(raw, pos, MAX_FORWARD_ARG_LEN)?
+        args.push(arg)
+        pos = next
+        i += 1
+    }
+    let (cwd, end) = process_read_chunk(raw, pos, MAX_FORWARD_CWD_LEN)?
+    if cwd.len() == 0 {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "forwarded cwd must not be empty" }
+    }
+    if cwd.byte(0) != 47 {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "forwarded cwd must be absolute" }
+    }
+    (ForwardedArgs { args: args, cwd: cwd }, end)
+}
+
+priv fn process_map_io_error(e: std.sys.IoError) -> web_core.WebError {
+    match e.kind {
+        .NotFound => web_core.WebError { kind: .HostUnavailable, detail: "process path not found" }
+        .Denied => web_core.WebError { kind: .PermissionDenied, detail: "filesystem permission denied" }
+        .NotPermitted => web_core.WebError { kind: .PermissionDenied, detail: "filesystem operation not permitted" }
+        .Exists => web_core.WebError { kind: .InvalidPayload, detail: "filesystem entry already exists" }
+        .IsDir => web_core.WebError { kind: .InvalidPayload, detail: "path is a directory" }
+        .NotDir => web_core.WebError { kind: .InvalidPayload, detail: "path component is not a directory" }
+        .Invalid => web_core.WebError { kind: .InvalidPayload, detail: "invalid path or file" }
+        .TimedOut => web_core.WebError { kind: .WindowFailed, detail: "process operation timed out" }
+        _ => web_core.WebError { kind: .Unknown, detail: "process operation failed" }
+    }
+}
+
+priv fn process_live_acquire(lock_dir: str, lock_path: str) -> bool needs { std.sys.Fs } fails { web_core.WebError } {
+    try {
+        std.sys.Fs.make_dir_all(lock_dir)?
+    } catch {
+        e => fail process_map_io_error(e)
+    }
+    let created = try {
+        let fd = std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, LOCK_FILE)?
+        true
+    } catch {
+        e => match e.kind {
+            .Exists => false
+            _ => fail process_map_io_error(e)
+        }
+    }
+    created
+}
+
+priv fn process_live_forward(lock_path: str, inbox_path: str, record: Vec<u8>) -> bool needs { std.sys.Fs } fails { web_core.WebError } {
+    let lock_present = try {
+        std.sys.Fs.exists(lock_path)?
+    } catch {
+        e => fail process_map_io_error(e)
+    }
+    if !lock_present {
+        return false
+    }
+    let inbox_present = try {
+        std.sys.Fs.exists(inbox_path)?
+    } catch {
+        e => fail process_map_io_error(e)
+    }
+    if inbox_present {
+        let st = try {
+            std.sys.Fs.stat(inbox_path)?
+        } catch {
+            e => fail process_map_io_error(e)
+        }
+        if st.len + record.len() > MAX_INBOX_BYTES {
+            fail web_core.WebError { kind: .PermissionDenied, detail: "single-instance inbox is full" }
+        }
+    }
+    let fd = try {
+        std.sys.Fs.open(inbox_path, std.sys.OpenHow.Append)?
+    } catch {
+        e => fail process_map_io_error(e)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.write_all(fd, record.view_of())?
+    } catch {
+        e => fail process_map_io_error(e)
+    }
+    true
+}
+
+priv fn process_live_remove(path: str) -> () needs { std.sys.Fs } fails { web_core.WebError } {
+    let present = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail process_map_io_error(e)
+    }
+    if present {
+        try {
+            std.sys.Fs.remove(path)?
+        } catch {
+            e => match e.kind {
+                .NotFound => ()
+                _ => fail process_map_io_error(e)
+            }
+        }
+    }
+}
+
+priv fn process_live_poll(inbox_path: str) -> Option<ForwardedArgs> needs { std.sys.Fs } fails { web_core.WebError } {
+    let raw = try {
+        std.sys.Fs.read_regular_bounded(inbox_path, MAX_INBOX_BYTES)?
+    } catch {
+        e => match e.kind {
+            .NotFound => return .None
+            _ => fail process_map_io_error(e)
+        }
+    }
+    let bytes = std.bytes.Bytes.into_vec(move raw)
+    if bytes.len() == 0 {
+        return .None
+    }
+    let (record, end) = process_decode_forward(bytes.view_of(), 0)?
+    if end < bytes.len() {
+        let rest = bytes.slice(end, bytes.len())
+        try {
+            std.sys.Fs.write(inbox_path, rest)?
+        } catch {
+            e => fail process_map_io_error(e)
+        }
+    } else {
+        process_live_remove(inbox_path)?
+    }
+    .Some(record)
+}
+
+priv fn process_live_release(lock_path: str, inbox_path: str) -> () needs { std.sys.Fs } fails { web_core.WebError } {
+    process_live_remove(lock_path)?
+    process_live_remove(inbox_path)?
+}
+
+priv fn process_validate_relaunch_args(args: [str]) fails { web_core.WebError } {
+    if args.len() > MAX_RELAUNCH_ARGS {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "relaunch argument count exceeds maximum" }
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg.len() > MAX_RELAUNCH_ARG_LEN {
+            fail web_core.WebError { kind: .InvalidPayload, detail: "relaunch argument exceeds maximum length" }
+        }
+        let k: u64 = 0
+        while k < arg.len() {
+            if arg.byte(k) == 0 {
+                fail web_core.WebError { kind: .PermissionDenied, detail: "relaunch argument contains a NUL byte" }
+            }
+            k += 1
+        }
+        i += 1
+    }
+}
+
+priv fn process_live_relaunch(args: [str]) needs { std.sys.Process } fails { web_core.WebError } {
+    process_validate_relaunch_args(args)?
+    let path = try {
+        std.sys.Process.self_path()?
+    } catch {
+        e => fail process_map_io_error(e)
+    }
+    let cmd = std.sys.command(path)
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: false
+        reset_sigpipe: false
+        detached: true
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, options)?
+    } catch {
+        e => fail process_map_io_error(e)
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => ()
+        .Err(failed) => {
+            let std.sys.IoDetachError { child, error } = failed
+            let _ = error
+            std.sys.IoChild.abort(move child)
+            fail web_core.WebError { kind: .WindowFailed, detail: "failed to detach relaunched process" }
+        }
+    }
+}
+
+pub layer AppProcessLive: AppProcess needs { std.sys.Process } {
+    fn exit(code: i32) {
+        std.sys.Process.exit(code.to_u8())
+    }
+
+    fn relaunch(args: [str]) fails { web_core.WebError } {
+        process_live_relaunch(args)?
+    }
+}
+
+priv fn process_stub_record_exit(log: std.sync.Shared<std.sync.Mutex<ProcessStubLog>>, code: i32) {
+    std.sync.Shared.with_mutex<ProcessStubLog, ()>(log, |mut state: ProcessStubLog| {
+        state.exits.push(code)
+    })
+}
+
+priv fn process_stub_record_relaunch(log: std.sync.Shared<std.sync.Mutex<ProcessStubLog>>, args: [str]) {
+    std.sync.Shared.with_mutex<ProcessStubLog, ()>(log, |mut state: ProcessStubLog| {
+        let row = Vec.new<str>()
+        for arg in args {
+            row.push(arg.clone())
+        }
+        state.relaunches.push(row)
+    })
+}
+
+priv fn process_stub_exit_codes(log: std.sync.Shared<std.sync.Mutex<ProcessStubLog>>) -> Vec<i32> {
+    let out = Vec.new<i32>()
+    std.sync.Shared.with_mutex<ProcessStubLog, ()>(log, |mut state: ProcessStubLog| {
+        for code in state.exits {
+            out.push(code)
+        }
+    })
+    out
+}
+
+priv fn process_stub_relaunches(log: std.sync.Shared<std.sync.Mutex<ProcessStubLog>>) -> Vec<Vec<str>> {
+    let out = Vec.new<Vec<str>>()
+    std.sync.Shared.with_mutex<ProcessStubLog, ()>(log, |mut state: ProcessStubLog| {
+        for entry in state.relaunches {
+            let row = Vec.new<str>()
+            for arg in entry {
+                row.push(arg.clone())
+            }
+            out.push(row)
+        }
+    })
+    out
+}
+
+priv fn process_stub_clear(log: std.sync.Shared<std.sync.Mutex<ProcessStubLog>>) {
+    std.sync.Shared.with_mutex<ProcessStubLog, ()>(log, |mut state: ProcessStubLog| {
+        state.exits.clear()
+        state.relaunches.clear()
+    })
+}
+
+pub layer AppProcessStub: AppProcess, AppProcessStubCtrl {
+    let log: std.sync.Shared<std.sync.Mutex<ProcessStubLog>> =
+        std.sync.Shared.new_mutex<ProcessStubLog>(ProcessStubLog {
+            exits: Vec.new<i32>()
+            relaunches: Vec.new<Vec<str>>()
+        })
+
+    fn exit(code: i32) {
+        process_stub_record_exit(log, code)
+    }
+
+    fn relaunch(args: [str]) fails { web_core.WebError } {
+        process_stub_record_relaunch(log, args)
+    }
+
+    fn exit_codes() -> Vec<i32> {
+        process_stub_exit_codes(log)
+    }
+
+    fn relaunches() -> Vec<Vec<str>> {
+        process_stub_relaunches(log)
+    }
+
+    fn clear() {
+        process_stub_clear(log)
+    }
+}
+
+priv fn process_stub_find_lock(store: ProcessInstanceStubState, app_id: str, lock_dir: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < store.locks.len() {
+        if store.locks[i].app_id == app_id && store.locks[i].lock_dir == lock_dir {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn process_stub_find_inbox(store: ProcessInstanceStubState, app_id: str, lock_dir: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < store.inbox.len() {
+        if store.inbox[i].app_id == app_id && store.inbox[i].lock_dir == lock_dir {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn process_clone_args(args: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for arg in args {
+        out.push(arg.clone())
+    }
+    out
+}
+
+priv fn process_stub_acquire(
+    state: std.sync.Shared<std.sync.Mutex<ProcessInstanceStubState>>,
+    app_id: str,
+    lock_dir: str,
+) -> bool {
+    let acquired = false
+    std.sync.Shared.with_mutex<ProcessInstanceStubState, ()>(state, |mut store: ProcessInstanceStubState| {
+        if process_stub_find_lock(store, app_id, lock_dir) is .None {
+            store.locks.push(ProcessStubLock { app_id: app_id.clone(), lock_dir: lock_dir.clone() })
+            acquired = true
+        }
+    })
+    acquired
+}
+
+priv fn process_stub_forward(
+    state: std.sync.Shared<std.sync.Mutex<ProcessInstanceStubState>>,
+    app_id: str,
+    lock_dir: str,
+    args: [str],
+    cwd: str,
+) -> bool fails { web_core.WebError } {
+    let forwarded = false
+    let overflow = false
+    std.sync.Shared.with_mutex<ProcessInstanceStubState, ()>(state, |mut store: ProcessInstanceStubState| {
+        if process_stub_find_lock(store, app_id, lock_dir) is .Some(_) {
+            if store.inbox.len() >= MAX_QUEUED_FORWARDS {
+                overflow = true
+            } else {
+                store.inbox.push(ProcessStubInbox {
+                    app_id: app_id.clone()
+                    lock_dir: lock_dir.clone()
+                    args: process_clone_args(args)
+                    cwd: cwd.clone()
+                })
+                forwarded = true
+            }
+        }
+    })
+    if overflow {
+        fail web_core.WebError { kind: .PermissionDenied, detail: "single-instance inbox is full" }
+    }
+    forwarded
+}
+
+priv fn process_stub_poll(
+    state: std.sync.Shared<std.sync.Mutex<ProcessInstanceStubState>>,
+    app_id: str,
+    lock_dir: str,
+) -> Option<ForwardedArgs> {
+    let result: Option<ForwardedArgs> = .None
+    std.sync.Shared.with_mutex<ProcessInstanceStubState, ()>(state, |mut store: ProcessInstanceStubState| {
+        match process_stub_find_inbox(store, app_id, lock_dir) {
+            .Some(i) => {
+                match store.inbox.try_remove(i) {
+                    .Some(entry) => {
+                        result = .Some(ForwardedArgs {
+                            args: process_clone_args(entry.args.view_of())
+                            cwd: entry.cwd
+                        })
+                    }
+                    .None => ()
+                }
+            }
+            .None => ()
+        }
+    })
+    result
+}
+
+priv fn process_stub_release(
+    state: std.sync.Shared<std.sync.Mutex<ProcessInstanceStubState>>,
+    app_id: str,
+    lock_dir: str,
+) {
+    std.sync.Shared.with_mutex<ProcessInstanceStubState, ()>(state, |mut store: ProcessInstanceStubState| {
+        match process_stub_find_lock(store, app_id, lock_dir) {
+            .Some(i) => {
+                let _ = store.locks.try_remove(i)
+            }
+            .None => ()
+        }
+        let keep = Vec.new<ProcessStubInbox>()
+        for entry in store.inbox {
+            if !(entry.app_id == app_id && entry.lock_dir == lock_dir) {
+                keep.push(ProcessStubInbox {
+                    app_id: entry.app_id.clone()
+                    lock_dir: entry.lock_dir.clone()
+                    args: process_clone_args(entry.args.view_of())
+                    cwd: entry.cwd.clone()
+                })
+            }
+        }
+        store.inbox = keep
+    })
+}
+
+pub layer SingleInstanceLive: SingleInstance needs { std.sys.Fs } {
+    fn acquire_lock(app_id: str, lock_dir: str) -> SingleInstanceGuard fails { web_core.WebError } {
+        let paths = process_instance_paths(app_id, lock_dir)?
+        let acquired = process_live_acquire(paths.lock_dir, paths.lock_path)?
+        SingleInstanceGuard {
+            app_id: paths.app_id.clone()
+            lock_dir: paths.lock_dir.clone()
+            lock_path: paths.lock_path.clone()
+            inbox_path: paths.inbox_path.clone()
+            acquired: acquired
+        }
+    }
+
+    fn forward_args(app_id: str, lock_dir: str, args: [str], cwd: str) -> bool fails { web_core.WebError } {
+        let paths = process_instance_paths(app_id, lock_dir)?
+        let record = process_encode_forward(args, cwd)?
+        process_live_forward(paths.lock_path, paths.inbox_path, record)?
+    }
+
+    fn poll_forwarded(app_id: str, lock_dir: str) -> Option<ForwardedArgs> fails { web_core.WebError } {
+        let paths = process_instance_paths(app_id, lock_dir)?
+        process_live_poll(paths.inbox_path)?
+    }
+
+    fn release_lock(app_id: str, lock_dir: str) fails { web_core.WebError } {
+        let paths = process_instance_paths(app_id, lock_dir)?
+        process_live_release(paths.lock_path, paths.inbox_path)?
+    }
+}
+
+pub layer SingleInstanceStub: SingleInstance {
+    let state: std.sync.Shared<std.sync.Mutex<ProcessInstanceStubState>> =
+        std.sync.Shared.new_mutex<ProcessInstanceStubState>(ProcessInstanceStubState {
+            locks: Vec.new<ProcessStubLock>()
+            inbox: Vec.new<ProcessStubInbox>()
+        })
+
+    fn acquire_lock(app_id: str, lock_dir: str) -> SingleInstanceGuard fails { web_core.WebError } {
+        let paths = process_instance_paths(app_id, lock_dir)?
+        let acquired = process_stub_acquire(state, paths.app_id, paths.lock_dir)
+        SingleInstanceGuard {
+            app_id: paths.app_id.clone()
+            lock_dir: paths.lock_dir.clone()
+            lock_path: paths.lock_path.clone()
+            inbox_path: paths.inbox_path.clone()
+            acquired: acquired
+        }
+    }
+
+    fn forward_args(app_id: str, lock_dir: str, args: [str], cwd: str) -> bool fails { web_core.WebError } {
+        let paths = process_instance_paths(app_id, lock_dir)?
+        process_validate_forward_args(args, cwd)?
+        process_stub_forward(state, paths.app_id, paths.lock_dir, args, cwd)?
+    }
+
+    fn poll_forwarded(app_id: str, lock_dir: str) -> Option<ForwardedArgs> fails { web_core.WebError } {
+        let paths = process_instance_paths(app_id, lock_dir)?
+        process_stub_poll(state, paths.app_id, paths.lock_dir)
+    }
+
+    fn release_lock(app_id: str, lock_dir: str) fails { web_core.WebError } {
+        let paths = process_instance_paths(app_id, lock_dir)?
+        process_stub_release(state, paths.app_id, paths.lock_dir)
+    }
+}

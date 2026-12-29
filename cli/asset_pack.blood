@@ -1,0 +1,404 @@
+// Static asset packer generating a sorted C23 embedded asset table with binary search lookup.
+namespace cli
+
+pub const MAX_ASSET_FILES: u64 = 4096
+pub const MAX_ASSET_FILE_BYTES: u64 = 33_554_432
+pub const FNV1A64_OFFSET_BASIS: u64 = 14_695_981_039_346_656_037
+pub const FNV1A64_PRIME: u64 = 1_099_511_628_211
+
+@derive(Copy, Eq, Show)
+pub enum AssetPackErrorKind {
+    IoFailed
+    EmptyAssets
+    UnsafePath
+    SymlinkRejected
+    FileTooLarge
+    TooManyFiles
+}
+
+@derive(Eq, Show)
+pub struct AssetPackError {
+    pub kind: AssetPackErrorKind
+    pub detail: str
+}
+
+@derive(Eq, Show)
+pub struct PackedAsset {
+    pub path: str
+    pub mime: str
+    pub etag: str
+    pub etag_hex: str
+    pub size: u64
+    pub body: Vec<u8>
+}
+
+priv fn asset_pack_error(kind: AssetPackErrorKind, detail: str) -> AssetPackError {
+    AssetPackError { kind: kind, detail: detail.clone() }
+}
+
+priv fn fnv1a64(data: [u8]) -> u64 {
+    let hash: u64 = FNV1A64_OFFSET_BASIS
+    let i: u64 = 0
+    while i < data.len() {
+        hash = hash ^ data[i].to_u64()
+        hash = hash.wrapping_mul(FNV1A64_PRIME)
+        i += 1
+    }
+    hash
+}
+
+priv fn asset_pack_hex_digit(value: u64) -> u8 {
+    let nibble = value & 15
+    if nibble < 10 {
+        (48 + nibble).to_u8()
+    } else {
+        (87 + nibble).to_u8()
+    }
+}
+
+priv fn asset_pack_hex_u64(value: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < 16 {
+        let shift = (15 - i) * 4
+        out.push_byte(asset_pack_hex_digit(value >> shift) & 127)
+        i += 1
+    }
+    out
+}
+
+priv fn etag_hex(data: [u8]) -> str {
+    asset_pack_hex_u64(fnv1a64(data))
+}
+
+priv fn weak_etag(data: [u8]) -> str {
+    let hex = asset_pack_hex_u64(fnv1a64(data))
+    "W/\"${hex}\""
+}
+
+priv fn asset_pack_validate_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > 255 {
+        return false
+    }
+    if name == "." || name == ".." {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = name.byte(i)
+        if b == '/' || b == '\\' || b < 32 || b == 127 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn asset_pack_normalize_rel(rel: str) -> Option<str> {
+    if rel.len() == 0 || rel.len() + 1 > web_core.MAX_ASSET_PATH_LEN {
+        return .None
+    }
+    let i: u64 = 0
+    while i < rel.len() {
+        let b = rel.byte(i)
+        if b == '\\' || b < 32 || b == 127 {
+            return .None
+        }
+        if b == '/' {
+            if i == 0 || i + 1 >= rel.len() || rel.byte(i + 1) == '/' {
+                return .None
+            }
+        }
+        i += 1
+    }
+    let normalized = "/${rel}"
+    match web_core.normalize_asset_path(normalized) {
+        .Some(canon) => {
+            if canon == normalized {
+                .Some(normalized.clone())
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn asset_pack_validate_root(root: str) -> () needs { std.sys.Fs } fails { AssetPackError } {
+    if root.len() == 0 {
+        fail asset_pack_error(.UnsafePath, "asset root path must not be empty")
+    }
+    let i: u64 = 0
+    while i < root.len() {
+        let b = root.byte(i)
+        if b < 32 || b == 127 {
+            fail asset_pack_error(.UnsafePath, "asset root path contains control bytes")
+        }
+        i += 1
+    }
+    let segments = root.split("/")
+    for segment in segments {
+        if segment == ".." {
+            fail asset_pack_error(.UnsafePath, "asset root path must not contain traversal segments")
+        }
+    }
+    let st = try {
+        std.sys.Fs.lstat(root)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail asset_pack_error(.IoFailed, kind.message())
+    }
+    if st.kind == .Symlink {
+        fail asset_pack_error(.SymlinkRejected, "asset root must not be a symbolic link")
+    }
+    if st.kind != .Dir {
+        fail asset_pack_error(.IoFailed, "asset root is not a directory")
+    }
+}
+
+priv fn asset_pack_collect_into(
+    root: str,
+    rel: str,
+    mut out: Vec<PackedAsset>,
+) needs { std.sys.Fs } fails { AssetPackError } {
+    let dir = if rel.len() == 0 {
+        root.clone()
+    } else {
+        std.path.join(root, rel)
+    }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail asset_pack_error(.IoFailed, kind.message())
+    }
+    for entry in entries {
+        let name = entry.name.clone()
+        if !asset_pack_validate_name(name) {
+            fail asset_pack_error(.UnsafePath, "asset tree contains an unsafe entry name")
+        }
+        if entry.kind == .Symlink {
+            fail asset_pack_error(.SymlinkRejected, "symbolic links are not allowed in asset trees")
+        }
+        let child_rel = if rel.len() == 0 {
+            name.clone()
+        } else {
+            "${rel}/${name}"
+        }
+        let normalized = match asset_pack_normalize_rel(child_rel) {
+            .Some(path) => path
+            .None => fail asset_pack_error(.UnsafePath, "asset path failed normalization")
+        }
+        let full = std.path.join(root, child_rel)
+        let st = try {
+            std.sys.Fs.lstat(full)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail asset_pack_error(.IoFailed, kind.message())
+        }
+        if st.kind == .Symlink {
+            fail asset_pack_error(.SymlinkRejected, "symbolic links are not allowed in asset trees")
+        }
+        if st.kind == .Dir {
+            asset_pack_collect_into(root, child_rel, mut out)?
+        } else if st.kind == .File {
+            if out.len() >= MAX_ASSET_FILES {
+                fail asset_pack_error(.TooManyFiles, "asset tree exceeds the maximum file count")
+            }
+            if st.len > MAX_ASSET_FILE_BYTES {
+                fail asset_pack_error(.FileTooLarge, "asset exceeds the maximum file size")
+            }
+            let data = try {
+                std.sys.Fs.read_regular_bounded_nofollow(full, MAX_ASSET_FILE_BYTES)?
+            } catch {
+                std.sys.IoError { kind, .. } => fail asset_pack_error(.IoFailed, kind.message())
+            }
+            let raw = std.bytes.Bytes.into_vec(move data)
+            if raw.len() > MAX_ASSET_FILE_BYTES {
+                fail asset_pack_error(.FileTooLarge, "asset exceeds the maximum file size")
+            }
+            let hash = fnv1a64(raw)
+            let hex = asset_pack_hex_u64(hash)
+            let etag = "W/\"${hex}\""
+            let size = raw.len()
+            let mime = mime_for_path(child_rel)
+            out.push(PackedAsset {
+                path: normalized
+                mime: mime
+                etag: etag
+                etag_hex: hex
+                size: size
+                body: raw
+            })
+        } else {
+            fail asset_pack_error(.UnsafePath, "asset tree contains an unsupported entry kind")
+        }
+    }
+}
+
+priv fn collect_packed_assets(dist_dir: str) -> Vec<PackedAsset> needs { std.sys.Fs } fails { AssetPackError } {
+    asset_pack_validate_root(dist_dir)?
+    let out = Vec.new<PackedAsset>()
+    asset_pack_collect_into(dist_dir, "", mut out)?
+    if out.len() == 0 {
+        fail asset_pack_error(.EmptyAssets, "asset directory contains no files")
+    }
+    out.sort_by { a, b => a.path.cmp(b.path) }
+    let i: u64 = 1
+    while i < out.len() {
+        if out[i - 1].path == out[i].path {
+            fail asset_pack_error(.UnsafePath, "duplicate normalized asset path")
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn asset_pack_push_c_string(mut out: str, text: str) {
+    out.push_byte(34)
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 34 {
+            out.push_byte(92)
+            out.push_byte(34)
+        } else if b == 92 {
+            out.push_byte(92)
+            out.push_byte(92)
+        } else if b == 10 {
+            out.push_byte(92)
+            out.push_byte(110)
+        } else if b == 13 {
+            out.push_byte(92)
+            out.push_byte(114)
+        } else if b == 9 {
+            out.push_byte(92)
+            out.push_byte(116)
+        } else if b < 32 || b >= 127 {
+            let v = b.to_u64()
+            out.push_byte(92)
+            out.push_byte((48 + ((v >> 6) & 7)).to_u8())
+            out.push_byte((48 + ((v >> 3) & 7)).to_u8())
+            out.push_byte((48 + (v & 7)).to_u8())
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte(34)
+}
+
+priv fn asset_pack_push_hex_byte(mut out: str, value: u8) {
+    let n = value.to_u64()
+    out.push("0x")
+    out.push_byte(asset_pack_hex_digit(n >> 4) & 127)
+    out.push_byte(asset_pack_hex_digit(n) & 127)
+    out.push_byte(44)
+}
+
+priv fn asset_pack_render_c(assets: Vec<PackedAsset>) -> str {
+    let out = ""
+    out.push("// Generated by bloody-web asset packer. Do not edit.\n")
+    out.push("// Embedded static assets sorted by normalized path for binary search.\n")
+    out.push("\n")
+    out.push("#include <stddef.h>\n")
+    out.push("#include <stdint.h>\n")
+    out.push("#include <string.h>\n")
+    out.push("\n")
+    out.push("typedef struct bw_embedded_asset {\n")
+    out.push("    const char *path;\n")
+    out.push("    size_t path_len;\n")
+    out.push("    const unsigned char *data;\n")
+    out.push("    size_t data_len;\n")
+    out.push("    const char *mime;\n")
+    out.push("    const char *etag;\n")
+    out.push("    const char *etag_hex;\n")
+    out.push("} bw_embedded_asset;\n")
+    out.push("\n")
+    let idx: u64 = 0
+    for asset in assets {
+        out.push("static const unsigned char bw_asset_data_")
+        out.push_u64(idx)
+        out.push("[] = {\n")
+        if asset.body.len() == 0 {
+            asset_pack_push_hex_byte(mut out, 0)
+        } else {
+            let i: u64 = 0
+            let col: u64 = 0
+            while i < asset.body.len() {
+                if col == 12 {
+                    out.push("\n")
+                    col = 0
+                }
+                asset_pack_push_hex_byte(mut out, asset.body[i])
+                i += 1
+                col += 1
+            }
+        }
+        out.push("\n};\n")
+        out.push("\n")
+        idx += 1
+    }
+    out.push("const bw_embedded_asset bw_embedded_assets[] = {\n")
+    let table_idx: u64 = 0
+    for asset in assets {
+        out.push("    { ")
+        asset_pack_push_c_string(mut out, asset.path)
+        out.push(", ")
+        out.push_u64(asset.path.len())
+        out.push(", bw_asset_data_")
+        out.push_u64(table_idx)
+        out.push(", ")
+        out.push_u64(asset.body.len())
+        out.push(", ")
+        asset_pack_push_c_string(mut out, asset.mime)
+        out.push(", ")
+        asset_pack_push_c_string(mut out, asset.etag)
+        out.push(", ")
+        asset_pack_push_c_string(mut out, asset.etag_hex)
+        out.push(" },\n")
+        table_idx += 1
+    }
+    out.push("};\n")
+    out.push("\n")
+    out.push("const size_t bw_embedded_assets_count = sizeof(bw_embedded_assets) / sizeof(bw_embedded_assets[0]);\n")
+    out.push("\n")
+    out.push("const bw_embedded_asset *bw_embedded_asset_lookup(const char *path, size_t path_len) {\n")
+    out.push("    size_t lo = 0;\n")
+    out.push("    size_t hi = bw_embedded_assets_count;\n")
+    out.push("    while (lo < hi) {\n")
+    out.push("        size_t mid = lo + (hi - lo) / 2;\n")
+    out.push("        const bw_embedded_asset *asset = &bw_embedded_assets[mid];\n")
+    out.push("        size_t common = path_len < asset->path_len ? path_len : asset->path_len;\n")
+    out.push("        int cmp = 0;\n")
+    out.push("        if (common > 0) {\n")
+    out.push("            cmp = memcmp(path, asset->path, common);\n")
+    out.push("        }\n")
+    out.push("        if (cmp == 0 && asset->path_len != path_len) {\n")
+    out.push("            cmp = asset->path_len < path_len ? -1 : 1;\n")
+    out.push("        }\n")
+    out.push("        if (cmp == 0) {\n")
+    out.push("            return asset;\n")
+    out.push("        }\n")
+    out.push("        if (cmp < 0) {\n")
+    out.push("            hi = mid;\n")
+    out.push("        } else {\n")
+    out.push("            lo = mid + 1;\n")
+    out.push("        }\n")
+    out.push("    }\n")
+    out.push("    return NULL;\n")
+    out.push("}\n")
+    out
+}
+
+priv fn pack_frontend_assets(dist_dir: str, out_c_path: str) -> () needs { std.sys.Fs } fails { AssetPackError } {
+    if out_c_path.len() == 0 {
+        fail asset_pack_error(.UnsafePath, "output path must not be empty")
+    }
+    let assets = collect_packed_assets(dist_dir)?
+    let source = asset_pack_render_c(assets)
+    let bytes = std.bytes.of_str(source)
+    try {
+        std.sys.Fs.write(out_c_path, bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail asset_pack_error(.IoFailed, kind.message())
+    }
+}

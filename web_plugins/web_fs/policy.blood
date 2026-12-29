@@ -109,6 +109,130 @@ pub fn check_read_size(policy: ScopedFsPolicy, size: u64) -> () fails { web_core
     }
 }
 
+pub fn path_parent(path: str) -> Option<str> {
+    let n = path.len()
+    if n <= 1 || path.byte(0) != 47 {
+        return .None
+    }
+    let i = n
+    while i > 0 && path.byte(i - 1) != 47 {
+        i -= 1
+    }
+    if i <= 1 {
+        return .Some("/")
+    }
+    .Some(path[0..i - 1].clone())
+}
+
+pub fn path_leaf(path: str) -> str {
+    let n = path.len()
+    if n == 0 {
+        return ""
+    }
+    let i = n
+    while i > 0 && path.byte(i - 1) != 47 {
+        i -= 1
+    }
+    if i == n {
+        return ""
+    }
+    path[i..n].clone()
+}
+
+pub fn BaseDirMap.new() -> BaseDirMap {
+    BaseDirMap { entries: Vec.new<BaseDirEntry>() }
+}
+
+pub fn BaseDirMap.set(mut map: BaseDirMap, directory: BaseDirectory, root: str) {
+    let normalized = match normalize_root(root) {
+        .Some(n) => n
+        .None => return ()
+    }
+    let found: u64 = map.entries.len()
+    let i: u64 = 0
+    while i < map.entries.len() {
+        if map.entries[i].directory == directory {
+            found = i
+            i = map.entries.len()
+        } else {
+            i += 1
+        }
+    }
+    if found < map.entries.len() {
+        map.entries[found].root = normalized
+    } else {
+        map.entries.push(BaseDirEntry { directory, root: normalized })
+    }
+}
+
+pub fn BaseDirMap.lookup(map: BaseDirMap, directory: BaseDirectory) -> Option<str> {
+    let i: u64 = 0
+    while i < map.entries.len() {
+        if map.entries[i].directory == directory {
+            return .Some(map.entries[i].root.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn BaseDirMap.resolve(
+    map: BaseDirMap,
+    policy: ScopedFsPolicy,
+    directory: BaseDirectory,
+    relative: str,
+) -> str fails { web_core.WebError } {
+    let root = match BaseDirMap.lookup(map, directory) {
+        .Some(r) => r
+        .None => fail web_core.WebError { kind: .InvalidPayload, detail: "base directory is not configured" }
+    }
+    let normalized_root = match normalize_root(root) {
+        .Some(r) => r
+        .None => fail web_core.WebError { kind: .InvalidPayload, detail: "base directory root is invalid" }
+    }
+    if !ScopedFsPolicy.contains(policy, normalized_root) {
+        fail web_core.WebError { kind: .PermissionDenied, detail: "base directory root is outside allowed roots" }
+    }
+    let n = relative.len()
+    if n > 0 && relative.byte(0) == 47 {
+        fail web_core.WebError { kind: .PermissionDenied, detail: "base relative path must not be absolute" }
+    }
+    let k: u64 = 0
+    while k < n {
+        let b = relative.byte(k)
+        if b == 0 {
+            fail web_core.WebError { kind: .PermissionDenied, detail: "path contains a NUL byte" }
+        }
+        if b == 92 {
+            fail web_core.WebError { kind: .PermissionDenied, detail: "path contains a backslash" }
+        }
+        k += 1
+    }
+    let joined = base_dir_join(normalized_root, relative)
+    let canonical = canonicalize_path(joined)?
+    if !path_in_root(canonical, normalized_root) {
+        fail web_core.WebError { kind: .PermissionDenied, detail: "base relative path escapes base directory" }
+    }
+    if !ScopedFsPolicy.contains(policy, canonical) {
+        fail web_core.WebError { kind: .PermissionDenied, detail: "path is outside allowed roots" }
+    }
+    canonical
+}
+
+priv fn base_dir_join(root: str, relative: str) -> str {
+    if relative.len() == 0 {
+        return root.clone()
+    }
+    if root == "/" {
+        return std.text.concat("/", relative)
+    }
+    let out = std.text.with_capacity(root.len() + relative.len() + 1)
+    out.push(root)
+    out.push("/")
+    out.push(relative)
+    out
+}
+
 priv fn normalize_root(raw: str) -> Option<str> {
     let n = raw.len()
     if n == 0 || raw.byte(0) != 47 {

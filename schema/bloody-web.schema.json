@@ -1,0 +1,1254 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/poise52/bloody-web/main/schema/bloody-web.schema.json",
+  "title": "bloody-web configuration",
+  "description": "Configuration schema for bloody-web.json, the application manifest for bloody-web desktop apps. Compatible with JSON Schema Draft 2020-12 and Draft-07 tooling, and ready for autocomplete in VS Code, WebStorm, and SchemaStore.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "format": "uri-reference",
+      "description": "URI of the JSON Schema used to validate this configuration file.",
+      "examples": [
+        "https://raw.githubusercontent.com/poise52/bloody-web/main/schema/bloody-web.schema.json"
+      ]
+    },
+    "productName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Human-readable application name shown in window titles, bundles, and installers.",
+      "default": "bloody-web-app",
+      "examples": [
+        "My App"
+      ]
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+      "description": "Application semantic version (SemVer 2.0.0).",
+      "default": "0.1.0",
+      "examples": [
+        "0.1.0",
+        "1.2.3-beta.1+build.5"
+      ]
+    },
+    "identifier": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)+$",
+      "maxLength": 155,
+      "description": "Reverse-domain application identifier used for macOS bundle IDs, Linux desktop entries, Windows installers, and IPC origin checks.",
+      "default": "com.example.app",
+      "examples": [
+        "com.example.app",
+        "dev.acme.my-app"
+      ]
+    },
+    "build": {
+      "$ref": "#/definitions/BuildConfig",
+      "description": "Frontend build and development server integration settings."
+    },
+    "app": {
+      "$ref": "#/definitions/AppConfig",
+      "description": "Runtime window, security, and native integration settings."
+    },
+    "bundle": {
+      "$ref": "#/definitions/BundleConfig",
+      "description": "Packaging, signing, and installer configuration for all supported desktop targets."
+    },
+    "plugins": {
+      "$ref": "#/definitions/PluginsConfig",
+      "description": "Per-plugin configuration keyed by plugin name."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "Legacy CLI application name emitted by `bloody-web init`. Prefer productName and identifier for new projects.",
+      "deprecated": true
+    },
+    "entry": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Legacy Blood entry symbol emitted by `bloody-web init`. Prefer build.entry for new projects.",
+      "deprecated": true,
+      "examples": [
+        "app.main"
+      ]
+    },
+    "dev": {
+      "$ref": "#/definitions/DevConfig",
+      "description": "Legacy development server proxy configuration emitted by `bloody-web init`. Prefer build.devUrl for new projects."
+    }
+  },
+  "definitions": {
+    "NonEmptyString": {
+      "type": "string",
+      "minLength": 1
+    },
+    "StringMap": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "CommandConfig": {
+      "description": "A shell command string, or an object with script, working directory, and wait behavior.",
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "script"
+          ],
+          "properties": {
+            "script": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Command line to run."
+            },
+            "cwd": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Working directory relative to the project root."
+            },
+            "wait": {
+              "type": "boolean",
+              "default": true,
+              "description": "Wait for the command to finish before continuing."
+            }
+          }
+        }
+      ]
+    },
+    "BuildConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Frontend development and production build settings.",
+      "properties": {
+        "beforeDevCommand": {
+          "$ref": "#/definitions/CommandConfig",
+          "description": "Command started before launching the development WebView, for example `npm run dev`."
+        },
+        "beforeBuildCommand": {
+          "$ref": "#/definitions/CommandConfig",
+          "description": "Command run before bundling the application, for example `npm run build`."
+        },
+        "beforeBundleCommand": {
+          "$ref": "#/definitions/CommandConfig",
+          "description": "Command run after building and before creating platform bundles."
+        },
+        "devUrl": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https?://",
+          "default": "http://localhost:5173",
+          "description": "Development server URL loaded by the WebView during `bloody-web dev`. Must be localhost unless explicitly allowed."
+        },
+        "frontendDist": {
+          "type": "string",
+          "minLength": 1,
+          "default": "dist",
+          "description": "Directory containing built frontend assets to embed into the application binary."
+        },
+        "entry": {
+          "type": "string",
+          "minLength": 1,
+          "default": "app.main",
+          "description": "Blood entry symbol built by `bloody-web build`."
+        },
+        "features": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "default": [],
+          "description": "Optional Blood compile-time feature flags enabled for this application."
+        },
+        "withGlobalTauri": {
+          "type": "boolean",
+          "default": false,
+          "description": "Expose the runtime bridge as a global object in the WebView in addition to the module SDK."
+        },
+        "runner": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "executable"
+          ],
+          "description": "Optional custom runner command wrapped around the compiled application.",
+          "properties": {
+            "executable": {
+              "type": "string",
+              "minLength": 1
+            },
+            "args": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "default": []
+            }
+          }
+        }
+      }
+    },
+    "DevConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Legacy development server settings emitted by `bloody-web init`.",
+      "properties": {
+        "url": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https?://",
+          "default": "http://localhost:5173",
+          "description": "Development server URL proxied by the dev host."
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 1420,
+          "description": "Local port used by the development proxy."
+        },
+        "allowed_origins": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "default": [
+            "bloody://localhost",
+            "https://bloody.localhost",
+            "http://localhost:5173"
+          ],
+          "description": "Origins permitted to call IPC commands while developing."
+        },
+        "allow_remote": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow a non-localhost development server URL. Keep disabled unless explicitly required."
+        }
+      }
+    },
+    "AppConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Application runtime configuration: windows, WebView security, tray icon, and macOS integration.",
+      "properties": {
+        "windows": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/WindowConfig"
+          },
+          "default": [
+            {
+              "label": "main",
+              "title": "bloody-web",
+              "width": 800,
+              "height": 600,
+              "resizable": true,
+              "fullscreen": false
+            }
+          ],
+          "description": "WebView windows created when the application starts."
+        },
+        "security": {
+          "$ref": "#/definitions/SecurityConfig",
+          "description": "Content Security Policy, origin allowlist, and IPC hardening settings."
+        },
+        "trayIcon": {
+          "$ref": "#/definitions/TrayIconConfig",
+          "description": "Optional system tray icon configuration."
+        },
+        "macOSPrivateApi": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable macOS private API integration (transparent WebView backgrounds and related window effects). Not accepted by the App Store."
+        }
+      }
+    },
+    "WindowConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Configuration for a single WebView window.",
+      "properties": {
+        "label": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9\\-/_:\\.]+$",
+          "default": "main",
+          "description": "Unique window label used by IPC calls and ACL rules."
+        },
+        "title": {
+          "type": "string",
+          "default": "bloody-web",
+          "description": "Initial native window title."
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1,
+          "default": "index.html",
+          "description": "Initial path or URL loaded in the window."
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16384,
+          "default": 800,
+          "description": "Initial window width in logical pixels."
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16384,
+          "default": 600,
+          "description": "Initial window height in logical pixels."
+        },
+        "minWidth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16384,
+          "description": "Minimum window width in logical pixels."
+        },
+        "minHeight": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16384,
+          "description": "Minimum window height in logical pixels."
+        },
+        "maxWidth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16384,
+          "description": "Maximum window width in logical pixels."
+        },
+        "maxHeight": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16384,
+          "description": "Maximum window height in logical pixels."
+        },
+        "resizable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Allow the user to resize the window."
+        },
+        "fullscreen": {
+          "type": "boolean",
+          "default": false,
+          "description": "Start the window in fullscreen mode."
+        },
+        "focus": {
+          "type": "boolean",
+          "default": true,
+          "description": "Focus the window when it is created."
+        },
+        "transparent": {
+          "type": "boolean",
+          "default": false,
+          "description": "Make the window background transparent. Requires macOSPrivateApi on macOS."
+        },
+        "decorations": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show native window title bar and borders."
+        },
+        "alwaysOnTop": {
+          "type": "boolean",
+          "default": false,
+          "description": "Keep the window above normal windows."
+        },
+        "visible": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show the window immediately after creation."
+        },
+        "maximized": {
+          "type": "boolean",
+          "default": false,
+          "description": "Start the window maximized."
+        },
+        "minimizable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Allow minimizing the window."
+        },
+        "maximizable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Allow maximizing the window."
+        },
+        "closable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Allow closing the window from the native title bar."
+        },
+        "center": {
+          "type": "boolean",
+          "default": false,
+          "description": "Center the window on its monitor when created."
+        },
+        "skipTaskbar": {
+          "type": "boolean",
+          "default": false,
+          "description": "Hide the window from the taskbar or dock."
+        },
+        "shadow": {
+          "type": "boolean",
+          "default": true,
+          "description": "Draw the native window shadow."
+        },
+        "backgroundColor": {
+          "type": "string",
+          "pattern": "^(#[0-9A-Fa-f]{3}([0-9A-Fa-f]{3})?([0-9A-Fa-f]{2})?|rgba?\\([^)]*\\))$",
+          "description": "Window background color as a hex value or rgb()/rgba() string."
+        },
+        "devtools": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable WebView developer tools in release builds."
+        }
+      }
+    },
+    "SecurityConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "WebView security and runtime ACL settings. Defaults are deny-by-default.",
+      "properties": {
+        "csp": {
+          "description": "Content Security Policy injected into custom protocol responses, as a policy string or directive map.",
+          "default": "default-src 'self'; script-src 'self'",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "object",
+              "additionalProperties": {
+                "oneOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "devCsp": {
+          "description": "Content Security Policy applied in development mode, overriding csp when set.",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "object",
+              "additionalProperties": {
+                "oneOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "freezePrototype": {
+          "type": "boolean",
+          "default": false,
+          "description": "Freeze Object.prototype and other built-in prototypes in the WebView."
+        },
+        "mainFrameOnly": {
+          "type": "boolean",
+          "default": true,
+          "description": "Restrict IPC command dispatch to the top-level document frame."
+        },
+        "allowRemoteNavigation": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow the WebView to navigate to remote http/https origins outside the allowlist."
+        },
+        "allowedOrigins": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "default": [
+            "bloody://localhost",
+            "https://bloody.localhost"
+          ],
+          "description": "Exact origins permitted to invoke IPC commands."
+        },
+        "assetProtocol": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Custom asset protocol exposure settings.",
+          "properties": {
+            "enable": {
+              "type": "boolean",
+              "default": false,
+              "description": "Enable serving local assets through the asset protocol."
+            },
+            "scope": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "uniqueItems": true,
+              "default": [],
+              "description": "Filesystem paths or glob patterns the asset protocol may read."
+            }
+          }
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "default": [],
+          "description": "Additional runtime capability grants exposed to the WebView."
+        }
+      }
+    },
+    "TrayIconConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "iconPath"
+      ],
+      "description": "System tray icon configuration.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "default": "main",
+          "description": "Identifier for the tray icon."
+        },
+        "iconPath": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path to the tray icon image, relative to the project root or bundle resource directory."
+        },
+        "iconAsTemplate": {
+          "type": "boolean",
+          "default": false,
+          "description": "Render the icon as a macOS template image that adapts to the menu bar appearance."
+        },
+        "menuOnLeftClick": {
+          "type": "boolean",
+          "default": true,
+          "description": "Open the tray menu when the icon is left-clicked."
+        },
+        "tooltip": {
+          "type": "string",
+          "description": "Tooltip text shown when hovering the tray icon."
+        }
+      }
+    },
+    "BundleTarget": {
+      "type": "string",
+      "enum": [
+        "all",
+        "app",
+        "dmg",
+        "deb",
+        "rpm",
+        "appimage",
+        "msi",
+        "nsis"
+      ],
+      "description": "A bundle target format."
+    },
+    "BundleConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Application packaging, metadata, and installer configuration.",
+      "properties": {
+        "active": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable bundle generation."
+        },
+        "targets": {
+          "description": "Bundle target(s) to build: `all` or an explicit list of formats.",
+          "default": "all",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/BundleTarget"
+            },
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/BundleTarget"
+              },
+              "minItems": 1,
+              "uniqueItems": true
+            }
+          ]
+        },
+        "icon": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": [],
+          "description": "Icon file paths used for application bundles, installers, and taskbar icons."
+        },
+        "resources": {
+          "description": "Extra files to bundle, as a list of paths or a source-to-destination map.",
+          "default": [],
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            {
+              "$ref": "#/definitions/StringMap"
+            }
+          ]
+        },
+        "externalBin": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": [],
+          "description": "External binaries to embed alongside the application, optionally suffixed with a target triple."
+        },
+        "copyright": {
+          "type": "string",
+          "description": "Copyright notice embedded in bundles."
+        },
+        "category": {
+          "type": "string",
+          "description": "Application category used by macOS and Linux desktop entries.",
+          "examples": [
+            "Utility",
+            "DeveloperTool",
+            "Productivity",
+            "GraphicsAndDesign",
+            "Entertainment",
+            "Game"
+          ]
+        },
+        "shortDescription": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Short application description for package metadata."
+        },
+        "longDescription": {
+          "type": "string",
+          "description": "Long application description for package metadata."
+        },
+        "publisher": {
+          "type": "string",
+          "description": "Publisher or author organization name."
+        },
+        "homepage": {
+          "type": "string",
+          "format": "uri",
+          "description": "Project homepage URL."
+        },
+        "licenseFile": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path to the license file included in bundles."
+        },
+        "createUpdaterArtifacts": {
+          "type": "boolean",
+          "default": false,
+          "description": "Generate signed updater artifacts during bundling."
+        },
+        "macOS": {
+          "$ref": "#/definitions/MacConfig",
+          "description": "macOS-specific bundle, signing, and DMG settings."
+        },
+        "linux": {
+          "$ref": "#/definitions/LinuxConfig",
+          "description": "Linux-specific DEB, RPM, and AppImage settings."
+        },
+        "windows": {
+          "$ref": "#/definitions/WindowsConfig",
+          "description": "Windows-specific signing, MSI, NSIS, and WebView2 settings."
+        }
+      }
+    },
+    "MacConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "macOS bundle settings.",
+      "properties": {
+        "minimumSystemVersion": {
+          "type": "string",
+          "pattern": "^\\d+(\\.\\d+){0,2}$",
+          "default": "10.13",
+          "description": "Minimum supported macOS version recorded in Info.plist."
+        },
+        "bundleVersion": {
+          "type": "string",
+          "pattern": "^\\d+(\\.\\d+){0,2}$",
+          "description": "CFBundleVersion value. Defaults to the application version when omitted."
+        },
+        "hardenedRuntime": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the hardened runtime when signing."
+        },
+        "entitlements": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path to an entitlements plist passed to codesign."
+        },
+        "exceptionDomain": {
+          "type": "string",
+          "description": "ATS exception domain for App Transport Security."
+        },
+        "frameworks": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": [],
+          "description": "Extra frameworks to embed in the .app bundle."
+        },
+        "signingIdentity": {
+          "type": "string",
+          "description": "Code signing identity; use `-` for ad-hoc signing or leave empty for automatic discovery."
+        },
+        "providerShortName": {
+          "type": "string",
+          "description": "Apple Developer Team provider short name used for notarization."
+        },
+        "dmg": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Disk image presentation settings.",
+          "properties": {
+            "background": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Path to the DMG background image."
+            },
+            "windowSize": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "width",
+                "height"
+              ],
+              "properties": {
+                "width": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "height": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            },
+            "appPosition": {
+              "$ref": "#/definitions/Point"
+            },
+            "applicationFolderPosition": {
+              "$ref": "#/definitions/Point"
+            }
+          }
+        }
+      }
+    },
+    "Point": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "x",
+        "y"
+      ],
+      "properties": {
+        "x": {
+          "type": "integer"
+        },
+        "y": {
+          "type": "integer"
+        }
+      }
+    },
+    "LinuxConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Linux bundle settings.",
+      "properties": {
+        "deb": {
+          "$ref": "#/definitions/DebConfig",
+          "description": "Debian package settings."
+        },
+        "appimage": {
+          "$ref": "#/definitions/AppImageConfig",
+          "description": "AppImage settings."
+        },
+        "rpm": {
+          "$ref": "#/definitions/RpmConfig",
+          "description": "RPM package settings."
+        }
+      }
+    },
+    "DebConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Debian .deb package settings.",
+      "properties": {
+        "depends": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": [],
+          "description": "Additional Debian package dependencies."
+        },
+        "files": {
+          "$ref": "#/definitions/StringMap",
+          "description": "Additional files copied into the package, keyed by destination path."
+        },
+        "desktopTemplate": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path to a custom .desktop entry template."
+        },
+        "section": {
+          "type": "string",
+          "default": "web",
+          "description": "Debian package section."
+        },
+        "priority": {
+          "type": "string",
+          "enum": [
+            "required",
+            "important",
+            "standard",
+            "optional"
+          ],
+          "default": "optional",
+          "description": "Debian package priority."
+        }
+      }
+    },
+    "AppImageConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Linux AppImage settings.",
+      "properties": {
+        "bundleMediaFramework": {
+          "type": "boolean",
+          "default": false,
+          "description": "Bundle GStreamer media frameworks for WebKitGTK playback."
+        },
+        "files": {
+          "$ref": "#/definitions/StringMap",
+          "description": "Additional files copied into the AppDir, keyed by destination path."
+        }
+      }
+    },
+    "RpmConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Linux RPM package settings.",
+      "properties": {
+        "depends": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": [],
+          "description": "Additional RPM package dependencies."
+        },
+        "files": {
+          "$ref": "#/definitions/StringMap",
+          "description": "Additional files copied into the package, keyed by destination path."
+        },
+        "epoch": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "RPM package epoch."
+        },
+        "release": {
+          "type": "string",
+          "minLength": 1,
+          "description": "RPM package release string."
+        },
+        "desktopTemplate": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path to a custom .desktop entry template."
+        }
+      }
+    },
+    "WindowsConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Windows installer and signing settings.",
+      "properties": {
+        "digestAlgorithm": {
+          "type": "string",
+          "enum": [
+            "sha256",
+            "sha384",
+            "sha512"
+          ],
+          "default": "sha256",
+          "description": "Digest algorithm used for Authenticode timestamping."
+        },
+        "certificateThumbprint": {
+          "type": "string",
+          "pattern": "^[0-9A-Fa-f]{40}$",
+          "description": "SHA-1 thumbprint of the code signing certificate."
+        },
+        "timestampUrl": {
+          "type": "string",
+          "format": "uri",
+          "description": "RFC 3161 timestamp server URL used when signing."
+        },
+        "allowDowngrades": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow installing an older version over a newer one."
+        },
+        "wix": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "WiX MSI installer settings.",
+          "properties": {
+            "language": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "minItems": 1
+                }
+              ],
+              "default": "en-US",
+              "description": "Installer language code or list of language codes."
+            },
+            "template": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Path to a custom WiX template."
+            },
+            "fragmentPaths": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "default": [],
+              "description": "Extra WiX fragment files."
+            },
+            "componentGroupRefs": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "default": [],
+              "description": "WiX component group IDs to reference."
+            },
+            "featureGroupRefs": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "default": [],
+              "description": "WiX feature group IDs to reference."
+            }
+          }
+        },
+        "nsis": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "NSIS setup installer settings.",
+          "properties": {
+            "languages": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "minItems": 1
+                }
+              ],
+              "description": "Installer language or list of language names."
+            },
+            "template": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Path to a custom NSIS template."
+            },
+            "installerIcon": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Path to the .ico used for the installer."
+            },
+            "installMode": {
+              "type": "string",
+              "enum": [
+                "currentUser",
+                "perMachine",
+                "both"
+              ],
+              "default": "currentUser",
+              "description": "Default installation scope."
+            },
+            "displayLanguageSelector": {
+              "type": "boolean",
+              "default": false,
+              "description": "Show a language picker during installation."
+            }
+          }
+        },
+        "webviewInstallMode": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ],
+          "description": "How the WebView2 runtime is installed on target machines.",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "downloadBootstrapper",
+                "embedBootstrapper",
+                "offlineInstaller",
+                "fixedRuntime",
+                "skip"
+              ],
+              "description": "WebView2 installation strategy."
+            },
+            "silent": {
+              "type": "boolean",
+              "default": true,
+              "description": "Run the WebView2 installer silently."
+            },
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Path to a fixed WebView2 runtime directory when type is fixedRuntime."
+            }
+          }
+        }
+      }
+    },
+    "PluginsConfig": {
+      "type": "object",
+      "description": "Plugin configuration map keyed by plugin name. Unknown plugins may supply their own object configuration.",
+      "additionalProperties": {
+        "type": [
+          "object",
+          "boolean"
+        ]
+      },
+      "properties": {
+        "fs": {
+          "$ref": "#/definitions/FsPluginConfig",
+          "description": "Filesystem plugin configuration."
+        },
+        "store": {
+          "$ref": "#/definitions/StorePluginConfig",
+          "description": "Persistent key-value store plugin configuration."
+        },
+        "desktop": {
+          "$ref": "#/definitions/DesktopPluginConfig",
+          "description": "Desktop integration plugin configuration."
+        },
+        "shell": {
+          "$ref": "#/definitions/ShellPluginConfig",
+          "description": "Shell open/execute plugin configuration."
+        }
+      }
+    },
+    "FsPluginConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Configuration for the web_fs plugin.",
+      "properties": {
+        "readOnly": {
+          "type": "boolean",
+          "default": false,
+          "description": "Deny all write operations."
+        },
+        "scope": {
+          "type": "array",
+          "default": [],
+          "description": "Allowed filesystem scopes as path strings or structured scope objects.",
+          "items": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "path"
+                ],
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "readOnly": {
+                    "type": "boolean",
+                    "default": false
+                  },
+                  "recursive": {
+                    "type": "boolean",
+                    "default": true
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "StorePluginConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Configuration for the web_store plugin.",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "default": "store.json",
+          "description": "Path to the JSON store file, relative to the application data directory."
+        },
+        "autoSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Persist changes automatically."
+        },
+        "debounceMs": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 100,
+          "description": "Delay before writing changes to disk."
+        }
+      }
+    },
+    "DesktopPluginConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Configuration for the web_desktop plugin.",
+      "properties": {
+        "tray": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable system tray integration."
+        },
+        "menu": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable native application menus."
+        },
+        "notifications": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable native notifications."
+        },
+        "clipboard": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable clipboard read and write."
+        },
+        "globalShortcut": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable global keyboard shortcuts."
+        }
+      }
+    },
+    "ShellPluginConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Configuration for the web_shell plugin.",
+      "properties": {
+        "open": {
+          "type": "boolean",
+          "default": true,
+          "description": "Allow opening URLs and paths with the system default handler."
+        },
+        "execute": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow spawning external processes."
+        },
+        "allow": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": [],
+          "description": "Command or URL allowlist patterns."
+        },
+        "deny": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": [],
+          "description": "Command or URL denylist patterns."
+        }
+      }
+    }
+  }
+}

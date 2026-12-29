@@ -1,0 +1,555 @@
+// Tauri opener parity: scheme allowlist, scoped path checks, and shell-free per-OS argv builders.
+namespace web_opener
+
+pub const DEFAULT_MAX_URL_LEN: u64 = 2048
+pub const DEFAULT_MAX_PATH_LEN: u64 = 4096
+pub const DEFAULT_TIMEOUT_NS: u64 = 30000000000
+pub const MAX_SCHEME_LEN: u64 = 32
+
+pub struct OpenerPolicy {
+    pub allowed_schemes: Vec<str>
+    pub path_scope: web_core.PathScope
+    pub max_url_len: u64
+    pub timeout_ns: u64
+}
+
+@derive(Eq, Show)
+pub struct OpenerCommand {
+    pub program: str
+    pub args: Vec<str>
+}
+
+pub service Opener {
+    fn open_url(url: str) -> bool fails { web_core.WebError }
+    fn open_path(path: str) -> bool fails { web_core.WebError }
+    fn reveal_item_in_dir(path: str) -> bool fails { web_core.WebError }
+}
+
+pub fn OpenerPolicy.default() -> OpenerPolicy fails { web_core.WebError } {
+    let schemes: Vec<str> = ["https", "mailto"]
+    OpenerPolicy.new(schemes, "/")?
+}
+
+pub fn OpenerPolicy.new(
+    allowed_schemes: Vec<str>,
+    path_pattern: str,
+) -> OpenerPolicy fails { web_core.WebError } {
+    let schemes = Vec.new<str>()
+    for raw in allowed_schemes {
+        if is_valid_scheme_name(raw) && !opener_is_blocked_scheme(raw) {
+            let normalized = opener_lower_scheme(raw)
+            if !opener_contains_scheme_ci(schemes, normalized) {
+                schemes.push(normalized)
+            }
+        }
+    }
+    let scope = web_core.PathScope.new(path_pattern)?
+    OpenerPolicy {
+        allowed_schemes: schemes
+        path_scope: scope
+        max_url_len: DEFAULT_MAX_URL_LEN
+        timeout_ns: DEFAULT_TIMEOUT_NS
+    }
+}
+
+pub fn OpenerPolicy.with_path_scope(
+    policy: OpenerPolicy,
+    pattern: str,
+) -> OpenerPolicy fails { web_core.WebError } {
+    let scope = web_core.PathScope.new(pattern)?
+    let schemes = policy.allowed_schemes.clone()
+    OpenerPolicy {
+        allowed_schemes: schemes
+        path_scope: scope
+        max_url_len: policy.max_url_len
+        timeout_ns: policy.timeout_ns
+    }
+}
+
+pub fn OpenerPolicy.with_scheme(
+    move policy: OpenerPolicy,
+    scheme: str,
+) -> OpenerPolicy fails { web_core.WebError } {
+    if !is_valid_scheme_name(scheme) {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "invalid URL scheme name" }
+    }
+    if opener_is_blocked_scheme(scheme) {
+        fail web_core.WebError { kind: .ProtocolRejected, detail: "URL scheme is blocked" }
+    }
+    let normalized = opener_lower_scheme(scheme)
+    let OpenerPolicy { allowed_schemes, path_scope, max_url_len, timeout_ns } = move policy
+    if !opener_contains_scheme_ci(allowed_schemes, normalized) {
+        allowed_schemes.push(normalized)
+    }
+    OpenerPolicy {
+        allowed_schemes: allowed_schemes
+        path_scope: path_scope
+        max_url_len: max_url_len
+        timeout_ns: timeout_ns
+    }
+}
+
+pub fn is_valid_scheme_name(scheme: str) -> bool {
+    let n = scheme.len()
+    if n == 0 || n > MAX_SCHEME_LEN {
+        return false
+    }
+    let first = scheme.byte(0)
+    if !opener_is_alpha(first) {
+        return false
+    }
+    let i: u64 = 1
+    while i < n {
+        let b = scheme.byte(i)
+        let allowed = opener_is_alpha(b)
+            || (b >= 48 && b <= 57)
+            || b == 43
+            || b == 45
+            || b == 46
+        if !allowed {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn OpenerPolicy.allows_scheme(policy: OpenerPolicy, scheme: str) -> bool {
+    if !is_valid_scheme_name(scheme) {
+        return false
+    }
+    if opener_is_blocked_scheme(scheme) {
+        return false
+    }
+    let i: u64 = 0
+    while i < policy.allowed_schemes.len() {
+        if opener_eq_ci(policy.allowed_schemes[i], scheme) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn OpenerPolicy.allows_url(policy: OpenerPolicy, url: str) -> bool {
+    let n = url.len()
+    if n == 0 || n > policy.max_url_len {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = url.byte(i)
+        if b <= 32 || b == 127 || b == 92 {
+            return false
+        }
+        i += 1
+    }
+    let colon = opener_scheme_span(url)
+    if colon == 0 || colon + 1 >= n {
+        return false
+    }
+    if !opener_slice_scheme_valid(url, colon) {
+        return false
+    }
+    if opener_slice_is_blocked(url, colon) {
+        return false
+    }
+    if !opener_policy_allows_slice(policy, url, colon) {
+        return false
+    }
+    if opener_slice_eq_ci(url, colon, "https") {
+        return opener_https_authority_ok(url, colon + 1)
+    }
+    true
+}
+
+pub fn OpenerPolicy.validate_url(policy: OpenerPolicy, url: str) -> () fails { web_core.WebError } {
+    let n = url.len()
+    if n == 0 {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "URL must not be empty" }
+    }
+    if n > policy.max_url_len {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "URL exceeds maximum length" }
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = url.byte(i)
+        if b <= 32 || b == 127 || b == 92 {
+            fail web_core.WebError { kind: .ProtocolRejected, detail: "URL contains control characters or backslash" }
+        }
+        i += 1
+    }
+    let colon = opener_scheme_span(url)
+    if colon == 0 {
+        fail web_core.WebError { kind: .ProtocolRejected, detail: "URL is missing a valid scheme" }
+    }
+    let scheme = url[0..colon]
+    if !is_valid_scheme_name(scheme) {
+        fail web_core.WebError { kind: .ProtocolRejected, detail: "URL scheme is malformed" }
+    }
+    if opener_is_blocked_scheme(scheme) {
+        fail web_core.WebError { kind: .ProtocolRejected, detail: "URL scheme is blocked" }
+    }
+    if !OpenerPolicy.allows_scheme(policy, scheme) {
+        fail web_core.WebError { kind: .PermissionDenied, detail: "URL scheme is not allowlisted" }
+    }
+    if colon + 1 >= n {
+        fail web_core.WebError { kind: .ProtocolRejected, detail: "URL has no target after scheme" }
+    }
+    if opener_eq_ci(scheme, "https") && !opener_https_authority_ok(url, colon + 1) {
+        fail web_core.WebError { kind: .ProtocolRejected, detail: "https URL must include an authority" }
+    }
+}
+
+pub fn OpenerPolicy.allows_path(policy: OpenerPolicy, path: str) -> bool {
+    if path.len() == 0 || path.len() > DEFAULT_MAX_PATH_LEN {
+        return false
+    }
+    if !web_core.is_safe_scope_path(path) {
+        return false
+    }
+    policy.path_scope.allows(path)
+}
+
+pub fn build_open_url_argv(
+    target_os: std.os.Os,
+    url: str,
+) -> OpenerCommand fails { web_core.WebError } {
+    opener_validate_argv_target(url)?
+    match target_os {
+        .MacOs => OpenerCommand { program: "open", args: opener_args_one(url) }
+        .Linux => OpenerCommand { program: "xdg-open", args: opener_args_one(url) }
+        .Windows => OpenerCommand {
+            program: "rundll32.exe"
+            args: opener_args_two("url.dll,FileProtocolHandler", url)
+        }
+        .Wasm => fail web_core.WebError { kind: .HostUnavailable, detail: "opener is unavailable on wasm" }
+    }
+}
+
+pub fn build_open_path_argv(
+    target_os: std.os.Os,
+    path: str,
+) -> OpenerCommand fails { web_core.WebError } {
+    opener_validate_argv_target(path)?
+    match target_os {
+        .MacOs => OpenerCommand { program: "open", args: opener_args_one(path) }
+        .Linux => OpenerCommand { program: "xdg-open", args: opener_args_one(path) }
+        .Windows => OpenerCommand {
+            program: "rundll32.exe"
+            args: opener_args_two("url.dll,FileProtocolHandler", path)
+        }
+        .Wasm => fail web_core.WebError { kind: .HostUnavailable, detail: "opener is unavailable on wasm" }
+    }
+}
+
+pub fn build_reveal_argv(
+    target_os: std.os.Os,
+    path: str,
+) -> OpenerCommand fails { web_core.WebError } {
+    opener_validate_argv_target(path)?
+    match target_os {
+        .MacOs => OpenerCommand { program: "open", args: opener_args_two("-R", path) }
+        .Linux => OpenerCommand {
+            program: "xdg-open"
+            args: opener_args_one(opener_parent_dir(path))
+        }
+        .Windows => OpenerCommand { program: "explorer", args: opener_args_two("/select,", path) }
+        .Wasm => fail web_core.WebError { kind: .HostUnavailable, detail: "opener is unavailable on wasm" }
+    }
+}
+
+pub layer OpenerStub(move policy: OpenerPolicy): Opener {
+    fn open_url(url: str) -> bool fails { web_core.WebError } {
+        OpenerPolicy.validate_url(policy, url)?
+        true
+    }
+
+    fn open_path(path: str) -> bool fails { web_core.WebError } {
+        opener_validate_path(policy, path)?
+        true
+    }
+
+    fn reveal_item_in_dir(path: str) -> bool fails { web_core.WebError } {
+        opener_validate_path(policy, path)?
+        true
+    }
+}
+
+pub layer OpenerLive(move policy: OpenerPolicy): Opener needs { std.sys.Process } {
+    fn open_url(url: str) -> bool fails { web_core.WebError } {
+        OpenerPolicy.validate_url(policy, url)?
+        let argv = build_open_url_argv(std.os.target(), url)?
+        opener_spawn(policy, argv)?
+    }
+
+    fn open_path(path: str) -> bool fails { web_core.WebError } {
+        opener_validate_path(policy, path)?
+        let argv = build_open_path_argv(std.os.target(), path)?
+        opener_spawn(policy, argv)?
+    }
+
+    fn reveal_item_in_dir(path: str) -> bool fails { web_core.WebError } {
+        opener_validate_path(policy, path)?
+        let argv = build_reveal_argv(std.os.target(), path)?
+        opener_spawn(policy, argv)?
+    }
+}
+
+priv fn opener_is_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn opener_ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        b + 32
+    } else {
+        b
+    }
+}
+
+priv fn opener_lower_scheme(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        out.push_byte(opener_ascii_lower(raw.byte(i)))
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn opener_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if opener_ascii_lower(a.byte(i)) != opener_ascii_lower(b.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn opener_contains_scheme_ci(items: Vec<str>, scheme: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if opener_eq_ci(items[i], scheme) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn opener_is_blocked_scheme(scheme: str) -> bool {
+    opener_eq_ci(scheme, "javascript")
+        || opener_eq_ci(scheme, "file")
+        || opener_eq_ci(scheme, "data")
+        || opener_eq_ci(scheme, "vbscript")
+}
+
+priv fn opener_scheme_span(url: str) -> u64 {
+    let n = url.len()
+    let i: u64 = 0
+    while i < n {
+        let b = url.byte(i)
+        if b == 58 {
+            return i
+        }
+        if b == 47 || b == 63 || b == 35 {
+            return 0
+        }
+        if i == 0 {
+            if !opener_is_alpha(b) {
+                return 0
+            }
+        } else {
+            let allowed = opener_is_alpha(b)
+                || (b >= 48 && b <= 57)
+                || b == 43
+                || b == 45
+                || b == 46
+            if !allowed {
+                return 0
+            }
+        }
+        i += 1
+    }
+    0
+}
+
+priv fn opener_slice_scheme_valid(text: str, end: u64) -> bool {
+    if end == 0 || end > MAX_SCHEME_LEN {
+        return false
+    }
+    if !opener_is_alpha(text.byte(0)) {
+        return false
+    }
+    let i: u64 = 1
+    while i < end {
+        let b = text.byte(i)
+        let allowed = opener_is_alpha(b)
+            || (b >= 48 && b <= 57)
+            || b == 43
+            || b == 45
+            || b == 46
+        if !allowed {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn opener_slice_eq_ci(text: str, end: u64, literal: str) -> bool {
+    if end != literal.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < end {
+        if opener_ascii_lower(text.byte(i)) != opener_ascii_lower(literal.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn opener_slice_is_blocked(text: str, end: u64) -> bool {
+    opener_slice_eq_ci(text, end, "javascript")
+        || opener_slice_eq_ci(text, end, "file")
+        || opener_slice_eq_ci(text, end, "data")
+        || opener_slice_eq_ci(text, end, "vbscript")
+}
+
+priv fn opener_policy_allows_slice(policy: OpenerPolicy, text: str, end: u64) -> bool {
+    let i: u64 = 0
+    while i < policy.allowed_schemes.len() {
+        if opener_slice_eq_ci(text, end, policy.allowed_schemes[i]) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn opener_https_authority_ok(url: str, rest_start: u64) -> bool {
+    let n = url.len()
+    if rest_start + 2 >= n {
+        return false
+    }
+    if url.byte(rest_start) != 47 || url.byte(rest_start + 1) != 47 {
+        return false
+    }
+    let host_start = rest_start + 2
+    let host_end: u64 = n
+    let i = host_start
+    while i < n {
+        let b = url.byte(i)
+        if b == 47 || b == 63 || b == 35 {
+            host_end = i
+            break
+        }
+        if b == 64 {
+            return false
+        }
+        i += 1
+    }
+    host_end > host_start
+}
+
+priv fn opener_validate_path(policy: OpenerPolicy, path: str) -> () fails { web_core.WebError } {
+    if path.len() == 0 {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "path must not be empty" }
+    }
+    if path.len() > DEFAULT_MAX_PATH_LEN {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "path exceeds maximum length" }
+    }
+    if !web_core.is_safe_scope_path(path) {
+        fail web_core.WebError { kind: .ProtocolRejected, detail: "path is unsafe or contains traversal" }
+    }
+    if !policy.path_scope.allows(path) {
+        fail web_core.WebError { kind: .PermissionDenied, detail: "path is outside allowed opener scope" }
+    }
+}
+
+priv fn opener_validate_argv_target(value: str) -> () fails { web_core.WebError } {
+    if value.len() == 0 {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "opener target must not be empty" }
+    }
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        if b < 32 || b == 127 {
+            fail web_core.WebError { kind: .ProtocolRejected, detail: "opener target contains control characters" }
+        }
+        i += 1
+    }
+}
+
+priv fn opener_args_one(value: str) -> Vec<str> {
+    let args = Vec.new<str>()
+    args.push(value.clone())
+    args
+}
+
+priv fn opener_args_two(first: str, second: str) -> Vec<str> {
+    let args = Vec.new<str>()
+    args.push(first.clone())
+    args.push(second.clone())
+    args
+}
+
+priv fn opener_parent_dir(path: str) -> str {
+    let n = path.len()
+    if n <= 1 {
+        return "/"
+    }
+    let i = n
+    while i > 1 {
+        i -= 1
+        if path.byte(i) == 47 {
+            return path[0..i].clone()
+        }
+    }
+    "/"
+}
+
+priv fn opener_map_process_error(e: std.sys.IoError) -> web_core.WebError {
+    match e.kind {
+        .NotFound => web_core.WebError { kind: .HostUnavailable, detail: "opener program not found" }
+        .Denied => web_core.WebError { kind: .PermissionDenied, detail: "opener process permission denied" }
+        .NotPermitted => web_core.WebError { kind: .PermissionDenied, detail: "opener operation not permitted" }
+        .TimedOut => web_core.WebError { kind: .WindowFailed, detail: "opener process timed out" }
+        .Invalid => web_core.WebError { kind: .InvalidPayload, detail: "invalid opener arguments" }
+        _ => web_core.WebError { kind: .Unknown, detail: "opener process failed" }
+    }
+}
+
+priv fn opener_spawn(
+    policy: OpenerPolicy,
+    argv: OpenerCommand,
+) -> bool needs { std.sys.Process } fails { web_core.WebError } {
+    let cmd = std.sys.command(argv.program)
+    for arg in argv.args {
+        std.sys.arg(mut cmd, arg)
+    }
+    if policy.timeout_ns > 0 {
+        std.sys.timeout(mut cmd, policy.timeout_ns)
+    }
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        e => fail opener_map_process_error(e)
+    }
+    if out.timed_out {
+        fail web_core.WebError { kind: .WindowFailed, detail: "opener process timed out" }
+    }
+    match out.status {
+        .Code { code } => code == 0
+        .Signal { .. } => false
+        .Unknown => false
+    }
+}

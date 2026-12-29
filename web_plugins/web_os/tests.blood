@@ -1,0 +1,215 @@
+// Headless tests for web_os target mappings, pure stub, and Env-backed live layer.
+namespace web_os
+
+priv fn os_test_repeated(total: u64) -> str {
+    let chunk = "abcdefghij0123456789abcdefghij0123456789"
+    let out = ""
+    let i: u64 = 0
+    while i + 40 <= total {
+        out.push(chunk)
+        i += 40
+    }
+    while i < total {
+        out.push("a")
+        i += 1
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn os_test_hot_validators() -> bool {
+    os_valid_hostname("build-host.local")
+        && !os_valid_hostname("bad host")
+        && !os_valid_hostname("bad\nhost")
+        && !os_valid_hostname("")
+        && os_valid_version("14.5.0-beta+1")
+        && !os_valid_version("bad version")
+        && !os_valid_version("")
+        && os_eq_ignore_case("DarK", "dark")
+        && !os_eq_ignore_case("dark", "light")
+}
+
+test "hot path validators stay zero allocation" {
+    assert os_test_hot_validators()
+}
+
+test "theme labels and target mappings cover all targets" {
+    assert OsTheme.label(.Light) == "light"
+    assert OsTheme.label(.Dark) == "dark"
+    assert OsTheme.label(.Unknown) == "unknown"
+    assert platform_for_os(.MacOs) == "macos"
+    assert platform_for_os(.Windows) == "windows"
+    assert platform_for_os(.Linux) == "linux"
+    assert platform_for_os(.Wasm) == "unknown"
+    assert family_for_os(.MacOs) == "unix"
+    assert family_for_os(.Linux) == "unix"
+    assert family_for_os(.Windows) == "windows"
+    assert family_for_os(.Wasm) == "unknown"
+    assert os_type_for_os(.MacOs) == "macos"
+    assert os_type_for_os(.Windows) == "windows"
+    assert os_type_for_os(.Linux) == "linux"
+    assert os_type_for_os(.Wasm) == "unknown"
+    assert eol_for_os(.Windows) == "\r\n"
+    assert eol_for_os(.MacOs) == "\n"
+    assert eol_for_os(.Linux) == "\n"
+    assert eol_for_os(.Wasm) == "\n"
+    assert arch_name(.X86_64) == "x86_64"
+    assert arch_name(.Aarch64) == "aarch64"
+}
+
+test "OsInfoStub returns deterministic headless snapshot" {
+    provide { OsInfoStub } {
+        assert OsInfo.platform() == "stub"
+        assert OsInfo.arch() == "unknown"
+        assert OsInfo.family() == "unknown"
+        assert OsInfo.os_type() == "stub"
+        assert OsInfo.version() == "0.0.0"
+        assert OsInfo.locale() == "en-US"
+        assert OsInfo.hostname() == "stub"
+        assert OsInfo.eol() == "\n"
+        assert OsInfo.theme() == .Unknown
+        let snap = OsInfo.snapshot()
+        assert snap.platform == "stub"
+        assert snap.arch == "unknown"
+        assert snap.family == "unknown"
+        assert snap.os_type == "stub"
+        assert snap.version == "0.0.0"
+        assert snap.locale == "en-US"
+        assert snap.hostname == "stub"
+        assert snap.eol == "\n"
+        assert snap.theme == .Unknown
+        assert snap == OsInfo.snapshot()
+    }
+}
+
+test "OsInfoLive falls back safely under empty env" {
+    provide { std.sys.Env.Empty, OsInfoLive } {
+        assert OsInfo.platform() == platform_for_os(std.os.target())
+        assert OsInfo.arch() == arch_name(std.os.host_cpu())
+        assert OsInfo.family() == family_for_os(std.os.target())
+        assert OsInfo.os_type() == os_type_for_os(std.os.target())
+        assert OsInfo.eol() == eol_for_os(std.os.target())
+        assert OsInfo.locale() == "en-US"
+        assert OsInfo.hostname() == "localhost"
+        assert OsInfo.version() == "unknown"
+        assert OsInfo.theme() == .Unknown
+        let snap = OsInfo.snapshot()
+        assert snap.platform == OsInfo.platform()
+        assert snap.arch == OsInfo.arch()
+        assert snap.family == OsInfo.family()
+        assert snap.os_type == OsInfo.os_type()
+        assert snap.version == "unknown"
+        assert snap.locale == "en-US"
+        assert snap.hostname == "localhost"
+        assert snap.eol == OsInfo.eol()
+        assert snap.theme == .Unknown
+    }
+}
+
+test "OsInfoLive reads locale hostname version and theme from env" {
+    provide { std.sys.Env.Test, OsInfoLive } {
+        std.sys.Env.Test.set_hostname("sandbox-node")
+        std.sys.Env.Test.set("LANG", "de_DE.UTF-8")
+        std.sys.Env.Test.set("BLOODY_WEB_OS_VERSION", "14.5.0")
+        std.sys.Env.Test.set("BLOODY_WEB_THEME", "DaRk")
+        assert OsInfo.hostname() == "sandbox-node"
+        assert OsInfo.locale() == "de-DE"
+        assert OsInfo.version() == "14.5.0"
+        assert OsInfo.theme() == .Dark
+        let snap = OsInfo.snapshot()
+        assert snap.hostname == "sandbox-node"
+        assert snap.locale == "de-DE"
+        assert snap.version == "14.5.0"
+        assert snap.theme == .Dark
+    }
+}
+
+test "locale normalization honors precedence and rejects malformed values" {
+    provide { std.sys.Env.Test, OsInfoLive } {
+        std.sys.Env.Test.set("LANG", "fr_FR.UTF-8")
+        assert OsInfo.locale() == "fr-FR"
+        std.sys.Env.Test.set("LC_MESSAGES", "pt_BR@euro")
+        assert OsInfo.locale() == "pt-BR"
+        std.sys.Env.Test.set("LC_ALL", "ja_JP.UTF-8")
+        assert OsInfo.locale() == "ja-JP"
+        std.sys.Env.Test.set("LC_ALL", "C")
+        assert OsInfo.locale() == "pt-BR"
+        std.sys.Env.Test.set("LC_ALL", "POSIX")
+        assert OsInfo.locale() == "pt-BR"
+        std.sys.Env.Test.set("LC_ALL", "bad locale!")
+        assert OsInfo.locale() == "pt-BR"
+        std.sys.Env.Test.set("LC_ALL", "")
+        assert OsInfo.locale() == "pt-BR"
+        let too_long = os_test_repeated(MAX_LOCALE_BYTES + 1)
+        std.sys.Env.Test.set("LC_ALL", too_long)
+        assert OsInfo.locale() == "pt-BR"
+        std.sys.Env.Test.unset("LC_MESSAGES")
+        std.sys.Env.Test.unset("LANG")
+        assert OsInfo.locale() == "en-US"
+    }
+}
+
+test "live layer sanitizes hostile env values" {
+    provide { std.sys.Env.Test, OsInfoLive } {
+        std.sys.Env.Test.set_hostname("bad host\nline")
+        std.sys.Env.Test.set("HOSTNAME", "env-host")
+        std.sys.Env.Test.set("BLOODY_WEB_OS_VERSION", "bad version\n")
+        std.sys.Env.Test.set("BLOODY_WEB_THEME", "neon")
+        assert OsInfo.hostname() == "env-host"
+        assert OsInfo.version() == "unknown"
+        assert OsInfo.theme() == .Unknown
+        std.sys.Env.Test.set("HOSTNAME", "bad host")
+        std.sys.Env.Test.set("COMPUTERNAME", "win-box")
+        assert OsInfo.hostname() == "win-box"
+        std.sys.Env.Test.set("BLOODY_WEB_THEME", "LIGHT")
+        assert OsInfo.theme() == .Light
+        std.sys.Env.Test.set("BLOODY_WEB_OS_VERSION", "24H2")
+        assert OsInfo.version() == "24H2"
+        let long_version = os_test_repeated(MAX_VERSION_BYTES + 1)
+        std.sys.Env.Test.set("BLOODY_WEB_OS_VERSION", long_version)
+        assert OsInfo.version() == "unknown"
+    }
+}
+
+@target(os: "macos")
+test "OsInfoLive reports macOS executing target" {
+    provide { std.sys.Env.Empty, OsInfoLive } {
+        assert OsInfo.platform() == "macos"
+        assert OsInfo.os_type() == "macos"
+        assert OsInfo.family() == "unix"
+        assert OsInfo.eol() == "\n"
+        assert OsInfo.arch() == arch_name(std.os.host_cpu())
+    }
+}
+
+@target(os: "windows")
+test "OsInfoLive reports Windows executing target" {
+    provide { std.sys.Env.Empty, OsInfoLive } {
+        assert OsInfo.platform() == "windows"
+        assert OsInfo.os_type() == "windows"
+        assert OsInfo.family() == "windows"
+        assert OsInfo.eol() == "\r\n"
+        assert OsInfo.arch() == arch_name(std.os.host_cpu())
+    }
+}
+
+@target(os: "linux")
+test "OsInfoLive reports Linux executing target" {
+    provide { std.sys.Env.Empty, OsInfoLive } {
+        assert OsInfo.platform() == "linux"
+        assert OsInfo.os_type() == "linux"
+        assert OsInfo.family() == "unix"
+        assert OsInfo.eol() == "\n"
+        assert OsInfo.arch() == arch_name(std.os.host_cpu())
+    }
+}
+
+@target(os: "wasm")
+test "OsInfoLive reports Wasm executing target" {
+    provide { std.sys.Env.Empty, OsInfoLive } {
+        assert OsInfo.platform() == "unknown"
+        assert OsInfo.os_type() == "unknown"
+        assert OsInfo.family() == "unknown"
+        assert OsInfo.eol() == "\n"
+    }
+}

@@ -1,0 +1,283 @@
+// Headless tests for deep link scheme validation, parsing, registry, and service layers.
+namespace web_deep_link
+
+@budget(max_heap_allocs: 0)
+priv fn deep_link_test_hot_scheme_checks() -> bool {
+    is_valid_scheme("bloody")
+        && is_valid_scheme("My-App+1.0")
+        && !is_valid_scheme("http")
+        && !is_valid_scheme("HTTPS")
+        && !is_valid_scheme("JavaScript")
+        && !is_valid_scheme("file")
+        && !is_valid_scheme("data")
+        && !is_valid_scheme("")
+        && !is_valid_scheme("1bad")
+        && !is_valid_scheme("bad_scheme")
+}
+
+test "scheme validation is zero allocation and rejects reserved schemes" {
+    assert deep_link_test_hot_scheme_checks()
+}
+
+test "validate_scheme enforces RFC 3986 syntax and reserved scheme policy" {
+    validate_scheme("bloody")?
+    validate_scheme("my-app+1.0")?
+    validate_scheme("a")?
+    let reserved: Vec<str> = ["http", "https", "file", "javascript", "data"]
+    for scheme in reserved {
+        let rejected = try {
+            validate_scheme(scheme)?
+            false
+        } catch {
+            err => err.kind == .ProtocolRejected
+        }
+        assert rejected
+    }
+    let upper = try {
+        validate_scheme("HTTP")?
+        false
+    } catch {
+        err => err.kind == .ProtocolRejected
+    }
+    assert upper
+    let empty = try {
+        validate_scheme("")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert empty
+    let digit_start = try {
+        validate_scheme("1bloody")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert digit_start
+    let bad_char = try {
+        validate_scheme("blood_y")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert bad_char
+    let too_long = try {
+        validate_scheme("a123456789012345678901234567890123456789012345678901234567890123456789")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert too_long
+}
+
+test "parse_deep_link extracts scheme host path and query" {
+    let url = parse_deep_link("bloody://open/users/42?theme=dark")?
+    assert url.scheme == "bloody"
+    assert url.host == "open"
+    assert url.path == "/users/42"
+    assert url.query == "theme=dark"
+    let upper = DeepLinkUrl.parse("BLOODY://Host/Path?A=B")?
+    assert upper.scheme == "bloody"
+    assert upper.host == "Host"
+    assert upper.path == "/Path"
+    assert upper.query == "A=B"
+    let no_path = parse_deep_link("bloody://open?x=1")?
+    assert no_path.path == ""
+    assert no_path.query == "x=1"
+    let no_query = parse_deep_link("bloody://open")?
+    assert no_query.path == ""
+    assert no_query.query == ""
+    let root = parse_deep_link("bloody://open/")?
+    assert root.path == "/"
+    let fragment = parse_deep_link("bloody://open/a?b=c#ignored")?
+    assert fragment.path == "/a"
+    assert fragment.query == "b=c"
+    let empty_query = parse_deep_link("bloody://open/a?")?
+    assert empty_query.path == "/a"
+    assert empty_query.query == ""
+}
+
+test "parse_deep_link rejects malformed and unsafe URLs" {
+    let bad_scheme = try {
+        let _ = parse_deep_link("http://open/a")?
+        false
+    } catch {
+        err => err.kind == .ProtocolRejected
+    }
+    assert bad_scheme
+    let no_sep = try {
+        let _ = parse_deep_link("bloody:open")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert no_sep
+    let empty_host = try {
+        let _ = parse_deep_link("bloody:///path")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert empty_host
+    let no_host = try {
+        let _ = parse_deep_link("bloody://")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert no_host
+    let bad_host = try {
+        let _ = parse_deep_link("bloody://user@host/a")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert bad_host
+    let space = try {
+        let _ = parse_deep_link("bloody://open/a b")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert space
+    let control = try {
+        let _ = parse_deep_link("bloody://open/a\nb")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert control
+    let backslash = try {
+        let _ = parse_deep_link("bloody://open/a\\b")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert backslash
+    let empty = try {
+        let _ = parse_deep_link("")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert empty
+}
+
+test "DeepLinkRegistry registers schemes and queues incoming links" {
+    let registry = DeepLinkRegistry.new()
+    registry.register("bloody")?
+    registry.register("BLOODY")?
+    registry.register("my-app")?
+    assert DeepLinkRegistry.scheme_count(registry) == 2
+    assert DeepLinkRegistry.is_registered(registry, "BLOODY")
+    assert DeepLinkRegistry.is_registered(registry, "My-App")
+    assert !DeepLinkRegistry.is_registered(registry, "other")
+    let first = registry.parse_incoming("bloody://open/a?x=1")?
+    assert first.host == "open"
+    assert first.path == "/a"
+    let second = registry.parse_incoming("MY-APP://run/job")?
+    assert second.path == "/job"
+    assert DeepLinkRegistry.pending_count(registry) == 2
+    let pending = registry.take_pending()
+    assert pending.len() == 2
+    assert pending[0].scheme == "bloody"
+    assert pending[1].scheme == "my-app"
+    assert DeepLinkRegistry.pending_count(registry) == 0
+    assert registry.take_pending().len() == 0
+}
+
+test "DeepLinkRegistry rejects invalid schemes and unregistered incoming links" {
+    let registry = DeepLinkRegistry.new()
+    let invalid = try {
+        registry.register("https")?
+        false
+    } catch {
+        err => err.kind == .ProtocolRejected
+    }
+    assert invalid
+    registry.register("bloody")?
+    let unregistered = try {
+        let _ = registry.parse_incoming("other://open/a")?
+        false
+    } catch {
+        err => err.kind == .ProtocolRejected
+    }
+    assert unregistered
+    let malformed = try {
+        let _ = registry.parse_incoming("bloody://")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert malformed
+    assert DeepLinkRegistry.pending_count(registry) == 0
+}
+
+test "DeepLinkRegistry bounds pending queue" {
+    let registry = DeepLinkRegistry.new()
+    registry.register("bloody")?
+    let i: u64 = 0
+    while i < MAX_PENDING_LINKS {
+        let _ = registry.parse_incoming("bloody://open/item")?
+        i += 1
+    }
+    assert DeepLinkRegistry.pending_count(registry) == MAX_PENDING_LINKS
+    let overflow = try {
+        let _ = registry.parse_incoming("bloody://open/item")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert overflow
+    assert registry.take_pending().len() == MAX_PENDING_LINKS
+}
+
+test "DeepLinkStub service registers parses and drains pending links" {
+    provide { DeepLinkStub } {
+        DeepLinkHost.register_scheme("bloody")?
+        let url = DeepLinkHost.parse_incoming("bloody://open/files/1?mode=edit")?
+        assert url.scheme == "bloody"
+        assert url.host == "open"
+        assert url.path == "/files/1"
+        assert url.query == "mode=edit"
+        let pending = DeepLinkHost.take_pending()
+        assert pending.len() == 1
+        assert pending[0].path == "/files/1"
+        assert DeepLinkHost.take_pending().len() == 0
+        let rejected = try {
+            DeepLinkHost.register_scheme("javascript")?
+            false
+        } catch {
+            err => err.kind == .ProtocolRejected
+        }
+        assert rejected
+        let unregistered = try {
+            let _ = DeepLinkHost.parse_incoming("unknown://open/a")?
+            false
+        } catch {
+            err => err.kind == .ProtocolRejected
+        }
+        assert unregistered
+    }
+}
+
+test "DeepLinkLive service mirrors stub behavior" {
+    provide { DeepLinkLive } {
+        DeepLinkHost.register_scheme("My-App")?
+        let first = DeepLinkHost.parse_incoming("my-app://host/a?k=v")?
+        assert first.scheme == "my-app"
+        let second = DeepLinkHost.parse_incoming("MY-APP://host/b")?
+        assert second.path == "/b"
+        let pending = DeepLinkHost.take_pending()
+        assert pending.len() == 2
+        assert pending[0].query == "k=v"
+        assert pending[1].host == "host"
+        let invalid = try {
+            DeepLinkHost.register_scheme("")?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert invalid
+    }
+}

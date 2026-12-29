@@ -1,0 +1,687 @@
+// Autostart configuration validation, platform generators, live Fs layer, and pure stub.
+namespace web_autostart
+
+pub const MAX_APP_NAME_BYTES: u64 = 128
+pub const MAX_APP_ID_BYTES: u64 = 256
+pub const MAX_EXEC_PATH_BYTES: u64 = 4096
+pub const MAX_ARGS: u64 = 32
+pub const MAX_ARG_BYTES: u64 = 4096
+pub const WINDOWS_RUN_KEY: str = "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+
+@derive(Eq, Show)
+pub struct AutostartConfig {
+    pub app_name: str
+    pub app_id: str
+    pub exec_path: str
+    pub args: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+pub enum AutostartPlatform {
+    MacOsLaunchAgent
+    LinuxXdgAutostart
+    WindowsRunKey
+}
+
+pub fn AutostartPlatform.current() -> AutostartPlatform {
+    match std.os.target() {
+        .MacOs => .MacOsLaunchAgent
+        .Windows => .WindowsRunKey
+        .Linux => .LinuxXdgAutostart
+        .Wasm => .LinuxXdgAutostart
+    }
+}
+
+pub fn AutostartPlatform.label(platform: AutostartPlatform) -> str {
+    match platform {
+        .MacOsLaunchAgent => "macos-launch-agent"
+        .LinuxXdgAutostart => "linux-xdg-autostart"
+        .WindowsRunKey => "windows-run-key"
+    }
+}
+
+pub fn windows_run_key_path() -> str {
+    WINDOWS_RUN_KEY
+}
+
+priv fn autostart_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn autostart_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn autostart_has_control(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 32 || b == 127 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn autostart_app_name_char(b: u8) -> bool {
+    autostart_ascii_alpha(b) || autostart_ascii_digit(b) || b == 46 || b == 95 || b == 45 || b == 32
+}
+
+priv fn autostart_app_id_char(b: u8) -> bool {
+    autostart_ascii_alpha(b) || autostart_ascii_digit(b) || b == 46 || b == 95 || b == 45
+}
+
+priv fn autostart_validate_app_name(app_name: str) -> () fails { web_core.WebError } {
+    let n = app_name.len()
+    if n == 0 {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "app_name must not be empty" }
+    }
+    if n > MAX_APP_NAME_BYTES {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "app_name exceeds 128 bytes" }
+    }
+    if app_name == "." || app_name == ".." {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "app_name must name a regular file" }
+    }
+    if app_name.byte(0) == 46 {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "app_name must not start with a dot" }
+    }
+    let last = app_name.byte(n - 1)
+    if last == 46 || last == 32 {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "app_name must not end with a dot or space" }
+    }
+    let i: u64 = 0
+    while i < n {
+        if !autostart_app_name_char(app_name.byte(i)) {
+            fail web_core.WebError { kind: .InvalidPayload, detail: "app_name contains unsupported characters" }
+        }
+        i += 1
+    }
+}
+
+priv fn autostart_validate_app_id(app_id: str) -> () fails { web_core.WebError } {
+    let n = app_id.len()
+    if n == 0 {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "app_id must not be empty" }
+    }
+    if n > MAX_APP_ID_BYTES {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "app_id exceeds 256 bytes" }
+    }
+    if app_id.byte(0) == 46 || app_id.byte(n - 1) == 46 {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "app_id must not start or end with a dot" }
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = app_id.byte(i)
+        if !autostart_app_id_char(b) {
+            fail web_core.WebError { kind: .InvalidPayload, detail: "app_id contains unsupported characters" }
+        }
+        if b == 46 && i > 0 && app_id.byte(i - 1) == 46 {
+            fail web_core.WebError { kind: .InvalidPayload, detail: "app_id must not contain empty segments" }
+        }
+        i += 1
+    }
+}
+
+priv fn autostart_validate_exec_path(exec_path: str) -> () fails { web_core.WebError } {
+    let n = exec_path.len()
+    if n == 0 {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "exec_path must not be empty" }
+    }
+    if n > MAX_EXEC_PATH_BYTES {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "exec_path exceeds 4096 bytes" }
+    }
+    if autostart_has_control(exec_path) {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "exec_path contains control characters" }
+    }
+    let windows_drive = n >= 3
+        && autostart_ascii_alpha(exec_path.byte(0))
+        && exec_path.byte(1) == 58
+        && (exec_path.byte(2) == 47 || exec_path.byte(2) == 92)
+    let absolute = exec_path.byte(0) == 47 || windows_drive
+    if !absolute {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "exec_path must be absolute" }
+    }
+    let last = exec_path.byte(n - 1)
+    if last == 47 || last == 92 {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "exec_path must name an executable file" }
+    }
+    let start: u64 = if exec_path.byte(0) == 47 {
+        1
+    } else {
+        3
+    }
+    let i = start
+    while i <= n {
+        let sep = i == n || exec_path.byte(i) == 47 || exec_path.byte(i) == 92
+        if sep {
+            let seg_len = i - start
+            if seg_len == 2 && exec_path.byte(start) == 46 && exec_path.byte(start + 1) == 46 {
+                fail web_core.WebError { kind: .PermissionDenied, detail: "exec_path must not contain parent traversal" }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+}
+
+priv fn autostart_validate_args(args: Vec<str>) -> () fails { web_core.WebError } {
+    if args.len() > MAX_ARGS {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "args exceeds 32 entries" }
+    }
+    for arg in args {
+        if arg.len() > MAX_ARG_BYTES {
+            fail web_core.WebError { kind: .InvalidPayload, detail: "argument exceeds 4096 bytes" }
+        }
+        if autostart_has_control(arg) {
+            fail web_core.WebError { kind: .InvalidPayload, detail: "argument contains control characters" }
+        }
+    }
+}
+
+pub fn validate_config(config: AutostartConfig) -> () fails { web_core.WebError } {
+    autostart_validate_app_name(config.app_name)?
+    autostart_validate_app_id(config.app_id)?
+    autostart_validate_exec_path(config.exec_path)?
+    autostart_validate_args(config.args)?
+}
+
+pub fn AutostartConfig.new(
+    app_name: str,
+    app_id: str,
+    exec_path: str,
+    args: Vec<str>,
+) -> AutostartConfig fails { web_core.WebError } {
+    let owned = Vec.new<str>()
+    for arg in args {
+        owned.push(arg.clone())
+    }
+    let config = AutostartConfig {
+        app_name: app_name.clone()
+        app_id: app_id.clone()
+        exec_path: exec_path.clone()
+        args: owned
+    }
+    validate_config(config)?
+    config
+}
+
+priv fn autostart_validate_dir(dir: str) -> () fails { web_core.WebError } {
+    let n = dir.len()
+    if n == 0 || dir.byte(0) != 47 {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "autostart directory must be absolute" }
+    }
+    if n > MAX_EXEC_PATH_BYTES {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "autostart directory exceeds 4096 bytes" }
+    }
+    if autostart_has_control(dir) {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "autostart directory contains control characters" }
+    }
+    let start: u64 = 1
+    let i: u64 = 1
+    while i <= n {
+        let b: u8 = if i == n { 47 } else { dir.byte(i) }
+        if b == 92 || b == 0 {
+            fail web_core.WebError { kind: .PermissionDenied, detail: "autostart directory contains an unsafe byte" }
+        }
+        if b == 47 {
+            let seg_len = i - start
+            if seg_len == 2 && dir.byte(start) == 46 && dir.byte(start + 1) == 46 {
+                fail web_core.WebError { kind: .PermissionDenied, detail: "autostart directory traversal rejected" }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+}
+
+priv fn autostart_join(dir: str, name: str) -> str {
+    if dir == "/" {
+        "/$name"
+    } else if dir.byte(dir.len() - 1) == 47 {
+        "$dir$name"
+    } else {
+        "$dir/$name"
+    }
+}
+
+pub fn launch_agent_path(dir: str, app_id: str) -> str fails { web_core.WebError } {
+    autostart_validate_dir(dir)?
+    autostart_validate_app_id(app_id)?
+    let file = "$app_id.plist"
+    autostart_join(dir, file)
+}
+
+pub fn xdg_desktop_path(dir: str, app_name: str) -> str fails { web_core.WebError } {
+    autostart_validate_dir(dir)?
+    autostart_validate_app_name(app_name)?
+    let file = "$app_name.desktop"
+    autostart_join(dir, file)
+}
+
+priv fn autostart_push_repeated(mut out: std.bytes.Bytes, b: u8, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        out.push_byte(b)
+        i += 1
+    }
+}
+
+priv fn autostart_push_xml_escaped(mut out: std.bytes.Bytes, text: str) {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 38 {
+            out.push_str("&amp;")
+        } else if b == 60 {
+            out.push_str("&lt;")
+        } else if b == 62 {
+            out.push_str("&gt;")
+        } else if b == 34 {
+            out.push_str("&quot;")
+        } else if b == 39 {
+            out.push_str("&apos;")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+}
+
+pub fn render_launch_agent_plist(config: AutostartConfig) -> str fails { web_core.WebError } {
+    validate_config(config)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    out.push_str("<plist version=\"1.0\">\n<dict>\n")
+    out.push_str("\t<key>Label</key>\n\t<string>")
+    autostart_push_xml_escaped(mut out, config.app_id)
+    out.push_str("</string>\n")
+    out.push_str("\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>")
+    autostart_push_xml_escaped(mut out, config.exec_path)
+    out.push_str("</string>\n")
+    for arg in config.args {
+        out.push_str("\t\t<string>")
+        autostart_push_xml_escaped(mut out, arg)
+        out.push_str("</string>\n")
+    }
+    out.push_str("\t</array>\n")
+    out.push_str("\t<key>RunAtLoad</key>\n\t<true/>\n")
+    out.push_str("\t<key>KeepAlive</key>\n\t<false/>\n")
+    out.push_str("</dict>\n</plist>\n")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn autostart_desktop_needs_quote(text: str) -> bool {
+    if text.len() == 0 {
+        return true
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        let safe = autostart_ascii_alpha(b)
+            || autostart_ascii_digit(b)
+            || b == 47
+            || b == 46
+            || b == 95
+            || b == 45
+            || b == 58
+            || b == 64
+            || b == 43
+            || b == 61
+            || b == 44
+        if !safe {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn autostart_push_desktop_arg(mut out: std.bytes.Bytes, text: str) {
+    let quote = autostart_desktop_needs_quote(text)
+    if quote {
+        out.push_byte(34)
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 37 {
+            out.push_byte(37)
+            out.push_byte(37)
+        } else if quote && (b == 34 || b == 92 || b == 36 || b == 96) {
+            out.push_byte(92)
+            out.push_byte(b)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    if quote {
+        out.push_byte(34)
+    }
+}
+
+pub fn render_xdg_desktop(config: AutostartConfig) -> str fails { web_core.WebError } {
+    validate_config(config)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("[Desktop Entry]\n")
+    out.push_str("Type=Application\n")
+    out.push_str("Name=")
+    out.push_str(config.app_name)
+    out.push_str("\nExec=")
+    autostart_push_desktop_arg(mut out, config.exec_path)
+    for arg in config.args {
+        out.push_byte(32)
+        autostart_push_desktop_arg(mut out, arg)
+    }
+    out.push_str("\nTerminal=false\n")
+    out.push_str("X-GNOME-Autostart-enabled=true\n")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn autostart_push_windows_arg(mut out: std.bytes.Bytes, text: str, force_quote: bool) {
+    let quote = force_quote || text.len() == 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 32 || b == 9 || b == 34 {
+            quote = true
+        }
+        i += 1
+    }
+    if quote {
+        out.push_byte(34)
+    }
+    let backslashes: u64 = 0
+    i = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 92 {
+            backslashes += 1
+        } else if b == 34 {
+            autostart_push_repeated(mut out, 92, backslashes * 2 + 1)
+            out.push_byte(34)
+            backslashes = 0
+        } else {
+            autostart_push_repeated(mut out, 92, backslashes)
+            out.push_byte(b)
+            backslashes = 0
+        }
+        i += 1
+    }
+    if quote {
+        autostart_push_repeated(mut out, 92, backslashes * 2)
+        out.push_byte(34)
+    } else {
+        autostart_push_repeated(mut out, 92, backslashes)
+    }
+}
+
+pub fn format_windows_run_value(config: AutostartConfig) -> str fails { web_core.WebError } {
+    validate_config(config)?
+    let out = std.bytes.Bytes.new()
+    autostart_push_windows_arg(mut out, config.exec_path, true)
+    for arg in config.args {
+        out.push_byte(32)
+        autostart_push_windows_arg(mut out, arg, false)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn autostart_push_reg_escaped(mut out: std.bytes.Bytes, text: str) {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 92 {
+            out.push_byte(92)
+            out.push_byte(92)
+        } else if b == 34 {
+            out.push_byte(92)
+            out.push_byte(34)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+}
+
+pub fn render_windows_reg_entry(config: AutostartConfig) -> str fails { web_core.WebError } {
+    validate_config(config)?
+    let value = format_windows_run_value(config)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("Windows Registry Editor Version 5.00\r\n\r\n[")
+    out.push_str(WINDOWS_RUN_KEY)
+    out.push_str("]\r\n\"")
+    autostart_push_reg_escaped(mut out, config.app_name)
+    out.push_str("\"=\"")
+    autostart_push_reg_escaped(mut out, value)
+    out.push_str("\"\r\n")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub service Autostart {
+    fn enable(config: AutostartConfig) -> () fails { web_core.WebError }
+    fn disable(config: AutostartConfig) -> () fails { web_core.WebError }
+    fn is_enabled(config: AutostartConfig) -> bool fails { web_core.WebError }
+}
+
+priv fn autostart_map_io_error(err: std.sys.IoError) -> web_core.WebError {
+    match err.kind {
+        .NotFound => web_core.WebError { kind: .InvalidPayload, detail: "autostart file not found" }
+        .Denied => web_core.WebError { kind: .PermissionDenied, detail: "autostart filesystem permission denied" }
+        .NotPermitted => web_core.WebError { kind: .PermissionDenied, detail: "autostart operation not permitted" }
+        .IsDir => web_core.WebError { kind: .InvalidPayload, detail: "autostart path is a directory" }
+        .NotDir => web_core.WebError { kind: .InvalidPayload, detail: "autostart path component is not a directory" }
+        _ => web_core.WebError { kind: .Unknown, detail: "autostart filesystem operation failed" }
+    }
+}
+
+priv fn autostart_text_to_bytes(text: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        out.push(text.byte(i))
+        i += 1
+    }
+    out
+}
+
+priv fn autostart_live_write(path: str, content: str) -> () needs { std.sys.Fs } fails { web_core.WebError } {
+    let bytes = autostart_text_to_bytes(content)
+    try {
+        std.sys.Fs.write(path, bytes)?
+    } catch {
+        err => fail autostart_map_io_error(err)
+    }
+}
+
+priv fn autostart_live_remove(path: str) -> () needs { std.sys.Fs } fails { web_core.WebError } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        err => fail autostart_map_io_error(err)
+    }
+    if !exists {
+        return
+    }
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        err => fail autostart_map_io_error(err)
+    }
+}
+
+priv fn autostart_live_exists(path: str) -> bool needs { std.sys.Fs } fails { web_core.WebError } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        err => fail autostart_map_io_error(err)
+    }
+}
+
+priv fn autostart_live_mkdir(dir: str) -> () needs { std.sys.Fs } fails { web_core.WebError } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        err => fail autostart_map_io_error(err)
+    }
+}
+
+priv fn autostart_live_enable(
+    platform: AutostartPlatform,
+    dir: str,
+    config: AutostartConfig,
+) -> () needs { std.sys.Fs } fails { web_core.WebError } {
+    validate_config(config)?
+    match platform {
+        .MacOsLaunchAgent => {
+            let path = launch_agent_path(dir, config.app_id)?
+            let content = render_launch_agent_plist(config)?
+            autostart_live_mkdir(dir)?
+            autostart_live_write(path, content)?
+        }
+        .LinuxXdgAutostart => {
+            let path = xdg_desktop_path(dir, config.app_name)?
+            let content = render_xdg_desktop(config)?
+            autostart_live_mkdir(dir)?
+            autostart_live_write(path, content)?
+        }
+        .WindowsRunKey => {
+            fail web_core.WebError { kind: .NotImplemented, detail: "windows registry autostart requires native host support" }
+        }
+    }
+}
+
+priv fn autostart_live_disable(
+    platform: AutostartPlatform,
+    dir: str,
+    config: AutostartConfig,
+) -> () needs { std.sys.Fs } fails { web_core.WebError } {
+    validate_config(config)?
+    match platform {
+        .MacOsLaunchAgent => {
+            let path = launch_agent_path(dir, config.app_id)?
+            autostart_live_remove(path)?
+        }
+        .LinuxXdgAutostart => {
+            let path = xdg_desktop_path(dir, config.app_name)?
+            autostart_live_remove(path)?
+        }
+        .WindowsRunKey => {
+            fail web_core.WebError { kind: .NotImplemented, detail: "windows registry autostart requires native host support" }
+        }
+    }
+}
+
+priv fn autostart_live_is_enabled(
+    platform: AutostartPlatform,
+    dir: str,
+    config: AutostartConfig,
+) -> bool needs { std.sys.Fs } fails { web_core.WebError } {
+    validate_config(config)?
+    match platform {
+        .MacOsLaunchAgent => {
+            let path = launch_agent_path(dir, config.app_id)?
+            autostart_live_exists(path)?
+        }
+        .LinuxXdgAutostart => {
+            let path = xdg_desktop_path(dir, config.app_name)?
+            autostart_live_exists(path)?
+        }
+        .WindowsRunKey => {
+            fail web_core.WebError { kind: .NotImplemented, detail: "windows registry autostart requires native host support" }
+        }
+    }
+}
+
+pub layer AutostartLive(move platform: AutostartPlatform, move dir: str): Autostart needs { std.sys.Fs } {
+    fn enable(config: AutostartConfig) -> () fails { web_core.WebError } {
+        autostart_live_enable(platform, dir, config)?
+    }
+
+    fn disable(config: AutostartConfig) -> () fails { web_core.WebError } {
+        autostart_live_disable(platform, dir, config)?
+    }
+
+    fn is_enabled(config: AutostartConfig) -> bool fails { web_core.WebError } {
+        autostart_live_is_enabled(platform, dir, config)?
+    }
+}
+
+priv struct AutostartStubState {
+    priv enabled: Vec<str>
+}
+
+priv fn autostart_stub_enable(
+    state: std.sync.Shared<std.sync.Mutex<AutostartStubState>>,
+    config: AutostartConfig,
+) -> () fails { web_core.WebError } {
+    validate_config(config)?
+    let key = config.app_id.clone()
+    std.sync.Shared.with_mutex<AutostartStubState, ()>(state, |mut store: AutostartStubState| {
+        let found = false
+        let i: u64 = 0
+        while i < store.enabled.len() {
+            if store.enabled[i] == key {
+                found = true
+            }
+            i += 1
+        }
+        if !found {
+            store.enabled.push(key.clone())
+        }
+    })
+}
+
+priv fn autostart_stub_disable(
+    state: std.sync.Shared<std.sync.Mutex<AutostartStubState>>,
+    config: AutostartConfig,
+) -> () fails { web_core.WebError } {
+    validate_config(config)?
+    let key = config.app_id.clone()
+    std.sync.Shared.with_mutex<AutostartStubState, ()>(state, |mut store: AutostartStubState| {
+        let old = std.mem.replace(mut store.enabled, [])
+        for item in old {
+            if item != key {
+                store.enabled.push(item.clone())
+            }
+        }
+    })
+}
+
+priv fn autostart_stub_is_enabled(
+    state: std.sync.Shared<std.sync.Mutex<AutostartStubState>>,
+    config: AutostartConfig,
+) -> bool fails { web_core.WebError } {
+    validate_config(config)?
+    let key = config.app_id.clone()
+    let found = false
+    std.sync.Shared.with_mutex<AutostartStubState, ()>(state, |mut store: AutostartStubState| {
+        let i: u64 = 0
+        while i < store.enabled.len() {
+            if store.enabled[i] == key {
+                found = true
+            }
+            i += 1
+        }
+    })
+    found
+}
+
+pub layer AutostartStub: Autostart {
+    let state: std.sync.Shared<std.sync.Mutex<AutostartStubState>> =
+        std.sync.Shared.new_mutex<AutostartStubState>(AutostartStubState { enabled: Vec.new<str>() })
+
+    fn enable(config: AutostartConfig) -> () fails { web_core.WebError } {
+        autostart_stub_enable(state, config)?
+    }
+
+    fn disable(config: AutostartConfig) -> () fails { web_core.WebError } {
+        autostart_stub_disable(state, config)?
+    }
+
+    fn is_enabled(config: AutostartConfig) -> bool fails { web_core.WebError } {
+        autostart_stub_is_enabled(state, config)?
+    }
+}

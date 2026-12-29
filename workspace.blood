@@ -1,4 +1,4 @@
-// bloody-web workspace pinning Blood 0.0.26 across core, host, plugins, hybrid, cli, and examples.
+// bloody-web workspace pinning Blood 0.0.26 across core, host, hybrid, plugins, cli, and examples.
 Workspace {
     toolchain: "0.0.26"
     members: [
@@ -9,6 +9,15 @@ Workspace {
         "web_plugins/web_store",
         "web_plugins/web_desktop",
         "web_plugins/web_shell",
+        "web_plugins/web_os",
+        "web_plugins/web_process",
+        "web_plugins/web_log",
+        "web_plugins/web_window_state",
+        "web_plugins/web_shortcuts",
+        "web_plugins/web_opener",
+        "web_plugins/web_sql",
+        "web_plugins/web_deep_link",
+        "web_plugins/web_autostart",
         "cli",
         "examples/hello_mac",
         "examples/hybrid_metal",

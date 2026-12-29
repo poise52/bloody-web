@@ -1,0 +1,29 @@
+{
+  "name": "create-bloody-web",
+  "version": "0.1.0",
+  "description": "Scaffold a new bloody-web desktop application with a vanilla, React, Vue, Svelte, or Solid frontend.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "create-bloody-web": "./bin/create-bloody-web.mjs"
+  },
+  "files": [
+    "bin"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/poise52/bloody-web.git",
+    "directory": "packages/create-bloody-web"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "test": "node --test tests/create.test.mjs"
+  },
+  "dependencies": {}
+}

@@ -1,0 +1,304 @@
+// Headless tests for opener scheme allowlist, path scope, argv generation, and stub dispatch.
+namespace web_opener
+
+@budget(max_heap_allocs: 0)
+priv fn opener_test_hot(policy: OpenerPolicy, good_url: str, bad_url: str) -> bool {
+    OpenerPolicy.allows_url(policy, good_url)
+        && !OpenerPolicy.allows_url(policy, bad_url)
+        && OpenerPolicy.allows_path(policy, "/sandbox/a.txt")
+        && !OpenerPolicy.allows_path(policy, "/sandbox/../etc/passwd")
+        && is_valid_scheme_name("https")
+        && !is_valid_scheme_name("https:")
+}
+
+test "OpenerPolicy default allowlist accepts https and mailto" {
+    let policy = OpenerPolicy.default()?
+    assert policy.allowed_schemes.len() == 2
+    assert policy.allows_scheme("https")
+    assert policy.allows_scheme("HTTPS")
+    assert policy.allows_scheme("mailto")
+    assert !policy.allows_scheme("http")
+    assert !policy.allows_scheme("javascript")
+    assert !policy.allows_scheme("file")
+    assert !policy.allows_scheme("data")
+    assert !policy.allows_scheme("vbscript")
+    assert policy.allows_url("https://example.com/docs")
+    assert policy.allows_url("mailto:dev@example.com")
+    assert !policy.allows_url("https://")
+    assert !policy.allows_url("https:example.com")
+    assert !policy.allows_url("https://user@example.com/")
+    assert !policy.allows_url("https://example.com/a b")
+    assert is_valid_scheme_name("https")
+    assert is_valid_scheme_name("ms-settings")
+    assert is_valid_scheme_name("x+y.z")
+    assert !is_valid_scheme_name("")
+    assert !is_valid_scheme_name("1https")
+    assert !is_valid_scheme_name("https:")
+    assert !is_valid_scheme_name("bad/scheme")
+}
+
+test "OpenerPolicy filters blocked schemes from custom allowlists" {
+    let schemes: Vec<str> = ["HTTPS", "http", "file", "javascript", "data", "vbscript"]
+    let policy = OpenerPolicy.new(schemes, "/sandbox/**")?
+    assert policy.allowed_schemes.len() == 2
+    assert policy.allows_scheme("https")
+    assert policy.allows_scheme("http")
+    assert !policy.allows_scheme("FILE")
+    assert !policy.allows_scheme("javascript")
+    let blocked = try {
+        let base = OpenerPolicy.default()?
+        let _ = base.with_scheme("javascript")?
+        false
+    } catch {
+        err => err.kind == .ProtocolRejected
+    }
+    assert blocked
+    let invalid = try {
+        let base = OpenerPolicy.default()?
+        let _ = base.with_scheme("bad scheme")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert invalid
+    let ftp_policy = policy.with_scheme("FTP")?
+    assert ftp_policy.allows_scheme("ftp")
+    assert ftp_policy.allows_url("ftp://example.com/file")
+}
+
+test "OpenerStub rejects dangerous schemes and control characters" {
+    let policy = OpenerPolicy.default()?
+    provide { OpenerStub(policy) } {
+        assert Opener.open_url("https://example.com/docs")?
+        assert Opener.open_url("MAILTO:dev@example.com")?
+        let js = try {
+            let _ = Opener.open_url("javascript:alert(1)")?
+            false
+        } catch {
+            err => err.kind == .ProtocolRejected
+        }
+        assert js
+        let file = try {
+            let _ = Opener.open_url("file:///etc/passwd")?
+            false
+        } catch {
+            err => err.kind == .ProtocolRejected
+        }
+        assert file
+        let data = try {
+            let _ = Opener.open_url("data:text/html,<h1>x</h1>")?
+            false
+        } catch {
+            err => err.kind == .ProtocolRejected
+        }
+        assert data
+        let vb = try {
+            let _ = Opener.open_url("vbscript:msgbox(1)")?
+            false
+        } catch {
+            err => err.kind == .ProtocolRejected
+        }
+        assert vb
+        let crlf = try {
+            let _ = Opener.open_url("https://example.com/\r\nHost: evil")?
+            false
+        } catch {
+            err => err.kind == .ProtocolRejected
+        }
+        assert crlf
+        let nul = try {
+            let _ = Opener.open_url("https://example.com/\x00evil")?
+            false
+        } catch {
+            err => err.kind == .ProtocolRejected
+        }
+        assert nul
+        let http = try {
+            let _ = Opener.open_url("http://example.com/")?
+            false
+        } catch {
+            err => err.kind == .PermissionDenied
+        }
+        assert http
+        let empty = try {
+            let _ = Opener.open_url("")?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert empty
+    }
+}
+
+test "OpenerStub rejects path traversal and out of scope paths" {
+    let schemes: Vec<str> = ["https", "mailto"]
+    let policy = OpenerPolicy.new(schemes, "/sandbox/**")?
+    provide { OpenerStub(policy) } {
+        assert Opener.open_path("/sandbox/report.txt")?
+        assert Opener.open_path("/sandbox/sub/deep.bin")?
+        assert Opener.reveal_item_in_dir("/sandbox/sub/deep.bin")?
+        let traversal = try {
+            let _ = Opener.open_path("/sandbox/../etc/passwd")?
+            false
+        } catch {
+            err => err.kind == .ProtocolRejected
+        }
+        assert traversal
+        let dot = try {
+            let _ = Opener.open_path("/sandbox/./report.txt")?
+            false
+        } catch {
+            err => err.kind == .ProtocolRejected
+        }
+        assert dot
+        let relative = try {
+            let _ = Opener.open_path("sandbox/report.txt")?
+            false
+        } catch {
+            err => err.kind == .ProtocolRejected
+        }
+        assert relative
+        let backslash = try {
+            let _ = Opener.open_path("/sandbox\\report.txt")?
+            false
+        } catch {
+            err => err.kind == .ProtocolRejected
+        }
+        assert backslash
+        let revealed = try {
+            let _ = Opener.reveal_item_in_dir("/sandbox/../secret.txt")?
+            false
+        } catch {
+            err => err.kind == .ProtocolRejected
+        }
+        assert revealed
+        let outside = try {
+            let _ = Opener.open_path("/etc/passwd")?
+            false
+        } catch {
+            err => err.kind == .PermissionDenied
+        }
+        assert outside
+        let reveal_outside = try {
+            let _ = Opener.reveal_item_in_dir("/var/log/system.log")?
+            false
+        } catch {
+            err => err.kind == .PermissionDenied
+        }
+        assert reveal_outside
+        let empty = try {
+            let _ = Opener.open_path("")?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert empty
+    }
+}
+
+test "platform argv builders produce shell-free argument vectors" {
+    let url = "https://example.com/docs?a=1&b=2"
+    let mac_url = build_open_url_argv(.MacOs, url)?
+    assert mac_url.program == "open"
+    assert mac_url.args.len() == 1
+    assert mac_url.args[0] == url
+    let linux_url = build_open_url_argv(.Linux, url)?
+    assert linux_url.program == "xdg-open"
+    assert linux_url.args.len() == 1
+    assert linux_url.args[0] == url
+    let win_url = build_open_url_argv(.Windows, url)?
+    assert win_url.program == "rundll32.exe"
+    assert win_url.args.len() == 2
+    assert win_url.args[0] == "url.dll,FileProtocolHandler"
+    assert win_url.args[1] == url
+    let path = "/tmp/my file;echo.txt"
+    let mac_path = build_open_path_argv(.MacOs, path)?
+    assert mac_path.program == "open"
+    assert mac_path.args.len() == 1
+    assert mac_path.args[0] == path
+    let linux_path = build_open_path_argv(.Linux, path)?
+    assert linux_path.program == "xdg-open"
+    assert linux_path.args.len() == 1
+    assert linux_path.args[0] == path
+    let win_path = build_open_path_argv(.Windows, path)?
+    assert win_path.program == "rundll32.exe"
+    assert win_path.args.len() == 2
+    assert win_path.args[0] == "url.dll,FileProtocolHandler"
+    assert win_path.args[1] == path
+    let mac_reveal = build_reveal_argv(.MacOs, "/tmp/dir/file.txt")?
+    assert mac_reveal.program == "open"
+    assert mac_reveal.args.len() == 2
+    assert mac_reveal.args[0] == "-R"
+    assert mac_reveal.args[1] == "/tmp/dir/file.txt"
+    let linux_reveal = build_reveal_argv(.Linux, "/tmp/dir/file.txt")?
+    assert linux_reveal.program == "xdg-open"
+    assert linux_reveal.args.len() == 1
+    assert linux_reveal.args[0] == "/tmp/dir"
+    let win_reveal = build_reveal_argv(.Windows, "/tmp/dir/file.txt")?
+    assert win_reveal.program == "explorer"
+    assert win_reveal.args.len() == 2
+    assert win_reveal.args[0] == "/select,"
+    assert win_reveal.args[1] == "/tmp/dir/file.txt"
+    let root_reveal = build_reveal_argv(.Linux, "/rootfile")?
+    assert root_reveal.args.len() == 1
+    assert root_reveal.args[0] == "/"
+    let wasm = try {
+        let _ = build_open_url_argv(.Wasm, url)?
+        false
+    } catch {
+        err => err.kind == .HostUnavailable
+    }
+    assert wasm
+    let control = try {
+        let _ = build_open_path_argv(.MacOs, "/tmp/a\nb")?
+        false
+    } catch {
+        err => err.kind == .ProtocolRejected
+    }
+    assert control
+    let empty = try {
+        let _ = build_open_url_argv(.Linux, "")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert empty
+}
+
+test "OpenerLive rejects blocked input before spawning a process" {
+    let schemes: Vec<str> = ["https", "mailto"]
+    let policy = OpenerPolicy.new(schemes, "/sandbox/**")?
+    provide { std.sys.Process.Test, OpenerLive(policy) } {
+        let js = try {
+            let _ = Opener.open_url("javascript:alert(1)")?
+            false
+        } catch {
+            err => err.kind == .ProtocolRejected
+        }
+        assert js
+        let traversal = try {
+            let _ = Opener.open_path("/sandbox/../etc/passwd")?
+            false
+        } catch {
+            err => err.kind == .ProtocolRejected
+        }
+        assert traversal
+        let outside = try {
+            let _ = Opener.reveal_item_in_dir("/etc/passwd")?
+            false
+        } catch {
+            err => err.kind == .PermissionDenied
+        }
+        assert outside
+    }
+}
+
+test "opener validators allocate zero heap on hot path" {
+    let schemes: Vec<str> = ["https", "mailto"]
+    let policy = OpenerPolicy.new(schemes, "/sandbox/**")?
+    assert opener_test_hot(policy, "https://example.com/a", "javascript:alert(1)")
+    assert OpenerPolicy.allows_path(policy, "/sandbox/file.txt")
+    let narrowed = policy.with_path_scope("/sandbox/public/**")?
+    assert narrowed.allows_path("/sandbox/public/readme.txt")
+    assert !narrowed.allows_path("/sandbox/private/secret.txt")
+}

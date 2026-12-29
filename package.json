@@ -1,0 +1,21 @@
+{
+  "name": "bloody-web-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Monorepo root for bloody-web: TypeScript SDK, CLI packages, generators, and end-to-end tests.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "workspaces": [
+    "sdk",
+    "packages/*",
+    "e2e"
+  ],
+  "scripts": {
+    "typecheck": "npm --prefix sdk run typecheck && npm --prefix e2e run typecheck",
+    "test": "npm --prefix sdk test && node --test packages/cli/tests/cli-wrapper.test.mjs packages/create-bloody-web/tests/create.test.mjs",
+    "build": "npm --prefix sdk run build",
+    "pack-check": "npm pack --dry-run ./packages/cli && npm pack --dry-run ./packages/create-bloody-web"
+  }
+}

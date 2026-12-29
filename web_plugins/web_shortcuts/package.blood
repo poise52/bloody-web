@@ -1,0 +1,10 @@
+// Global shortcut parsing, conflict registry, and headless global shortcut host stub.
+Package {
+    name: "web_shortcuts"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "web_core" }
+    ]
+}

@@ -1,0 +1,2146 @@
+// SQL policy, parameterized query contract, and deterministic in-memory database stub.
+namespace web_sql
+
+pub const MAX_URL_BYTES: u64 = 4096
+pub const MAX_QUERY_BYTES: u64 = 1048576
+pub const MAX_PARAMETERS: u64 = 1024
+pub const MAX_MIGRATION_DESCRIPTION_BYTES: u64 = 256
+
+@derive(Copy, Eq, Show)
+pub enum SqlErrorKind {
+    InvalidUrl
+    PathRejected
+    InvalidQuery
+    MultiStatementRejected
+    ReadOnlyViolation
+    InvalidParameters
+    InvalidMigration
+    MigrationFailed
+    TableNotFound
+    TableExists
+    ColumnNotFound
+    NotOpen
+    AlreadyOpen
+    QueryFailed
+    Unknown
+}
+
+@derive(Eq, Show)
+pub struct SqlError {
+    pub kind: SqlErrorKind
+    pub detail: str
+}
+
+pub enum SqlValue {
+    Null
+    Int(i64)
+    Float(f64)
+    Text(str)
+    Blob(Vec<u8>)
+}
+
+pub struct SqlRow {
+    pub columns: Vec<str>
+    pub values: Vec<SqlValue>
+}
+
+pub fn SqlRow.value(row: SqlRow, index: u64) -> Option<SqlValue> {
+    if index >= row.values.len() {
+        return .None
+    }
+    .Some(row.values[index].clone())
+}
+
+pub fn SqlRow.text(row: SqlRow, index: u64) -> Option<str> {
+    if index >= row.values.len() {
+        return .None
+    }
+    let value = row.values[index].clone()
+    match value {
+        .Text(text) => .Some(text)
+        _ => .None
+    }
+}
+
+pub fn SqlRow.int(row: SqlRow, index: u64) -> Option<i64> {
+    if index >= row.values.len() {
+        return .None
+    }
+    let value = row.values[index].clone()
+    match value {
+        .Int(number) => .Some(number)
+        _ => .None
+    }
+}
+
+pub fn SqlRow.float(row: SqlRow, index: u64) -> Option<f64> {
+    if index >= row.values.len() {
+        return .None
+    }
+    let value = row.values[index].clone()
+    match value {
+        .Float(number) => .Some(number)
+        _ => .None
+    }
+}
+
+pub fn SqlRow.blob(row: SqlRow, index: u64) -> Option<Vec<u8>> {
+    if index >= row.values.len() {
+        return .None
+    }
+    let value = row.values[index].clone()
+    match value {
+        .Blob(bytes) => .Some(bytes)
+        _ => .None
+    }
+}
+
+pub fn SqlRow.is_null(row: SqlRow, index: u64) -> bool {
+    if index >= row.values.len() {
+        return false
+    }
+    let value = row.values[index].clone()
+    match value {
+        .Null => true
+        _ => false
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SqlResult {
+    pub rows_affected: u64
+    pub last_insert_id: i64
+}
+
+pub struct Migration {
+    pub version: u32
+    pub description: str
+    pub sql: str
+}
+
+pub fn Migration.new(version: u32, description: str, sql: str) -> Migration {
+    Migration { version: version, description: description.clone(), sql: sql.clone() }
+}
+
+pub fn Migration.validate(m: Migration) -> () fails { SqlError } {
+    if m.version == 0 {
+        fail SqlError { kind: .InvalidMigration, detail: "migration version must be positive" }
+    }
+    if m.description.len() == 0 || m.description.len() > MAX_MIGRATION_DESCRIPTION_BYTES {
+        fail SqlError { kind: .InvalidMigration, detail: "migration description length is invalid" }
+    }
+    if sql_migration_has_control(m.description) {
+        fail SqlError { kind: .InvalidMigration, detail: "migration description contains control characters" }
+    }
+    if m.sql.len() == 0 || m.sql.len() > MAX_QUERY_BYTES {
+        fail SqlError { kind: .InvalidMigration, detail: "migration SQL length is invalid" }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SqlPolicyOptions {
+    pub strict_single_statement: bool
+    pub read_only: bool
+}
+
+pub fn SqlPolicyOptions.default() -> SqlPolicyOptions {
+    SqlPolicyOptions { strict_single_statement: true, read_only: false }
+}
+
+pub fn SqlPolicyOptions.read_only_mode() -> SqlPolicyOptions {
+    SqlPolicyOptions { strict_single_statement: true, read_only: true }
+}
+
+pub fn SqlPolicyOptions.permissive() -> SqlPolicyOptions {
+    SqlPolicyOptions { strict_single_statement: false, read_only: false }
+}
+
+pub struct SqlPolicy {
+    pub scope: web_core.PathScope
+    pub strict_single_statement: bool
+    pub read_only: bool
+}
+
+pub fn SqlPolicy.new(scope: web_core.PathScope, options: SqlPolicyOptions) -> SqlPolicy {
+    SqlPolicy {
+        scope: scope.clone(),
+        strict_single_statement: options.strict_single_statement,
+        read_only: options.read_only,
+    }
+}
+
+pub fn SqlPolicy.with_read_only(policy: SqlPolicy, read_only: bool) -> SqlPolicy {
+    SqlPolicy {
+        scope: policy.scope.clone(),
+        strict_single_statement: policy.strict_single_statement,
+        read_only: read_only,
+    }
+}
+
+pub fn SqlPolicy.with_strict_single_statement(
+    policy: SqlPolicy,
+    strict_single_statement: bool,
+) -> SqlPolicy {
+    SqlPolicy {
+        scope: policy.scope.clone(),
+        strict_single_statement: strict_single_statement,
+        read_only: policy.read_only,
+    }
+}
+
+pub fn SqlPolicy.resolve_url(policy: SqlPolicy, url: str) -> str fails { SqlError } {
+    let n = url.len()
+    if n <= 7 || n > MAX_URL_BYTES {
+        fail SqlError { kind: .InvalidUrl, detail: "sqlite database URL length is invalid" }
+    }
+    if !url.starts_with("sqlite:") {
+        fail SqlError { kind: .InvalidUrl, detail: "only sqlite database URLs are supported" }
+    }
+    let k: u64 = 0
+    while k < n {
+        let b = url.byte(k)
+        if b == 0 || b < 32 || b == 127 {
+            fail SqlError { kind: .InvalidUrl, detail: "sqlite URL contains control characters" }
+        }
+        k += 1
+    }
+    let start: u64 = if n >= 9 && url.byte(7) == 47 && url.byte(8) == 47 { 9 } else { 7 }
+    if start >= n {
+        fail SqlError { kind: .InvalidUrl, detail: "sqlite URL is missing a database path" }
+    }
+    let j: u64 = start
+    while j < n {
+        let b = url.byte(j)
+        if b == 63 || b == 35 || b == 37 {
+            fail SqlError { kind: .InvalidUrl, detail: "sqlite URL may not carry query or percent-encoded bytes" }
+        }
+        j += 1
+    }
+    let path = url[start..n]
+    if path.len() == 0 || path.byte(0) != 47 {
+        fail SqlError { kind: .InvalidUrl, detail: "sqlite URL path must be absolute" }
+    }
+    if !web_core.PathScope.allows(policy.scope, path) {
+        fail SqlError { kind: .PathRejected, detail: "sqlite database path is outside the allowed scope" }
+    }
+    path.clone()
+}
+
+pub fn SqlPolicy.validate_query(policy: SqlPolicy, sql: str) -> () fails { SqlError } {
+    if sql.len() == 0 || sql.len() > MAX_QUERY_BYTES {
+        fail SqlError { kind: .InvalidQuery, detail: "query length is invalid" }
+    }
+    sql_scan_query(sql, policy.strict_single_statement)?
+    if policy.read_only && sql_has_write_keyword(sql) {
+        fail SqlError { kind: .ReadOnlyViolation, detail: "write statements are rejected in read-only mode" }
+    }
+}
+
+pub fn sql_is_read_only(sql: str) -> bool {
+    !sql_has_write_keyword(sql)
+}
+
+pub fn count_query_parameters(sql: str) -> u64 fails { SqlError } {
+    let n = sql.len()
+    let i: u64 = 0
+    let count: u64 = 0
+    let in_single = false
+    let in_double = false
+    let in_backtick = false
+    let in_bracket = false
+    let in_line = false
+    let in_block = false
+    while i < n {
+        let b = sql.byte(i)
+        if b == 0 {
+            fail SqlError { kind: .InvalidQuery, detail: "query contains a NUL byte" }
+        }
+        if in_line {
+            if b == 10 {
+                in_line = false
+            }
+            i += 1
+            continue
+        }
+        if in_block {
+            if b == 42 && i + 1 < n && sql.byte(i + 1) == 47 {
+                in_block = false
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if in_single {
+            if b == 39 {
+                if i + 1 < n && sql.byte(i + 1) == 39 {
+                    i += 2
+                } else {
+                    in_single = false
+                    i += 1
+                }
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if in_double {
+            if b == 34 {
+                if i + 1 < n && sql.byte(i + 1) == 34 {
+                    i += 2
+                } else {
+                    in_double = false
+                    i += 1
+                }
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if in_backtick {
+            if b == 96 {
+                if i + 1 < n && sql.byte(i + 1) == 96 {
+                    i += 2
+                } else {
+                    in_backtick = false
+                    i += 1
+                }
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if in_bracket {
+            if b == 93 {
+                in_bracket = false
+            }
+            i += 1
+            continue
+        }
+        if b == 45 && i + 1 < n && sql.byte(i + 1) == 45 {
+            in_line = true
+            i += 2
+            continue
+        }
+        if b == 47 && i + 1 < n && sql.byte(i + 1) == 42 {
+            in_block = true
+            i += 2
+            continue
+        }
+        if b == 39 {
+            in_single = true
+            i += 1
+            continue
+        }
+        if b == 34 {
+            in_double = true
+            i += 1
+            continue
+        }
+        if b == 96 {
+            in_backtick = true
+            i += 1
+            continue
+        }
+        if b == 91 {
+            in_bracket = true
+            i += 1
+            continue
+        }
+        if b == 63 {
+            count += 1
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    if in_single || in_double || in_backtick || in_bracket || in_block {
+        fail SqlError { kind: .InvalidQuery, detail: "unterminated query literal or comment" }
+    }
+    count
+}
+
+pub fn validate_parameters(sql: str, parameter_count: u64) -> () fails { SqlError } {
+    if parameter_count > MAX_PARAMETERS {
+        fail SqlError { kind: .InvalidParameters, detail: "too many query parameters" }
+    }
+    let placeholders = count_query_parameters(sql)?
+    if placeholders > MAX_PARAMETERS {
+        fail SqlError { kind: .InvalidParameters, detail: "too many query placeholders" }
+    }
+    if placeholders != parameter_count {
+        fail SqlError { kind: .InvalidParameters, detail: "parameter count does not match query placeholders" }
+    }
+}
+
+pub service SqlDatabase {
+    fn open(url: str) -> () fails { SqlError }
+    fn execute(sql: str, params: Vec<SqlValue>) -> SqlResult fails { SqlError }
+    fn select(sql: str, params: Vec<SqlValue>) -> Vec<SqlRow> fails { SqlError }
+    fn apply_migrations(migrations: Vec<Migration>) -> SqlResult fails { SqlError }
+    fn close() -> () fails { SqlError }
+}
+
+@derive(Copy, Eq, Show)
+priv enum StubTokKind {
+    Ident
+    Number
+    Text
+    Param
+    Punct
+}
+
+@derive(Copy)
+priv struct StubTok {
+    priv kind: StubTokKind
+    priv start: u64
+    priv end: u64
+}
+
+priv struct StubTable {
+    priv name: str
+    priv columns: Vec<str>
+    priv rows: Vec<Vec<SqlValue>>
+}
+
+priv struct StubState {
+    priv opened: bool
+    priv path: str
+    priv tables: Vec<StubTable>
+    priv applied: Vec<u32>
+    priv last_insert_id: i64
+}
+
+priv struct StubAssign {
+    priv column: u64
+    priv value: SqlValue
+}
+
+priv struct StubWhere {
+    priv present: bool
+    priv column: u64
+    priv value: SqlValue
+    priv next_pos: u64
+    priv next_param: u64
+}
+
+pub layer SqlDatabaseStub(move policy: SqlPolicy): SqlDatabase {
+    let state: std.sync.Shared<std.sync.Mutex<StubState>> =
+        std.sync.Shared.new_mutex<StubState>(StubState {
+            opened: false,
+            path: "",
+            tables: Vec.new<StubTable>(),
+            applied: Vec.new<u32>(),
+            last_insert_id: 0,
+        })
+
+    fn open(url: str) -> () fails { SqlError } {
+        sql_stub_open(state, policy, url)?
+    }
+
+    fn execute(sql: str, params: Vec<SqlValue>) -> SqlResult fails { SqlError } {
+        sql_stub_execute(state, policy, sql, params)?
+    }
+
+    fn select(sql: str, params: Vec<SqlValue>) -> Vec<SqlRow> fails { SqlError } {
+        sql_stub_select(state, policy, sql, params)?
+    }
+
+    fn apply_migrations(migrations: Vec<Migration>) -> SqlResult fails { SqlError } {
+        sql_stub_migrations(state, policy, migrations)?
+    }
+
+    fn close() -> () fails { SqlError } {
+        sql_stub_close(state)?
+    }
+}
+
+priv fn sql_is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn sql_is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn sql_is_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn sql_is_ident_start(b: u8) -> bool {
+    sql_is_alpha(b) || b == 95
+}
+
+priv fn sql_is_ident_char(b: u8) -> bool {
+    sql_is_alpha(b) || sql_is_digit(b) || b == 95 || b == 36
+}
+
+priv fn sql_migration_has_control(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 0 || b < 32 || b == 127 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn sql_scan_query(sql: str, strict: bool) -> () fails { SqlError } {
+    let n = sql.len()
+    let i: u64 = 0
+    let in_single = false
+    let in_double = false
+    let in_backtick = false
+    let in_bracket = false
+    let in_line = false
+    let in_block = false
+    let terminated = false
+    while i < n {
+        let b = sql.byte(i)
+        if b == 0 {
+            fail SqlError { kind: .InvalidQuery, detail: "query contains a NUL byte" }
+        }
+        if in_line {
+            if b == 10 {
+                in_line = false
+            }
+            i += 1
+            continue
+        }
+        if in_block {
+            if b == 42 && i + 1 < n && sql.byte(i + 1) == 47 {
+                in_block = false
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if in_single {
+            if b == 39 {
+                if i + 1 < n && sql.byte(i + 1) == 39 {
+                    i += 2
+                } else {
+                    in_single = false
+                    i += 1
+                }
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if in_double {
+            if b == 34 {
+                if i + 1 < n && sql.byte(i + 1) == 34 {
+                    i += 2
+                } else {
+                    in_double = false
+                    i += 1
+                }
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if in_backtick {
+            if b == 96 {
+                if i + 1 < n && sql.byte(i + 1) == 96 {
+                    i += 2
+                } else {
+                    in_backtick = false
+                    i += 1
+                }
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if in_bracket {
+            if b == 93 {
+                in_bracket = false
+            }
+            i += 1
+            continue
+        }
+        if b == 45 && i + 1 < n && sql.byte(i + 1) == 45 {
+            in_line = true
+            i += 2
+            continue
+        }
+        if b == 47 && i + 1 < n && sql.byte(i + 1) == 42 {
+            in_block = true
+            i += 2
+            continue
+        }
+        if terminated {
+            if sql_is_space(b) {
+                i += 1
+                continue
+            }
+            fail SqlError { kind: .MultiStatementRejected, detail: "multiple SQL statements are not allowed" }
+        }
+        if b == 39 {
+            in_single = true
+            i += 1
+            continue
+        }
+        if b == 34 {
+            in_double = true
+            i += 1
+            continue
+        }
+        if b == 96 {
+            in_backtick = true
+            i += 1
+            continue
+        }
+        if b == 91 {
+            in_bracket = true
+            i += 1
+            continue
+        }
+        if b == 59 && strict {
+            terminated = true
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    if in_single || in_double || in_backtick || in_bracket {
+        fail SqlError { kind: .InvalidQuery, detail: "unterminated quoted literal" }
+    }
+    if in_block {
+        fail SqlError { kind: .InvalidQuery, detail: "unterminated block comment" }
+    }
+}
+
+priv fn sql_write_token(tok: str) -> bool {
+    std.text.eq_ignore_ascii_case(tok, "INSERT")
+        || std.text.eq_ignore_ascii_case(tok, "UPSERT")
+        || std.text.eq_ignore_ascii_case(tok, "UPDATE")
+        || std.text.eq_ignore_ascii_case(tok, "DELETE")
+        || std.text.eq_ignore_ascii_case(tok, "REPLACE")
+        || std.text.eq_ignore_ascii_case(tok, "CREATE")
+        || std.text.eq_ignore_ascii_case(tok, "DROP")
+        || std.text.eq_ignore_ascii_case(tok, "ALTER")
+        || std.text.eq_ignore_ascii_case(tok, "ATTACH")
+        || std.text.eq_ignore_ascii_case(tok, "DETACH")
+        || std.text.eq_ignore_ascii_case(tok, "VACUUM")
+        || std.text.eq_ignore_ascii_case(tok, "REINDEX")
+        || std.text.eq_ignore_ascii_case(tok, "TRUNCATE")
+        || std.text.eq_ignore_ascii_case(tok, "MERGE")
+        || std.text.eq_ignore_ascii_case(tok, "PRAGMA")
+        || std.text.eq_ignore_ascii_case(tok, "GRANT")
+        || std.text.eq_ignore_ascii_case(tok, "REVOKE")
+}
+
+priv fn sql_has_write_keyword(sql: str) -> bool {
+    let n = sql.len()
+    let i: u64 = 0
+    let in_single = false
+    let in_double = false
+    let in_backtick = false
+    let in_bracket = false
+    let in_line = false
+    let in_block = false
+    while i < n {
+        let b = sql.byte(i)
+        if in_line {
+            if b == 10 {
+                in_line = false
+            }
+            i += 1
+            continue
+        }
+        if in_block {
+            if b == 42 && i + 1 < n && sql.byte(i + 1) == 47 {
+                in_block = false
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if in_single {
+            if b == 39 {
+                if i + 1 < n && sql.byte(i + 1) == 39 {
+                    i += 2
+                } else {
+                    in_single = false
+                    i += 1
+                }
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if in_double {
+            if b == 34 {
+                if i + 1 < n && sql.byte(i + 1) == 34 {
+                    i += 2
+                } else {
+                    in_double = false
+                    i += 1
+                }
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if in_backtick {
+            if b == 96 {
+                if i + 1 < n && sql.byte(i + 1) == 96 {
+                    i += 2
+                } else {
+                    in_backtick = false
+                    i += 1
+                }
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if in_bracket {
+            if b == 93 {
+                in_bracket = false
+            }
+            i += 1
+            continue
+        }
+        if b == 45 && i + 1 < n && sql.byte(i + 1) == 45 {
+            in_line = true
+            i += 2
+            continue
+        }
+        if b == 47 && i + 1 < n && sql.byte(i + 1) == 42 {
+            in_block = true
+            i += 2
+            continue
+        }
+        if b == 39 {
+            in_single = true
+            i += 1
+            continue
+        }
+        if b == 34 {
+            in_double = true
+            i += 1
+            continue
+        }
+        if b == 96 {
+            in_backtick = true
+            i += 1
+            continue
+        }
+        if b == 91 {
+            in_bracket = true
+            i += 1
+            continue
+        }
+        if sql_is_ident_start(b) {
+            let start = i
+            i += 1
+            while i < n && sql_is_ident_char(sql.byte(i)) {
+                i += 1
+            }
+            let token = sql[start..i]
+            if sql_write_token(token) {
+                return true
+            }
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn sql_value_rank(v: SqlValue) -> u8 {
+    match v {
+        .Null => 0
+        .Int(_) => 1
+        .Float(_) => 1
+        .Text(_) => 2
+        .Blob(_) => 3
+    }
+}
+
+priv fn sql_blob_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn sql_blob_order(a: Vec<u8>, b: Vec<u8>) -> Ordering {
+    let i: u64 = 0
+    while i < a.len() && i < b.len() {
+        if a[i] < b[i] {
+            return .Less
+        }
+        if a[i] > b[i] {
+            return .Greater
+        }
+        i += 1
+    }
+    if a.len() < b.len() {
+        return .Less
+    }
+    if a.len() > b.len() {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn sql_value_eq(a: SqlValue, b: SqlValue) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true
+        (.Int(x), .Int(y)) => x == y
+        (.Float(x), .Float(y)) => x == y
+        (.Int(x), .Float(y)) => x.to_f64() == y
+        (.Float(x), .Int(y)) => x == y.to_f64()
+        (.Text(x), .Text(y)) => x == y
+        (.Blob(x), .Blob(y)) => sql_blob_eq(x, y)
+        _ => false
+    }
+}
+
+priv fn sql_value_order(a: SqlValue, b: SqlValue) -> Ordering {
+    let ra = sql_value_rank(a)
+    let rb = sql_value_rank(b)
+    if ra < rb {
+        return .Less
+    }
+    if ra > rb {
+        return .Greater
+    }
+    match (a, b) {
+        (.Null, .Null) => .Equal
+        (.Int(x), .Int(y)) => {
+            if x < y {
+                .Less
+            } else if x > y {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        (.Float(x), .Float(y)) => {
+            if x < y {
+                .Less
+            } else if x > y {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        (.Int(x), .Float(y)) => {
+            let a_float = x.to_f64()
+            if a_float < y {
+                .Less
+            } else if a_float > y {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        (.Float(x), .Int(y)) => {
+            let b_float = y.to_f64()
+            if x < b_float {
+                .Less
+            } else if x > b_float {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        (.Text(x), .Text(y)) => std.text.cmp(x, y)
+        (.Blob(x), .Blob(y)) => sql_blob_order(x, y)
+        _ => .Equal
+    }
+}
+
+priv fn sql_clone_migration(m: Migration) -> Migration {
+    Migration {
+        version: m.version,
+        description: m.description.clone(),
+        sql: m.sql.clone(),
+    }
+}
+
+priv fn sql_sort_migrations(mut list: Vec<Migration>) -> () {
+    let i: u64 = 0
+    while i < list.len() {
+        let j = i + 1
+        while j < list.len() {
+            if list[j].version < list[i].version {
+                list.swap(i, j)
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+priv fn sql_prepare_migrations(migrations: Vec<Migration>) -> Vec<Migration> fails { SqlError } {
+    let ordered = Vec.new<Migration>()
+    for m in migrations {
+        Migration.validate(m)?
+        ordered.push(sql_clone_migration(m))
+    }
+    sql_sort_migrations(mut ordered)
+    let i: u64 = 0
+    while i + 1 < ordered.len() {
+        if ordered[i].version == ordered[i + 1].version {
+            fail SqlError { kind: .InvalidMigration, detail: "duplicate migration version" }
+        }
+        i += 1
+    }
+    ordered
+}
+
+priv fn sql_stub_open(
+    shared: std.sync.Shared<std.sync.Mutex<StubState>>,
+    policy: SqlPolicy,
+    url: str,
+) -> () fails { SqlError } {
+    let path = SqlPolicy.resolve_url(policy, url)?
+    let got: Result<(), SqlError> = Result<(), SqlError>.Ok(())
+    std.sync.Shared.with_mutex<StubState, ()>(shared, |mut state: StubState| {
+        got = try {
+            Result<(), SqlError>.Ok(sql_stub_open_state(mut state, path)?)
+        } catch {
+            e => Result<(), SqlError>.Err(e)
+        }
+    })
+    match got {
+        .Ok(_) => ()
+        .Err(err) => fail err
+    }
+}
+
+priv fn sql_stub_close(shared: std.sync.Shared<std.sync.Mutex<StubState>>) -> () fails { SqlError } {
+    let got: Result<(), SqlError> = Result<(), SqlError>.Ok(())
+    std.sync.Shared.with_mutex<StubState, ()>(shared, |mut state: StubState| {
+        got = try {
+            Result<(), SqlError>.Ok(sql_stub_close_state(mut state)?)
+        } catch {
+            e => Result<(), SqlError>.Err(e)
+        }
+    })
+    match got {
+        .Ok(_) => ()
+        .Err(err) => fail err
+    }
+}
+
+priv fn sql_stub_execute(
+    shared: std.sync.Shared<std.sync.Mutex<StubState>>,
+    policy: SqlPolicy,
+    sql: str,
+    params: Vec<SqlValue>,
+) -> SqlResult fails { SqlError } {
+    SqlPolicy.validate_query(policy, sql)?
+    validate_parameters(sql, params.len())?
+    let got: Result<SqlResult, SqlError> =
+        Result<SqlResult, SqlError>.Ok(SqlResult { rows_affected: 0, last_insert_id: 0 })
+    std.sync.Shared.with_mutex<StubState, ()>(shared, |mut state: StubState| {
+        got = try {
+            Result<SqlResult, SqlError>.Ok(sql_stub_execute_state(mut state, sql, params)?)
+        } catch {
+            e => Result<SqlResult, SqlError>.Err(e)
+        }
+    })
+    match got {
+        .Ok(result) => result
+        .Err(err) => fail err
+    }
+}
+
+priv fn sql_stub_select(
+    shared: std.sync.Shared<std.sync.Mutex<StubState>>,
+    policy: SqlPolicy,
+    sql: str,
+    params: Vec<SqlValue>,
+) -> Vec<SqlRow> fails { SqlError } {
+    SqlPolicy.validate_query(policy, sql)?
+    validate_parameters(sql, params.len())?
+    let got: Result<Vec<SqlRow>, SqlError> = Result<Vec<SqlRow>, SqlError>.Ok(Vec.new<SqlRow>())
+    std.sync.Shared.with_mutex<StubState, ()>(shared, |mut state: StubState| {
+        got = try {
+            Result<Vec<SqlRow>, SqlError>.Ok(sql_stub_select_state(state, sql, params)?)
+        } catch {
+            e => Result<Vec<SqlRow>, SqlError>.Err(e)
+        }
+    })
+    match got {
+        .Ok(rows) => rows
+        .Err(err) => fail err
+    }
+}
+
+priv fn sql_stub_migrations(
+    shared: std.sync.Shared<std.sync.Mutex<StubState>>,
+    policy: SqlPolicy,
+    migrations: Vec<Migration>,
+) -> SqlResult fails { SqlError } {
+    let ordered = sql_prepare_migrations(migrations)?
+    let got: Result<SqlResult, SqlError> =
+        Result<SqlResult, SqlError>.Ok(SqlResult { rows_affected: 0, last_insert_id: 0 })
+    std.sync.Shared.with_mutex<StubState, ()>(shared, |mut state: StubState| {
+        got = try {
+            Result<SqlResult, SqlError>.Ok(sql_stub_apply_state(mut state, ordered, policy.read_only)?)
+        } catch {
+            e => Result<SqlResult, SqlError>.Err(e)
+        }
+    })
+    match got {
+        .Ok(result) => result
+        .Err(err) => fail err
+    }
+}
+
+priv fn sql_stub_open_state(mut state: StubState, path: str) -> () fails { SqlError } {
+    if state.opened {
+        fail SqlError { kind: .AlreadyOpen, detail: "database connection is already open" }
+    }
+    state.opened = true
+    state.path = path.clone()
+    state.tables.clear()
+    state.applied.clear()
+    state.last_insert_id = 0
+}
+
+priv fn sql_stub_close_state(mut state: StubState) -> () fails { SqlError } {
+    if !state.opened {
+        fail SqlError { kind: .NotOpen, detail: "database connection is not open" }
+    }
+    state.opened = false
+    state.path = ""
+    state.tables.clear()
+    state.applied.clear()
+    state.last_insert_id = 0
+}
+
+priv fn sql_stub_apply_state(
+    mut state: StubState,
+    migrations: Vec<Migration>,
+    read_only: bool,
+) -> SqlResult fails { SqlError } {
+    if !state.opened {
+        fail SqlError { kind: .NotOpen, detail: "database connection is not open" }
+    }
+    let applied_count: u64 = 0
+    let highest: i64 = 0
+    for m in migrations {
+        if sql_stub_version_applied(state.applied, m.version) {
+            continue
+        }
+        if read_only {
+            fail SqlError { kind: .ReadOnlyViolation, detail: "migrations are rejected in read-only mode" }
+        }
+        let statements = sql_stub_split_script(m.sql)?
+        if statements.len() == 0 {
+            fail SqlError { kind: .InvalidMigration, detail: "migration SQL has no statements" }
+        }
+        for statement in statements {
+            sql_scan_query(statement, true)?
+            let empty_params = Vec.new<SqlValue>()
+            let _ = try {
+                sql_stub_execute_state(mut state, statement, empty_params)?
+            } catch {
+                err => fail SqlError { kind: .MigrationFailed, detail: err.detail.clone() }
+            }
+        }
+        state.applied.push(m.version)
+        applied_count += 1
+        highest = m.version.to_i64()
+    }
+    SqlResult { rows_affected: applied_count, last_insert_id: highest }
+}
+
+priv fn sql_stub_version_applied(applied: Vec<u32>, version: u32) -> bool {
+    let i: u64 = 0
+    while i < applied.len() {
+        if applied[i] == version {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn sql_stub_split_script(sql: str) -> Vec<str> fails { SqlError } {
+    let out = Vec.new<str>()
+    let cur = std.bytes.Bytes.new()
+    let n = sql.len()
+    let i: u64 = 0
+    let in_single = false
+    let in_double = false
+    let in_backtick = false
+    let in_bracket = false
+    let in_line = false
+    let in_block = false
+    while i < n {
+        let b = sql.byte(i)
+        if b == 0 {
+            fail SqlError { kind: .InvalidMigration, detail: "migration SQL contains a NUL byte" }
+        }
+        if in_line {
+            cur.push_byte(b)
+            if b == 10 {
+                in_line = false
+            }
+            i += 1
+            continue
+        }
+        if in_block {
+            cur.push_byte(b)
+            if b == 42 && i + 1 < n && sql.byte(i + 1) == 47 {
+                cur.push_byte(47)
+                in_block = false
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if in_single {
+            cur.push_byte(b)
+            if b == 39 {
+                if i + 1 < n && sql.byte(i + 1) == 39 {
+                    cur.push_byte(39)
+                    i += 2
+                } else {
+                    in_single = false
+                    i += 1
+                }
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if in_double {
+            cur.push_byte(b)
+            if b == 34 {
+                if i + 1 < n && sql.byte(i + 1) == 34 {
+                    cur.push_byte(34)
+                    i += 2
+                } else {
+                    in_double = false
+                    i += 1
+                }
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if in_backtick {
+            cur.push_byte(b)
+            if b == 96 {
+                if i + 1 < n && sql.byte(i + 1) == 96 {
+                    cur.push_byte(96)
+                    i += 2
+                } else {
+                    in_backtick = false
+                    i += 1
+                }
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if in_bracket {
+            cur.push_byte(b)
+            if b == 93 {
+                in_bracket = false
+            }
+            i += 1
+            continue
+        }
+        if b == 45 && i + 1 < n && sql.byte(i + 1) == 45 {
+            in_line = true
+            cur.push_byte(b)
+            i += 1
+            continue
+        }
+        if b == 47 && i + 1 < n && sql.byte(i + 1) == 42 {
+            in_block = true
+            cur.push_byte(b)
+            i += 1
+            continue
+        }
+        if b == 39 {
+            in_single = true
+            cur.push_byte(b)
+            i += 1
+            continue
+        }
+        if b == 34 {
+            in_double = true
+            cur.push_byte(b)
+            i += 1
+            continue
+        }
+        if b == 96 {
+            in_backtick = true
+            cur.push_byte(b)
+            i += 1
+            continue
+        }
+        if b == 91 {
+            in_bracket = true
+            cur.push_byte(b)
+            i += 1
+            continue
+        }
+        if b == 59 {
+            let finished = std.bytes.Bytes.into_str_lossy(move cur)
+            let trimmed = std.text.trim(finished)
+            if trimmed.len() > 0 {
+                out.push(trimmed)
+            }
+            cur = std.bytes.Bytes.new()
+            i += 1
+            continue
+        }
+        cur.push_byte(b)
+        i += 1
+    }
+    if in_single || in_double || in_backtick || in_bracket || in_block {
+        fail SqlError { kind: .InvalidMigration, detail: "unterminated migration literal or comment" }
+    }
+    let tail = std.bytes.Bytes.into_str_lossy(move cur)
+    let trimmed_tail = std.text.trim(tail)
+    if trimmed_tail.len() > 0 {
+        out.push(trimmed_tail)
+    }
+    out
+}
+
+priv fn sql_stub_tokenize(sql: str) -> Vec<StubTok> fails { SqlError } {
+    let toks = Vec.new<StubTok>()
+    let n = sql.len()
+    let i: u64 = 0
+    while i < n {
+        let b = sql.byte(i)
+        if b == 0 {
+            fail SqlError { kind: .InvalidQuery, detail: "SQL contains a NUL byte" }
+        }
+        if sql_is_space(b) || b == 59 {
+            i += 1
+            continue
+        }
+        if b == 45 && i + 1 < n && sql.byte(i + 1) == 45 {
+            i += 2
+            while i < n && sql.byte(i) != 10 {
+                i += 1
+            }
+            continue
+        }
+        if b == 47 && i + 1 < n && sql.byte(i + 1) == 42 {
+            i += 2
+            let closed = false
+            while i + 1 < n {
+                if sql.byte(i) == 42 && sql.byte(i + 1) == 47 {
+                    i += 2
+                    closed = true
+                    break
+                }
+                i += 1
+            }
+            if !closed {
+                fail SqlError { kind: .InvalidQuery, detail: "unterminated block comment" }
+            }
+            continue
+        }
+        if b == 39 {
+            i += 1
+            let start = i
+            let closed = false
+            while i < n {
+                if sql.byte(i) == 39 {
+                    if i + 1 < n && sql.byte(i + 1) == 39 {
+                        i += 2
+                        continue
+                    }
+                    toks.push(StubTok { kind: .Text, start: start, end: i })
+                    i += 1
+                    closed = true
+                    break
+                }
+                i += 1
+            }
+            if !closed {
+                fail SqlError { kind: .InvalidQuery, detail: "unterminated string literal" }
+            }
+            continue
+        }
+        if b == 34 || b == 96 {
+            let quote = b
+            i += 1
+            let start = i
+            let closed = false
+            while i < n {
+                if sql.byte(i) == quote {
+                    toks.push(StubTok { kind: .Ident, start: start, end: i })
+                    i += 1
+                    closed = true
+                    break
+                }
+                i += 1
+            }
+            if !closed {
+                fail SqlError { kind: .InvalidQuery, detail: "unterminated quoted identifier" }
+            }
+            continue
+        }
+        if b == 91 {
+            i += 1
+            let start = i
+            let closed = false
+            while i < n {
+                if sql.byte(i) == 93 {
+                    toks.push(StubTok { kind: .Ident, start: start, end: i })
+                    i += 1
+                    closed = true
+                    break
+                }
+                i += 1
+            }
+            if !closed {
+                fail SqlError { kind: .InvalidQuery, detail: "unterminated bracket identifier" }
+            }
+            continue
+        }
+        if b == 63 {
+            toks.push(StubTok { kind: .Param, start: i, end: i + 1 })
+            i += 1
+            continue
+        }
+        if sql_is_digit(b) {
+            let start = i
+            i += 1
+            while i < n && sql_is_digit(sql.byte(i)) {
+                i += 1
+            }
+            if i + 1 < n && sql.byte(i) == 46 && sql_is_digit(sql.byte(i + 1)) {
+                i += 1
+                while i < n && sql_is_digit(sql.byte(i)) {
+                    i += 1
+                }
+            }
+            toks.push(StubTok { kind: .Number, start: start, end: i })
+            continue
+        }
+        if sql_is_ident_start(b) {
+            let start = i
+            i += 1
+            while i < n && sql_is_ident_char(sql.byte(i)) {
+                i += 1
+            }
+            toks.push(StubTok { kind: .Ident, start: start, end: i })
+            continue
+        }
+        toks.push(StubTok { kind: .Punct, start: i, end: i + 1 })
+        i += 1
+    }
+    toks
+}
+
+priv fn sql_stub_kw(sql: str, toks: Vec<StubTok>, pos: u64, keyword: str) -> bool {
+    if pos >= toks.len() {
+        return false
+    }
+    let tok = toks[pos]
+    if tok.kind != .Ident {
+        return false
+    }
+    std.text.eq_ignore_ascii_case(sql[tok.start..tok.end], keyword)
+}
+
+priv fn sql_stub_punct(sql: str, toks: Vec<StubTok>, pos: u64, ch: u8) -> bool {
+    if pos >= toks.len() {
+        return false
+    }
+    let tok = toks[pos]
+    tok.kind == .Punct && tok.end == tok.start + 1 && sql.byte(tok.start) == ch
+}
+
+priv fn sql_stub_expect_kw(
+    sql: str,
+    toks: Vec<StubTok>,
+    pos: u64,
+    keyword: str,
+) -> u64 fails { SqlError } {
+    if !sql_stub_kw(sql, toks, pos, keyword) {
+        fail SqlError { kind: .InvalidQuery, detail: "unexpected SQL keyword" }
+    }
+    pos + 1
+}
+
+priv fn sql_stub_expect_punct(
+    sql: str,
+    toks: Vec<StubTok>,
+    pos: u64,
+    ch: u8,
+) -> u64 fails { SqlError } {
+    if !sql_stub_punct(sql, toks, pos, ch) {
+        fail SqlError { kind: .InvalidQuery, detail: "unexpected SQL punctuation" }
+    }
+    pos + 1
+}
+
+priv fn sql_stub_ident_name(
+    sql: str,
+    toks: Vec<StubTok>,
+    pos: u64,
+) -> (str, u64) fails { SqlError } {
+    if pos >= toks.len() {
+        fail SqlError { kind: .InvalidQuery, detail: "missing SQL identifier" }
+    }
+    let tok = toks[pos]
+    if tok.kind != .Ident {
+        fail SqlError { kind: .InvalidQuery, detail: "expected SQL identifier" }
+    }
+    (sql[tok.start..tok.end].clone(), pos + 1)
+}
+
+priv fn sql_stub_decode_text(sql: str, tok: StubTok) -> str {
+    let escaped = false
+    let scan: u64 = tok.start
+    while scan + 1 < tok.end {
+        if sql.byte(scan) == 39 && sql.byte(scan + 1) == 39 {
+            escaped = true
+            break
+        }
+        scan += 1
+    }
+    if !escaped {
+        return sql[tok.start..tok.end].clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(tok.end - tok.start)
+    let i: u64 = tok.start
+    while i < tok.end {
+        let b = sql.byte(i)
+        if b == 39 && i + 1 < tok.end && sql.byte(i + 1) == 39 {
+            out.push_byte(39)
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn sql_stub_text_has_byte(text: str, needle: u8) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == needle {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn sql_stub_parse_value(
+    sql: str,
+    toks: Vec<StubTok>,
+    pos: u64,
+    params: Vec<SqlValue>,
+    param_idx: u64,
+) -> (SqlValue, u64, u64) fails { SqlError } {
+    if pos >= toks.len() {
+        fail SqlError { kind: .InvalidQuery, detail: "missing SQL value" }
+    }
+    let tok = toks[pos]
+    if tok.kind == .Param {
+        if param_idx >= params.len() {
+            fail SqlError { kind: .InvalidParameters, detail: "not enough query parameters" }
+        }
+        return (params[param_idx].clone(), pos + 1, param_idx + 1)
+    }
+    if tok.kind == .Number {
+        let text = sql[tok.start..tok.end]
+        if sql_stub_text_has_byte(text, 46) {
+            let number = try {
+                std.num.parse_f64(text)?
+            } catch {
+                std.Malformed { .. } => fail SqlError { kind: .InvalidQuery, detail: "invalid float literal" }
+            }
+            return (.Float(number), pos + 1, param_idx)
+        }
+        let number = try {
+            std.text.parse_i64(text)?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail SqlError { kind: .InvalidQuery, detail: "invalid integer literal" }
+        }
+        return (.Int(number), pos + 1, param_idx)
+    }
+    if tok.kind == .Text {
+        return (.Text(sql_stub_decode_text(sql, tok)), pos + 1, param_idx)
+    }
+    if tok.kind == .Ident {
+        let text = sql[tok.start..tok.end]
+        if std.text.eq_ignore_ascii_case(text, "NULL") {
+            return (.Null, pos + 1, param_idx)
+        }
+        if std.text.eq_ignore_ascii_case(text, "TRUE") {
+            return (.Int(1), pos + 1, param_idx)
+        }
+        if std.text.eq_ignore_ascii_case(text, "FALSE") {
+            return (.Int(0), pos + 1, param_idx)
+        }
+    }
+    fail SqlError { kind: .InvalidQuery, detail: "expected a SQL literal or parameter" }
+}
+
+priv fn sql_stub_find_table(state: StubState, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < state.tables.len() {
+        if std.text.eq_ignore_ascii_case(state.tables[i].name, name) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn sql_stub_find_column(columns: Vec<str>, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < columns.len() {
+        if std.text.eq_ignore_ascii_case(columns[i], name) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn sql_stub_columns_of(state: StubState, table_idx: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cols = state.tables[table_idx].columns
+    let i: u64 = 0
+    while i < cols.len() {
+        out.push(cols[i].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn sql_u64_index_of(items: Vec<u64>, value: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == value {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn sql_stub_contains_u64(items: Vec<u64>, value: u64) -> bool {
+    sql_u64_index_of(items, value) is .Some(_)
+}
+
+priv fn sql_stub_constraint_kw(text: str) -> bool {
+    std.text.eq_ignore_ascii_case(text, "PRIMARY")
+        || std.text.eq_ignore_ascii_case(text, "UNIQUE")
+        || std.text.eq_ignore_ascii_case(text, "FOREIGN")
+        || std.text.eq_ignore_ascii_case(text, "CHECK")
+        || std.text.eq_ignore_ascii_case(text, "CONSTRAINT")
+}
+
+priv fn sql_stub_parse_where(
+    sql: str,
+    toks: Vec<StubTok>,
+    pos: u64,
+    columns: Vec<str>,
+    params: Vec<SqlValue>,
+    param_idx: u64,
+) -> StubWhere fails { SqlError } {
+    if !sql_stub_kw(sql, toks, pos, "WHERE") {
+        return StubWhere {
+            present: false,
+            column: 0,
+            value: .Null,
+            next_pos: pos,
+            next_param: param_idx,
+        }
+    }
+    let at = pos + 1
+    let (name, after_name) = sql_stub_ident_name(sql, toks, at)?
+    at = after_name
+    let col = match sql_stub_find_column(columns, name) {
+        .Some(index) => index
+        .None => fail SqlError { kind: .ColumnNotFound, detail: "WHERE column does not exist" }
+    }
+    at = sql_stub_expect_punct(sql, toks, at, 61)?
+    let parsed = sql_stub_parse_value(sql, toks, at, params, param_idx)?
+    StubWhere {
+        present: true,
+        column: col,
+        value: parsed.0,
+        next_pos: parsed.1,
+        next_param: parsed.2,
+    }
+}
+
+priv fn sql_stub_ordered_row(
+    columns: Vec<str>,
+    target_indices: Vec<u64>,
+    values: Vec<SqlValue>,
+    has_targets: bool,
+) -> Vec<SqlValue> {
+    let row = Vec.new<SqlValue>()
+    if !has_targets {
+        let i: u64 = 0
+        while i < values.len() {
+            row.push(values[i].clone())
+            i += 1
+        }
+        return row
+    }
+    let ci: u64 = 0
+    while ci < columns.len() {
+        match sql_u64_index_of(target_indices, ci) {
+            .Some(vi) => row.push(values[vi].clone())
+            .None => row.push(.Null)
+        }
+        ci += 1
+    }
+    row
+}
+
+priv fn sql_stub_execute_state(
+    mut state: StubState,
+    sql: str,
+    params: Vec<SqlValue>,
+) -> SqlResult fails { SqlError } {
+    if !state.opened {
+        fail SqlError { kind: .NotOpen, detail: "database connection is not open" }
+    }
+    let toks = sql_stub_tokenize(sql)?
+    if toks.len() == 0 {
+        fail SqlError { kind: .InvalidQuery, detail: "empty SQL statement" }
+    }
+    if sql_stub_kw(sql, toks, 0, "CREATE") {
+        return sql_stub_exec_create(mut state, sql, toks)?
+    }
+    if sql_stub_kw(sql, toks, 0, "DROP") {
+        return sql_stub_exec_drop(mut state, sql, toks)?
+    }
+    if sql_stub_kw(sql, toks, 0, "INSERT") {
+        return sql_stub_exec_insert(mut state, sql, toks, params)?
+    }
+    if sql_stub_kw(sql, toks, 0, "UPDATE") {
+        return sql_stub_exec_update(mut state, sql, toks, params)?
+    }
+    if sql_stub_kw(sql, toks, 0, "DELETE") {
+        return sql_stub_exec_delete(mut state, sql, toks, params)?
+    }
+    fail SqlError { kind: .InvalidQuery, detail: "execute supports DDL and DML statements" }
+}
+
+priv fn sql_stub_exec_create(
+    mut state: StubState,
+    sql: str,
+    toks: Vec<StubTok>,
+) -> SqlResult fails { SqlError } {
+    let pos: u64 = 1
+    pos = sql_stub_expect_kw(sql, toks, pos, "TABLE")?
+    let if_not_exists = false
+    if sql_stub_kw(sql, toks, pos, "IF") {
+        pos += 1
+        pos = sql_stub_expect_kw(sql, toks, pos, "NOT")?
+        pos = sql_stub_expect_kw(sql, toks, pos, "EXISTS")?
+        if_not_exists = true
+    }
+    let (name, after_name) = sql_stub_ident_name(sql, toks, pos)?
+    pos = after_name
+    pos = sql_stub_expect_punct(sql, toks, pos, 40)?
+    let cols = Vec.new<str>()
+    let depth: u64 = 1
+    let at_start = true
+    let closed = false
+    while pos < toks.len() {
+        let tok = toks[pos]
+        if tok.kind == .Punct && tok.end == tok.start + 1 {
+            let ch = sql.byte(tok.start)
+            if ch == 40 {
+                depth += 1
+                at_start = false
+                pos += 1
+                continue
+            }
+            if ch == 41 {
+                depth -= 1
+                pos += 1
+                if depth == 0 {
+                    closed = true
+                    break
+                }
+                continue
+            }
+            if ch == 44 && depth == 1 {
+                at_start = true
+                pos += 1
+                continue
+            }
+        }
+        if depth == 1 && at_start {
+            if tok.kind == .Ident {
+                let text = sql[tok.start..tok.end]
+                if !sql_stub_constraint_kw(text) {
+                    if sql_stub_find_column(cols, text) is .Some(_) {
+                        fail SqlError { kind: .InvalidQuery, detail: "duplicate table column" }
+                    }
+                    cols.push(text.clone())
+                }
+            }
+            at_start = false
+        }
+        pos += 1
+    }
+    if !closed || cols.len() == 0 {
+        fail SqlError { kind: .InvalidQuery, detail: "malformed table definition" }
+    }
+    if pos != toks.len() {
+        fail SqlError { kind: .InvalidQuery, detail: "unexpected tokens after table definition" }
+    }
+    match sql_stub_find_table(state, name) {
+        .Some(_) => {
+            if if_not_exists {
+                return SqlResult { rows_affected: 0, last_insert_id: state.last_insert_id }
+            }
+            fail SqlError { kind: .TableExists, detail: "table already exists" }
+        }
+        .None => ()
+    }
+    state.tables.push(StubTable {
+        name: name,
+        columns: cols,
+        rows: Vec.new<Vec<SqlValue>>(),
+    })
+    SqlResult { rows_affected: 1, last_insert_id: state.last_insert_id }
+}
+
+priv fn sql_stub_exec_drop(
+    mut state: StubState,
+    sql: str,
+    toks: Vec<StubTok>,
+) -> SqlResult fails { SqlError } {
+    let pos: u64 = 1
+    pos = sql_stub_expect_kw(sql, toks, pos, "TABLE")?
+    let if_exists = false
+    if sql_stub_kw(sql, toks, pos, "IF") {
+        pos += 1
+        pos = sql_stub_expect_kw(sql, toks, pos, "EXISTS")?
+        if_exists = true
+    }
+    let (name, after_name) = sql_stub_ident_name(sql, toks, pos)?
+    pos = after_name
+    if pos != toks.len() {
+        fail SqlError { kind: .InvalidQuery, detail: "unexpected tokens after drop table" }
+    }
+    let idx = match sql_stub_find_table(state, name) {
+        .Some(index) => index
+        .None => {
+            if if_exists {
+                return SqlResult { rows_affected: 0, last_insert_id: state.last_insert_id }
+            }
+            fail SqlError { kind: .TableNotFound, detail: "table does not exist" }
+        }
+    }
+    try {
+        let _ = state.tables.remove(idx)?
+    } catch {
+        std.NotFound { .. } => fail SqlError { kind: .TableNotFound, detail: "table does not exist" }
+    }
+    SqlResult { rows_affected: 1, last_insert_id: state.last_insert_id }
+}
+
+priv fn sql_stub_exec_insert(
+    mut state: StubState,
+    sql: str,
+    toks: Vec<StubTok>,
+    params: Vec<SqlValue>,
+) -> SqlResult fails { SqlError } {
+    let pos: u64 = 1
+    pos = sql_stub_expect_kw(sql, toks, pos, "INTO")?
+    let (name, after_name) = sql_stub_ident_name(sql, toks, pos)?
+    pos = after_name
+    let table_idx = match sql_stub_find_table(state, name) {
+        .Some(index) => index
+        .None => fail SqlError { kind: .TableNotFound, detail: "table does not exist" }
+    }
+    let columns = sql_stub_columns_of(state, table_idx)
+    let target_indices = Vec.new<u64>()
+    let has_targets = false
+    if sql_stub_punct(sql, toks, pos, 40) {
+        has_targets = true
+        pos += 1
+        while true {
+            let (column_name, after_column) = sql_stub_ident_name(sql, toks, pos)?
+            pos = after_column
+            let col_idx = match sql_stub_find_column(columns, column_name) {
+                .Some(index) => index
+                .None => fail SqlError { kind: .ColumnNotFound, detail: "insert column does not exist" }
+            }
+            if sql_stub_contains_u64(target_indices, col_idx) {
+                fail SqlError { kind: .InvalidQuery, detail: "duplicate insert column" }
+            }
+            target_indices.push(col_idx)
+            if sql_stub_punct(sql, toks, pos, 44) {
+                pos += 1
+                continue
+            }
+            break
+        }
+        pos = sql_stub_expect_punct(sql, toks, pos, 41)?
+    }
+    pos = sql_stub_expect_kw(sql, toks, pos, "VALUES")?
+    let expected = if has_targets { target_indices.len() } else { columns.len() }
+    let inserted: u64 = 0
+    let param_idx: u64 = 0
+    while true {
+        pos = sql_stub_expect_punct(sql, toks, pos, 40)?
+        let values = Vec.new<SqlValue>()
+        if !sql_stub_punct(sql, toks, pos, 41) {
+            while true {
+                let parsed = sql_stub_parse_value(sql, toks, pos, params, param_idx)?
+                values.push(parsed.0)
+                pos = parsed.1
+                param_idx = parsed.2
+                if sql_stub_punct(sql, toks, pos, 44) {
+                    pos += 1
+                    continue
+                }
+                break
+            }
+        }
+        pos = sql_stub_expect_punct(sql, toks, pos, 41)?
+        if values.len() != expected {
+            fail SqlError { kind: .InvalidParameters, detail: "INSERT value count does not match columns" }
+        }
+        let row = sql_stub_ordered_row(columns, target_indices, values, has_targets)
+        state.tables[table_idx].rows.push(row)
+        state.last_insert_id += 1
+        inserted += 1
+        if sql_stub_punct(sql, toks, pos, 44) {
+            pos += 1
+            continue
+        }
+        break
+    }
+    if pos != toks.len() {
+        fail SqlError { kind: .InvalidQuery, detail: "unexpected tokens after INSERT" }
+    }
+    SqlResult { rows_affected: inserted, last_insert_id: state.last_insert_id }
+}
+
+priv fn sql_stub_find_assign(assigns: Vec<StubAssign>, col: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < assigns.len() {
+        if assigns[i].column == col {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn sql_stub_exec_update(
+    mut state: StubState,
+    sql: str,
+    toks: Vec<StubTok>,
+    params: Vec<SqlValue>,
+) -> SqlResult fails { SqlError } {
+    let pos: u64 = 1
+    let (name, after_name) = sql_stub_ident_name(sql, toks, pos)?
+    pos = after_name
+    let table_idx = match sql_stub_find_table(state, name) {
+        .Some(index) => index
+        .None => fail SqlError { kind: .TableNotFound, detail: "table does not exist" }
+    }
+    let columns = sql_stub_columns_of(state, table_idx)
+    pos = sql_stub_expect_kw(sql, toks, pos, "SET")?
+    let assigns = Vec.new<StubAssign>()
+    let param_idx: u64 = 0
+    while true {
+        let (column_name, after_column) = sql_stub_ident_name(sql, toks, pos)?
+        pos = after_column
+        let col_idx = match sql_stub_find_column(columns, column_name) {
+            .Some(index) => index
+            .None => fail SqlError { kind: .ColumnNotFound, detail: "update column does not exist" }
+        }
+        if sql_stub_find_assign(assigns, col_idx) is .Some(_) {
+            fail SqlError { kind: .InvalidQuery, detail: "duplicate update column" }
+        }
+        pos = sql_stub_expect_punct(sql, toks, pos, 61)?
+        let parsed = sql_stub_parse_value(sql, toks, pos, params, param_idx)?
+        assigns.push(StubAssign { column: col_idx, value: parsed.0 })
+        pos = parsed.1
+        param_idx = parsed.2
+        if sql_stub_punct(sql, toks, pos, 44) {
+            pos += 1
+            continue
+        }
+        break
+    }
+    let cond = sql_stub_parse_where(sql, toks, pos, columns, params, param_idx)?
+    pos = cond.next_pos
+    if pos != toks.len() {
+        fail SqlError { kind: .InvalidQuery, detail: "unexpected tokens after UPDATE" }
+    }
+    let old_rows = state.tables[table_idx].rows.clone()
+    let new_rows = Vec.new<Vec<SqlValue>>()
+    let updated: u64 = 0
+    let ri: u64 = 0
+    while ri < old_rows.len() {
+        let matched = if cond.present {
+            sql_value_eq(old_rows[ri][cond.column], cond.value)
+        } else {
+            true
+        }
+        if !matched {
+            new_rows.push(old_rows[ri].clone())
+            ri += 1
+            continue
+        }
+        let new_row = Vec.new<SqlValue>()
+        let ci: u64 = 0
+        while ci < columns.len() {
+            match sql_stub_find_assign(assigns, ci) {
+                .Some(ai) => new_row.push(assigns[ai].value.clone())
+                .None => new_row.push(old_rows[ri][ci].clone())
+            }
+            ci += 1
+        }
+        new_rows.push(new_row)
+        updated += 1
+        ri += 1
+    }
+    state.tables[table_idx].rows = new_rows
+    SqlResult { rows_affected: updated, last_insert_id: state.last_insert_id }
+}
+
+priv fn sql_stub_exec_delete(
+    mut state: StubState,
+    sql: str,
+    toks: Vec<StubTok>,
+    params: Vec<SqlValue>,
+) -> SqlResult fails { SqlError } {
+    let pos: u64 = 1
+    pos = sql_stub_expect_kw(sql, toks, pos, "FROM")?
+    let (name, after_name) = sql_stub_ident_name(sql, toks, pos)?
+    pos = after_name
+    let table_idx = match sql_stub_find_table(state, name) {
+        .Some(index) => index
+        .None => fail SqlError { kind: .TableNotFound, detail: "table does not exist" }
+    }
+    let columns = sql_stub_columns_of(state, table_idx)
+    let cond = sql_stub_parse_where(sql, toks, pos, columns, params, 0)?
+    pos = cond.next_pos
+    if pos != toks.len() {
+        fail SqlError { kind: .InvalidQuery, detail: "unexpected tokens after DELETE" }
+    }
+    let old_rows = state.tables[table_idx].rows.clone()
+    let new_rows = Vec.new<Vec<SqlValue>>()
+    let deleted: u64 = 0
+    let ri: u64 = 0
+    while ri < old_rows.len() {
+        let matched = if cond.present {
+            sql_value_eq(old_rows[ri][cond.column], cond.value)
+        } else {
+            true
+        }
+        if matched {
+            deleted += 1
+        } else {
+            new_rows.push(old_rows[ri].clone())
+        }
+        ri += 1
+    }
+    state.tables[table_idx].rows = new_rows
+    SqlResult { rows_affected: deleted, last_insert_id: state.last_insert_id }
+}
+
+priv fn sql_stub_limit_from_value(v: SqlValue) -> Option<u64> {
+    match v {
+        .Int(number) => {
+            if number >= 0 {
+                .Some(number.to_u64())
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn sql_stub_select_state(
+    state: StubState,
+    sql: str,
+    params: Vec<SqlValue>,
+) -> Vec<SqlRow> fails { SqlError } {
+    if !state.opened {
+        fail SqlError { kind: .NotOpen, detail: "database connection is not open" }
+    }
+    let toks = sql_stub_tokenize(sql)?
+    if toks.len() == 0 {
+        fail SqlError { kind: .InvalidQuery, detail: "empty SQL statement" }
+    }
+    let pos: u64 = 0
+    pos = sql_stub_expect_kw(sql, toks, pos, "SELECT")?
+    let requested = Vec.new<str>()
+    let select_star = false
+    if sql_stub_punct(sql, toks, pos, 42) {
+        select_star = true
+        pos += 1
+    } else {
+        while true {
+            let (column_name, after_column) = sql_stub_ident_name(sql, toks, pos)?
+            requested.push(column_name)
+            pos = after_column
+            if sql_stub_punct(sql, toks, pos, 44) {
+                pos += 1
+                continue
+            }
+            break
+        }
+    }
+    pos = sql_stub_expect_kw(sql, toks, pos, "FROM")?
+    let (name, after_name) = sql_stub_ident_name(sql, toks, pos)?
+    pos = after_name
+    let table_idx = match sql_stub_find_table(state, name) {
+        .Some(index) => index
+        .None => fail SqlError { kind: .TableNotFound, detail: "table does not exist" }
+    }
+    let columns = sql_stub_columns_of(state, table_idx)
+    let selected_indices = Vec.new<u64>()
+    let selected_names = Vec.new<str>()
+    if select_star {
+        let ci: u64 = 0
+        while ci < columns.len() {
+            selected_indices.push(ci)
+            selected_names.push(columns[ci].clone())
+            ci += 1
+        }
+    } else {
+        let i: u64 = 0
+        while i < requested.len() {
+            let col_idx = match sql_stub_find_column(columns, requested[i]) {
+                .Some(index) => index
+                .None => fail SqlError { kind: .ColumnNotFound, detail: "select column does not exist" }
+            }
+            selected_indices.push(col_idx)
+            selected_names.push(requested[i].clone())
+            i += 1
+        }
+    }
+    let cond = sql_stub_parse_where(sql, toks, pos, columns, params, 0)?
+    pos = cond.next_pos
+    let param_idx = cond.next_param
+    let has_order = false
+    let order_col: u64 = 0
+    let order_desc = false
+    if sql_stub_kw(sql, toks, pos, "ORDER") {
+        pos += 1
+        pos = sql_stub_expect_kw(sql, toks, pos, "BY")?
+        let (order_name, after_order) = sql_stub_ident_name(sql, toks, pos)?
+        pos = after_order
+        order_col = match sql_stub_find_column(columns, order_name) {
+            .Some(index) => index
+            .None => fail SqlError { kind: .ColumnNotFound, detail: "order column does not exist" }
+        }
+        has_order = true
+        if sql_stub_kw(sql, toks, pos, "DESC") {
+            order_desc = true
+            pos += 1
+        } else if sql_stub_kw(sql, toks, pos, "ASC") {
+            pos += 1
+        }
+    }
+    let has_limit = false
+    let limit: u64 = 0
+    if sql_stub_kw(sql, toks, pos, "LIMIT") {
+        pos += 1
+        let parsed = sql_stub_parse_value(sql, toks, pos, params, param_idx)?
+        match sql_stub_limit_from_value(parsed.0) {
+            .Some(number) => limit = number
+            .None => fail SqlError { kind: .InvalidParameters, detail: "LIMIT must be a non-negative integer" }
+        }
+        pos = parsed.1
+        param_idx = parsed.2
+        has_limit = true
+    }
+    if pos != toks.len() {
+        fail SqlError { kind: .InvalidQuery, detail: "unexpected tokens after SELECT" }
+    }
+    let matched = Vec.new<u64>()
+    let ri: u64 = 0
+    while ri < state.tables[table_idx].rows.len() {
+        let keep = if cond.present {
+            sql_value_eq(state.tables[table_idx].rows[ri][cond.column], cond.value)
+        } else {
+            true
+        }
+        if keep {
+            matched.push(ri)
+        }
+        ri += 1
+    }
+    if has_order && matched.len() > 1 {
+        let i: u64 = 0
+        while i < matched.len() {
+            let j = i + 1
+            while j < matched.len() {
+                let ord = sql_value_order(
+                    state.tables[table_idx].rows[matched[j]][order_col],
+                    state.tables[table_idx].rows[matched[i]][order_col],
+                )
+                let swap = if order_desc { ord is .Greater } else { ord is .Less }
+                if swap {
+                    matched.swap(i, j)
+                }
+                j += 1
+            }
+            i += 1
+        }
+    }
+    let out = Vec.new<SqlRow>()
+    let mi: u64 = 0
+    while mi < matched.len() {
+        if has_limit && mi >= limit {
+            break
+        }
+        let row_idx = matched[mi]
+        let values = Vec.new<SqlValue>()
+        let si: u64 = 0
+        while si < selected_indices.len() {
+            let col_idx = selected_indices[si]
+            values.push(state.tables[table_idx].rows[row_idx][col_idx].clone())
+            si += 1
+        }
+        let names = Vec.new<str>()
+        let ni: u64 = 0
+        while ni < selected_names.len() {
+            names.push(selected_names[ni].clone())
+            ni += 1
+        }
+        out.push(SqlRow { columns: names, values: values })
+        mi += 1
+    }
+    out
+}

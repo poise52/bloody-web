@@ -151,3 +151,186 @@ test "KeyValueStoreLive rejects unsafe keys roots and oversize values" {
         assert invalid_root
     }
 }
+
+test "parse_json_document rejects corrupt empty trailing and non-string documents" {
+    let empty = try { let _ = parse_json_document(b"")?; false } catch { err => err.kind == .Corrupt }
+    assert empty
+    let malformed = try { let _ = parse_json_document(b"{\"a\":")?; false } catch { err => err.kind == .Corrupt }
+    assert malformed
+    let trailing = try { let _ = parse_json_document(b"{\"a\":\"1\"} extra")?; false } catch { err => err.kind == .Corrupt }
+    assert trailing
+    let not_object = try { let _ = parse_json_document(b"[\"a\"]")?; false } catch { err => err.kind == .Corrupt }
+    assert not_object
+    let non_string = try { let _ = parse_json_document(b"{\"a\":1}")?; false } catch { err => err.kind == .Corrupt }
+    assert non_string
+    let duplicate = try { let _ = parse_json_document(b"{\"a\":\"1\",\"a\":\"2\"}")?; false } catch { err => err.kind == .Corrupt }
+    assert duplicate
+    let bad_key = try { let _ = parse_json_document(b"{\"a/b\":\"1\"}")?; false } catch { err => err.kind == .Corrupt }
+    assert bad_key
+    let big = make_value(MAX_JSON_DOC_BYTES + 1)
+    let oversize = try { let _ = parse_json_document(big.view_of())?; false } catch { err => err.kind == .DocTooLarge }
+    assert oversize
+}
+
+test "round trip json documents with escaping and deterministic ordering" {
+    let parsed = parse_json_document(b"{\"b\":\"two\",\"a\":\"line\\nquote\\\"back\\\\\"}")?
+    assert parsed.len() == 2
+    assert parsed[0].key == "b"
+    assert parsed[1].value == "line\nquote\"back\\"
+    let encoded = serialize_json_document(parsed)
+    assert encoded == "{\"a\":\"line\\nquote\\\"back\\\\\",\"b\":\"two\"}"
+}
+
+test "JsonStoreLive round trips deterministic JSON document" {
+    let root = "/jsonstore"
+    provide { std.sys.MemFs, JsonStoreLive(root) } {
+        assert JsonStore.length()? == 0
+        assert !JsonStore.has("alpha")?
+        JsonStore.set("beta", "two")?
+        JsonStore.set("alpha", "one")?
+        JsonStore.set("alpha", "updated")?
+        assert JsonStore.get("alpha")? == "updated"
+        assert JsonStore.has("alpha")?
+        assert JsonStore.length()? == 2
+        let keys = JsonStore.keys()?
+        assert keys.len() == 2
+        assert keys[0] == "alpha"
+        assert keys[1] == "beta"
+        let raw = std.sys.Fs.read_text("/jsonstore/store.json")?
+        assert raw == "{\"alpha\":\"updated\",\"beta\":\"two\"}"
+    }
+}
+
+test "JsonStoreLive loads existing JSON document and round trips escaped text" {
+    let root = "/jsonload"
+    provide { std.sys.MemFs, JsonStoreLive(root) } {
+        std.sys.Fs.make_dir_all("/jsonload")?
+        std.sys.Fs.write_atomic("/jsonload/store.json", b"{\"a\":\"1\",\"b\":\"two\"}")?
+        assert JsonStore.get("a")? == "1"
+        assert JsonStore.get("b")? == "two"
+        assert JsonStore.length()? == 2
+        JsonStore.set("quote\"slash", "line\nbreak\ttab\"q\\")?
+        assert JsonStore.has("quote\"slash")?
+        assert JsonStore.get("quote\"slash")? == "line\nbreak\ttab\"q\\"
+        let raw = std.sys.Fs.read_text("/jsonload/store.json")?
+        assert raw == "{\"a\":\"1\",\"b\":\"two\",\"quote\\\"slash\":\"line\\nbreak\\ttab\\\"q\\\\\"}"
+    }
+}
+
+test "JsonStoreLive rejects corrupt and oversize documents" {
+    let root = "/jsoncorrupt"
+    provide { std.sys.MemFs, JsonStoreLive(root) } {
+        std.sys.Fs.make_dir_all("/jsoncorrupt")?
+        std.sys.Fs.write_atomic("/jsoncorrupt/store.json", b"{bad")?
+        let corrupt = try { let _ = JsonStore.get("a")?; false } catch { err => err.kind == .Corrupt }
+        assert corrupt
+    }
+    let big_root = "/jsonbig"
+    provide { std.sys.MemFs, JsonStoreLive(big_root) } {
+        std.sys.Fs.make_dir_all("/jsonbig")?
+        let big = make_value(MAX_JSON_DOC_BYTES + 1)
+        std.sys.Fs.write("/jsonbig/store.json", big)?
+        let oversized = try { let _ = JsonStore.length()?; false } catch { err => err.kind == .DocTooLarge }
+        assert oversized
+    }
+}
+
+test "JsonStoreLive has delete reset keys and length" {
+    let root = "/jsonops"
+    provide { std.sys.MemFs, JsonStoreLive(root) } {
+        JsonStore.set("b", "2")?
+        JsonStore.set("a", "1")?
+        JsonStore.set("c", "3")?
+        assert JsonStore.has("b")?
+        assert !JsonStore.has("z")?
+        let keys = JsonStore.keys()?
+        assert keys.len() == 3
+        assert keys[0] == "a"
+        assert keys[1] == "b"
+        assert keys[2] == "c"
+        JsonStore.delete("b")?
+        assert !JsonStore.has("b")?
+        let missing_delete = try { let _ = JsonStore.delete("b")?; false } catch { err => err.kind == .NotFound }
+        assert missing_delete
+        let missing_get = try { let _ = JsonStore.get("b")?; false } catch { err => err.kind == .NotFound }
+        assert missing_get
+        assert JsonStore.length()? == 2
+        JsonStore.reset()?
+        assert JsonStore.length()? == 0
+        assert JsonStore.keys()?.len() == 0
+        let raw = std.sys.Fs.read_text("/jsonops/store.json")?
+        assert raw == "{}"
+    }
+}
+
+test "JsonStoreLive defers writes when auto save is disabled" {
+    let root = "/jsonauto"
+    provide { std.sys.MemFs, JsonStoreLive(root) } {
+        assert JsonStore.auto_save_enabled()
+        JsonStore.auto_save(false)
+        assert !JsonStore.auto_save_enabled()
+        JsonStore.set("a", "1")?
+        assert !std.sys.Fs.exists("/jsonauto/store.json")?
+        assert JsonStore.get("a")? == "1"
+        JsonStore.save()?
+        assert std.sys.Fs.exists("/jsonauto/store.json")?
+        let first = std.sys.Fs.read_text("/jsonauto/store.json")?
+        assert first == "{\"a\":\"1\"}"
+        JsonStore.set("b", "2")?
+        JsonStore.load()?
+        assert !JsonStore.has("b")?
+        assert JsonStore.get("a")? == "1"
+        JsonStore.auto_save(true)
+        JsonStore.set("b", "2")?
+        let second = std.sys.Fs.read_text("/jsonauto/store.json")?
+        assert second == "{\"a\":\"1\",\"b\":\"2\"}"
+    }
+}
+
+test "JsonStoreLive rejects invalid keys and oversize values" {
+    let root = "/jsonguard"
+    provide { std.sys.MemFs, JsonStoreLive(root) } {
+        let slash = try { JsonStore.set("a/b", "x")?; false } catch { err => err.kind == .InvalidKey }
+        assert slash
+        let empty = try { JsonStore.set("", "x")?; false } catch { err => err.kind == .InvalidKey }
+        assert empty
+        let huge = make_key(MAX_JSON_DOC_BYTES + 1)
+        let too_big = try { JsonStore.set("big", huge)?; false } catch { err => err.kind == .DocTooLarge }
+        assert too_big
+        assert !JsonStore.has("big")?
+        assert JsonStore.length()? == 0
+        JsonStore.auto_save(false)
+        let deferred_big = try { JsonStore.set("big", huge)?; false } catch { err => err.kind == .DocTooLarge }
+        assert deferred_big
+        assert JsonStore.length()? == 0
+    }
+    let relative = "relative/json"
+    provide { std.sys.MemFs, JsonStoreLive(relative) } {
+        let invalid_root = try { JsonStore.set("k", "v")?; false } catch { err => err.kind == .InvalidRoot }
+        assert invalid_root
+    }
+}
+
+test "JsonStoreStub round trips documents in memory" {
+    provide { JsonStoreStub } {
+        assert JsonStore.auto_save_enabled()
+        JsonStore.auto_save(false)
+        assert !JsonStore.auto_save_enabled()
+        JsonStore.set("b", "two")?
+        JsonStore.set("a", "one")?
+        assert JsonStore.get("a")? == "one"
+        assert JsonStore.has("b")?
+        assert JsonStore.length()? == 2
+        let keys = JsonStore.keys()?
+        assert keys.len() == 2
+        assert keys[0] == "a"
+        assert keys[1] == "b"
+        JsonStore.load()?
+        JsonStore.save()?
+        JsonStore.delete("a")?
+        let missing = try { let _ = JsonStore.get("a")?; false } catch { err => err.kind == .NotFound }
+        assert missing
+        JsonStore.reset()?
+        assert JsonStore.length()? == 0
+    }
+}

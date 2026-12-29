@@ -1,0 +1,10 @@
+// Process-gated opener plugin manifest with explicit Process capability and web_core dependency.
+Package {
+    name: "web_opener"
+    version: "0.1.0"
+    caps: [.Process]
+    test_caps: []
+    deps: [
+        Dep { name: "web_core" }
+    ]
+}

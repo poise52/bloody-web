@@ -1,6 +1,25 @@
 // ScopedFs service contract and live stdlib-backed layer with escape checks.
 namespace web_fs
 
+priv struct LiveWatchEntry {
+    priv path: str
+    priv is_dir: bool
+    priv size: u64
+    priv digest: u64
+}
+
+priv struct LiveWatch {
+    priv id: u64
+    priv root: str
+    priv recursive: bool
+    priv entries: Vec<LiveWatchEntry>
+}
+
+priv struct LiveWatchRegistry {
+    priv watches: Vec<LiveWatch>
+    priv next_id: u64
+}
+
 pub service ScopedFs {
     fn read(path: str) -> Vec<u8> fails { web_core.WebError }
     fn read_text(path: str) -> str fails { web_core.WebError }
@@ -8,9 +27,25 @@ pub service ScopedFs {
     fn exists(path: str) -> bool fails { web_core.WebError }
     fn list(path: str) -> Vec<str> fails { web_core.WebError }
     fn remove(path: str) fails { web_core.WebError }
+    fn mkdir(path: str, recursive: bool) fails { web_core.WebError }
+    fn rename(from: str, to: str) fails { web_core.WebError }
+    fn copy_file(from: str, to: str) fails { web_core.WebError }
+    fn stat(path: str) -> FileStat fails { web_core.WebError }
+    fn append_file(path: str, data: [u8]) fails { web_core.WebError }
+    fn read_dir_info(path: str) -> Vec<DirEntryInfo> fails { web_core.WebError }
+    fn remove_recursive(path: str) fails { web_core.WebError }
+    fn watch(spec: WatchSpec) -> u64 fails { web_core.WebError }
+    fn poll_watch(id: u64) -> Vec<WatchEvent> fails { web_core.WebError }
+    fn unwatch(id: u64) fails { web_core.WebError }
 }
 
 pub layer ScopedFsLive(move policy: ScopedFsPolicy): ScopedFs needs { std.sys.Fs } {
+    let watches: std.sync.Shared<std.sync.Mutex<LiveWatchRegistry>> =
+        std.sync.Shared.new_mutex<LiveWatchRegistry>(LiveWatchRegistry {
+            watches: Vec.new<LiveWatch>()
+            next_id: 1
+        })
+
     fn read(path: str) -> Vec<u8> fails { web_core.WebError } {
         live_read(policy, path)?
     }
@@ -34,6 +69,46 @@ pub layer ScopedFsLive(move policy: ScopedFsPolicy): ScopedFs needs { std.sys.Fs
     fn remove(path: str) fails { web_core.WebError } {
         live_remove(policy, path)?
     }
+
+    fn mkdir(path: str, recursive: bool) fails { web_core.WebError } {
+        live_mkdir(policy, path, recursive)?
+    }
+
+    fn rename(from: str, to: str) fails { web_core.WebError } {
+        live_rename(policy, from, to)?
+    }
+
+    fn copy_file(from: str, to: str) fails { web_core.WebError } {
+        live_copy_file(policy, from, to)?
+    }
+
+    fn stat(path: str) -> FileStat fails { web_core.WebError } {
+        live_stat(policy, path)?
+    }
+
+    fn append_file(path: str, data: [u8]) fails { web_core.WebError } {
+        live_append_file(policy, path, data)?
+    }
+
+    fn read_dir_info(path: str) -> Vec<DirEntryInfo> fails { web_core.WebError } {
+        live_read_dir_info(policy, path)?
+    }
+
+    fn remove_recursive(path: str) fails { web_core.WebError } {
+        live_remove_recursive(policy, path)?
+    }
+
+    fn watch(spec: WatchSpec) -> u64 fails { web_core.WebError } {
+        live_watch_register(watches, policy, spec)?
+    }
+
+    fn poll_watch(id: u64) -> Vec<WatchEvent> fails { web_core.WebError } {
+        live_poll_watch(watches, policy, id)?
+    }
+
+    fn unwatch(id: u64) fails { web_core.WebError } {
+        live_unwatch(watches, id)?
+    }
 }
 
 priv fn map_io_error(e: std.sys.IoError) -> web_core.WebError {
@@ -44,6 +119,8 @@ priv fn map_io_error(e: std.sys.IoError) -> web_core.WebError {
         .Invalid => web_core.WebError { kind: .InvalidPayload, detail: "invalid or oversized file" }
         .IsDir => web_core.WebError { kind: .InvalidPayload, detail: "path is a directory" }
         .NotDir => web_core.WebError { kind: .InvalidPayload, detail: "path component is not a directory" }
+        .Exists => web_core.WebError { kind: .InvalidPayload, detail: "path already exists" }
+        .NotEmpty => web_core.WebError { kind: .InvalidPayload, detail: "directory is not empty" }
         _ => web_core.WebError { kind: .Unknown, detail: "filesystem operation failed" }
     }
 }
@@ -133,5 +210,318 @@ priv fn live_remove(policy: ScopedFsPolicy, path: str) -> () needs { std.sys.Fs 
         std.sys.Fs.remove(resolved)?
     } catch {
         e => fail map_io_error(e)
+    }
+}
+
+priv fn live_mkdir(policy: ScopedFsPolicy, path: str, recursive: bool) -> () needs { std.sys.Fs } fails { web_core.WebError } {
+    let resolved = resolve_live_path(policy, path)?
+    if recursive {
+        try {
+            std.sys.Fs.make_dir_all(resolved)?
+        } catch {
+            e => fail map_io_error(e)
+        }
+        return ()
+    }
+    try {
+        std.sys.Fs.create_dir(resolved)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+}
+
+priv fn live_rename(policy: ScopedFsPolicy, from: str, to: str) -> () needs { std.sys.Fs } fails { web_core.WebError } {
+    let from_resolved = resolve_live_path(policy, from)?
+    let to_resolved = resolve_live_path(policy, to)?
+    try {
+        std.sys.Fs.rename(from_resolved, to_resolved)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+}
+
+priv fn live_copy_file(policy: ScopedFsPolicy, from: str, to: str) -> () needs { std.sys.Fs } fails { web_core.WebError } {
+    let from_resolved = resolve_live_path(policy, from)?
+    let to_resolved = resolve_live_path(policy, to)?
+    try {
+        let _ = std.sys.Fs.copy_file(from_resolved, to_resolved)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+}
+
+priv fn live_stat(policy: ScopedFsPolicy, path: str) -> FileStat needs { std.sys.Fs } fails { web_core.WebError } {
+    let resolved = resolve_live_path(policy, path)?
+    let st = try {
+        std.sys.Fs.lstat(resolved)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+    FileStat {
+        size: st.len
+        is_file: st.kind == .File
+        is_dir: st.kind == .Dir
+    }
+}
+
+priv fn live_append_file(policy: ScopedFsPolicy, path: str, data: [u8]) -> () needs { std.sys.Fs } fails { web_core.WebError } {
+    let resolved = resolve_live_path(policy, path)?
+    let fd = try {
+        std.sys.Fs.open(resolved, .Append)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.write_all(fd, data)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+}
+
+priv fn live_read_dir_info(policy: ScopedFsPolicy, path: str) -> Vec<DirEntryInfo> needs { std.sys.Fs } fails { web_core.WebError } {
+    let resolved = resolve_live_path(policy, path)?
+    let entries = try {
+        std.sys.Fs.list(resolved)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+    let out = Vec.new<DirEntryInfo>()
+    for entry in entries {
+        out.push(DirEntryInfo {
+            name: entry.name.clone()
+            is_file: entry.kind == .File
+            is_dir: entry.kind == .Dir
+        })
+    }
+    out
+}
+
+priv fn live_remove_recursive(policy: ScopedFsPolicy, path: str) -> () needs { std.sys.Fs } fails { web_core.WebError } {
+    let resolved = resolve_live_path(policy, path)?
+    let exists = try {
+        std.sys.Fs.exists(resolved)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+    if !exists {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "file not found" }
+    }
+    try {
+        std.sys.Fs.remove_tree(resolved)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+}
+
+priv fn live_watch_digest(policy: ScopedFsPolicy, path: str, size: u64) -> u64 needs { std.sys.Fs } {
+    if size > policy.max_read_bytes {
+        return size ^ 1469598103934665603u64
+    }
+    let data = try {
+        std.sys.Fs.read_regular_bounded(path, policy.max_read_bytes)?
+    } catch {
+        std.sys.IoError { .. } => return 0u64
+    }
+    let h: u64 = 1469598103934665603u64
+    let bytes = data.view_of()
+    let i: u64 = 0
+    while i < bytes.len() {
+        h = std.u64.wrapping_mul(h ^ bytes[i].to_u64(), 1099511628211u64)
+        i += 1
+    }
+    h
+}
+
+priv fn live_watch_make_entry(
+    policy: ScopedFsPolicy,
+    path: str,
+) -> LiveWatchEntry needs { std.sys.Fs } fails { web_core.WebError } {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+    let digest = match st.kind {
+        .File => live_watch_digest(policy, path, st.len)
+        _ => 0u64
+    }
+    LiveWatchEntry {
+        path: path.clone()
+        is_dir: st.kind == .Dir
+        size: st.len
+        digest
+    }
+}
+
+priv fn live_watch_collect(
+    policy: ScopedFsPolicy,
+    path: str,
+    recursive: bool,
+    mut out: Vec<LiveWatchEntry>,
+) -> () needs { std.sys.Fs } fails { web_core.WebError } {
+    let entry = live_watch_make_entry(policy, path)?
+    let is_dir = entry.is_dir
+    out.push(entry)
+    if is_dir {
+        let children = try {
+            std.sys.Fs.list(path)?
+        } catch {
+            e => fail map_io_error(e)
+        }
+        for child in children {
+            let child_path = std.path.join(path, child.name)
+            if recursive {
+                live_watch_collect(policy, child_path, recursive, mut out)?
+            } else {
+                let child_entry = live_watch_make_entry(policy, child_path)?
+                out.push(child_entry)
+            }
+        }
+    }
+}
+
+priv fn live_watch_scan(
+    policy: ScopedFsPolicy,
+    root: str,
+    recursive: bool,
+) -> Vec<LiveWatchEntry> needs { std.sys.Fs } fails { web_core.WebError } {
+    let out = Vec.new<LiveWatchEntry>()
+    live_watch_collect(policy, root, recursive, mut out)?
+    out
+}
+
+priv fn live_watch_registry_index(registry: LiveWatchRegistry, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < registry.watches.len() {
+        if registry.watches[i].id == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn live_watch_entry_index(entries: Vec<LiveWatchEntry>, path: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].path == path {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn live_watch_same(a: LiveWatchEntry, b: LiveWatchEntry) -> bool {
+    a.is_dir == b.is_dir && a.size == b.size && a.digest == b.digest
+}
+
+priv fn live_watch_diff(prior: Vec<LiveWatchEntry>, current: Vec<LiveWatchEntry>) -> Vec<WatchEvent> {
+    let events = Vec.new<WatchEvent>()
+    for cur in current {
+        match live_watch_entry_index(prior, cur.path) {
+            .Some(i) => {
+                if !live_watch_same(prior[i], cur) {
+                    events.push(WatchEvent { path: cur.path.clone(), kind: .Modified })
+                }
+            }
+            .None => events.push(WatchEvent { path: cur.path.clone(), kind: .Created })
+        }
+    }
+    for old in prior {
+        match live_watch_entry_index(current, old.path) {
+            .Some(_) => ()
+            .None => events.push(WatchEvent { path: old.path.clone(), kind: .Removed })
+        }
+    }
+    events
+}
+
+priv fn live_watch_register(
+    watches: std.sync.Shared<std.sync.Mutex<LiveWatchRegistry>>,
+    policy: ScopedFsPolicy,
+    spec: WatchSpec,
+) -> u64 needs { std.sys.Fs } fails { web_core.WebError } {
+    let resolved = resolve_live_path(policy, spec.path)?
+    let exists = try {
+        std.sys.Fs.exists(resolved)?
+    } catch {
+        e => fail map_io_error(e)
+    }
+    if !exists {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "file not found" }
+    }
+    let entries = live_watch_scan(policy, resolved, spec.recursive)?
+    let id: u64 = 0
+    std.sync.Shared.with_mutex<LiveWatchRegistry, ()>(watches, |mut registry: LiveWatchRegistry| {
+        let assigned = registry.next_id
+        registry.next_id = assigned + 1
+        id = assigned
+        registry.watches.push(LiveWatch {
+            id: assigned
+            root: resolved.clone()
+            recursive: spec.recursive
+            entries: entries.clone()
+        })
+    })
+    id
+}
+
+priv fn live_poll_watch(
+    watches: std.sync.Shared<std.sync.Mutex<LiveWatchRegistry>>,
+    policy: ScopedFsPolicy,
+    id: u64,
+) -> Vec<WatchEvent> needs { std.sys.Fs } fails { web_core.WebError } {
+    let root = ""
+    let recursive = false
+    let found = false
+    std.sync.Shared.with_mutex<LiveWatchRegistry, ()>(watches, |mut registry: LiveWatchRegistry| {
+        match live_watch_registry_index(registry, id) {
+            .Some(i) => {
+                found = true
+                root = registry.watches[i].root.clone()
+                recursive = registry.watches[i].recursive
+            }
+            .None => ()
+        }
+    })
+    if !found {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "watch not found" }
+    }
+    let current = live_watch_scan(policy, root, recursive)?
+    let events: Vec<WatchEvent> = Vec.new<WatchEvent>()
+    std.sync.Shared.with_mutex<LiveWatchRegistry, ()>(watches, |mut registry: LiveWatchRegistry| {
+        match live_watch_registry_index(registry, id) {
+            .Some(i) => {
+                events = live_watch_diff(registry.watches[i].entries, current)
+                registry.watches[i].entries = current.clone()
+            }
+            .None => ()
+        }
+    })
+    events
+}
+
+priv fn live_unwatch(
+    watches: std.sync.Shared<std.sync.Mutex<LiveWatchRegistry>>,
+    id: u64,
+) -> () fails { web_core.WebError } {
+    let removed = false
+    std.sync.Shared.with_mutex<LiveWatchRegistry, ()>(watches, |mut registry: LiveWatchRegistry| {
+        match live_watch_registry_index(registry, id) {
+            .Some(i) => {
+                try {
+                    let _ = registry.watches.remove(i)?
+                    removed = true
+                } catch {
+                    std.NotFound { .. } => fail web_core.WebError { kind: .InvalidPayload, detail: "watch not found" }
+                }
+            }
+            .None => ()
+        }
+    })
+    if !removed {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "watch not found" }
     }
 }

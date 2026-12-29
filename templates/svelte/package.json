@@ -1,0 +1,27 @@
+{
+  "name": "bloody-web-template-svelte",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "svelte-check --tsconfig ./tsconfig.json && vite build",
+    "preview": "vite preview",
+    "typecheck": "svelte-check --tsconfig ./tsconfig.json",
+    "bloody": "bloody-web"
+  },
+  "dependencies": {
+    "@bloody-web/api": "^0.1.0",
+    "svelte": "^5.63.0"
+  },
+  "devDependencies": {
+    "@bloody-web/cli": "^0.1.0",
+    "@sveltejs/vite-plugin-svelte": "^7.4.0",
+    "svelte-check": "^4.8.2",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.6"
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "name": "@bloody-web/cli",
+  "version": "0.1.0",
+  "description": "Command-line launcher and JSON Schema for the bloody-web desktop runtime.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "bloody-web": "./bin/bloody-web.mjs"
+  },
+  "files": [
+    "bin",
+    "schema"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/poise52/bloody-web.git",
+    "directory": "packages/cli"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "optionalDependencies": {
+    "@bloody-web/cli-darwin-arm64": "0.1.0",
+    "@bloody-web/cli-darwin-x64": "0.1.0",
+    "@bloody-web/cli-linux-x64-gnu": "0.1.0",
+    "@bloody-web/cli-linux-arm64-gnu": "0.1.0",
+    "@bloody-web/cli-win32-x64-msvc": "0.1.0"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "test": "node --test tests/cli-wrapper.test.mjs"
+  },
+  "dependencies": {}
+}

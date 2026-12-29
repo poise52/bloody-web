@@ -1,0 +1,398 @@
+// RFC 3986 custom scheme validation, deep link parsing, registry, and service layers.
+namespace web_deep_link
+
+pub const MAX_SCHEME_BYTES: u64 = 64
+pub const MAX_URL_BYTES: u64 = 8192
+pub const MAX_PENDING_LINKS: u64 = 256
+
+@derive(Eq, Show)
+pub struct DeepLinkUrl {
+    pub scheme: str
+    pub host: str
+    pub path: str
+    pub query: str
+}
+
+priv fn dl_ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        b + 32
+    } else {
+        b
+    }
+}
+
+priv fn dl_is_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn dl_is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn dl_is_scheme_tail(b: u8) -> bool {
+    dl_is_alpha(b) || dl_is_digit(b) || b == 43 || b == 45 || b == 46
+}
+
+priv fn dl_is_host_char(b: u8) -> bool {
+    dl_is_alpha(b) || dl_is_digit(b) || b == 45 || b == 46 || b == 95
+}
+
+priv fn dl_eq_ci_literal(text: str, literal: str) -> bool {
+    if text.len() != literal.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        if dl_ascii_lower(text.byte(i)) != dl_ascii_lower(literal.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn dl_scheme_syntax_ok(scheme: str) -> bool {
+    let n = scheme.len()
+    if n == 0 || n > MAX_SCHEME_BYTES {
+        return false
+    }
+    if !dl_is_alpha(scheme.byte(0)) {
+        return false
+    }
+    let i: u64 = 1
+    while i < n {
+        if !dl_is_scheme_tail(scheme.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn dl_scheme_forbidden(scheme: str) -> bool {
+    dl_eq_ci_literal(scheme, "http")
+        || dl_eq_ci_literal(scheme, "https")
+        || dl_eq_ci_literal(scheme, "file")
+        || dl_eq_ci_literal(scheme, "javascript")
+        || dl_eq_ci_literal(scheme, "data")
+}
+
+pub fn is_valid_scheme(scheme: str) -> bool {
+    dl_scheme_syntax_ok(scheme) && !dl_scheme_forbidden(scheme)
+}
+
+pub fn validate_scheme(scheme: str) -> () fails { web_core.WebError } {
+    if !dl_scheme_syntax_ok(scheme) {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "scheme must follow RFC 3986 syntax" }
+    }
+    if dl_scheme_forbidden(scheme) {
+        fail web_core.WebError { kind: .ProtocolRejected, detail: "reserved or unsafe scheme is not allowed" }
+    }
+}
+
+priv fn dl_normalize_scheme(scheme: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(scheme.len())
+    let i: u64 = 0
+    while i < scheme.len() {
+        out.push_byte(dl_ascii_lower(scheme.byte(i)))
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn dl_has_invalid_url_bytes(raw: str) -> bool {
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b <= 32 || b >= 127 || b == 92 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn dl_find_scheme_separator(raw: str) -> Option<u64> {
+    let n = raw.len()
+    if n < 4 {
+        return .None
+    }
+    let i: u64 = 0
+    while i + 2 < n {
+        if raw.byte(i) == 58 && raw.byte(i + 1) == 47 && raw.byte(i + 2) == 47 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn dl_find_byte_from(raw: str, start: u64, target: u8) -> Option<u64> {
+    let i = start
+    while i < raw.len() {
+        if raw.byte(i) == target {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn dl_host_ok(host: str) -> bool {
+    if host.len() == 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i < host.len() {
+        if !dl_is_host_char(host.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn parse_deep_link(raw: str) -> DeepLinkUrl fails { web_core.WebError } {
+    let n = raw.len()
+    if n == 0 {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "deep link must not be empty" }
+    }
+    if n > MAX_URL_BYTES {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "deep link exceeds maximum length" }
+    }
+    if dl_has_invalid_url_bytes(raw) {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "deep link contains control or unsafe bytes" }
+    }
+    let idx = match dl_find_scheme_separator(raw) {
+        .Some(v) => v
+        .None => fail web_core.WebError { kind: .InvalidPayload, detail: "deep link must start with scheme://" }
+    }
+    let scheme_part = raw[0..idx]
+    validate_scheme(scheme_part)?
+    let scheme = dl_normalize_scheme(scheme_part)
+    let auth_start = idx + 3
+    if auth_start >= n {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "deep link host must not be empty" }
+    }
+    let auth_end = n
+    let slash = dl_find_byte_from(raw, auth_start, 47)
+    let qmark_auth = dl_find_byte_from(raw, auth_start, 63)
+    let hash_auth = dl_find_byte_from(raw, auth_start, 35)
+    if slash is .Some(v) && v < auth_end {
+        auth_end = v
+    }
+    if qmark_auth is .Some(v) && v < auth_end {
+        auth_end = v
+    }
+    if hash_auth is .Some(v) && v < auth_end {
+        auth_end = v
+    }
+    if auth_end <= auth_start {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "deep link host must not be empty" }
+    }
+    let host = raw[auth_start..auth_end]
+    if !dl_host_ok(host) {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "deep link host contains unsupported characters" }
+    }
+    let hash = dl_find_byte_from(raw, auth_end, 35)
+    let effective_end: u64 = match hash {
+        .Some(v) => v
+        .None => n
+    }
+    let qmark = dl_find_byte_from(raw, auth_end, 63)
+    let path_end = effective_end
+    let query_start: Option<u64> = .None
+    match qmark {
+        .Some(v) => {
+            if v < effective_end {
+                path_end = v
+                query_start = .Some(v + 1)
+            }
+        }
+        .None => ()
+    }
+    let path = if path_end > auth_end {
+        raw[auth_end..path_end].clone()
+    } else {
+        ""
+    }
+    let query = match query_start {
+        .Some(qs) => {
+            if effective_end > qs {
+                raw[qs..effective_end].clone()
+            } else {
+                ""
+            }
+        }
+        .None => ""
+    }
+    DeepLinkUrl {
+        scheme: scheme
+        host: host.clone()
+        path: path
+        query: query
+    }
+}
+
+pub fn DeepLinkUrl.parse(raw: str) -> DeepLinkUrl fails { web_core.WebError } {
+    parse_deep_link(raw)?
+}
+
+pub struct DeepLinkRegistry {
+    priv schemes: Vec<str>
+    priv pending: Vec<DeepLinkUrl>
+}
+
+pub fn DeepLinkRegistry.new() -> DeepLinkRegistry {
+    DeepLinkRegistry { schemes: [], pending: [] }
+}
+
+pub fn DeepLinkRegistry.register(mut registry: DeepLinkRegistry, scheme: str) -> () fails { web_core.WebError } {
+    validate_scheme(scheme)?
+    let normalized = dl_normalize_scheme(scheme)
+    let i: u64 = 0
+    while i < registry.schemes.len() {
+        if registry.schemes[i] == normalized {
+            return
+        }
+        i += 1
+    }
+    registry.schemes.push(normalized)
+}
+
+pub fn DeepLinkRegistry.is_registered(registry: DeepLinkRegistry, scheme: str) -> bool {
+    if !dl_scheme_syntax_ok(scheme) {
+        return false
+    }
+    let normalized = dl_normalize_scheme(scheme)
+    let i: u64 = 0
+    while i < registry.schemes.len() {
+        if registry.schemes[i] == normalized {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn DeepLinkRegistry.scheme_count(registry: DeepLinkRegistry) -> u64 {
+    registry.schemes.len()
+}
+
+pub fn DeepLinkRegistry.pending_count(registry: DeepLinkRegistry) -> u64 {
+    registry.pending.len()
+}
+
+pub fn DeepLinkRegistry.parse_incoming(mut registry: DeepLinkRegistry, raw: str) -> DeepLinkUrl fails { web_core.WebError } {
+    let url = parse_deep_link(raw)?
+    if !DeepLinkRegistry.is_registered(registry, url.scheme) {
+        fail web_core.WebError { kind: .ProtocolRejected, detail: "deep link scheme is not registered" }
+    }
+    if registry.pending.len() >= MAX_PENDING_LINKS {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "pending deep link queue is full" }
+    }
+    registry.pending.push(DeepLinkUrl {
+        scheme: url.scheme.clone()
+        host: url.host.clone()
+        path: url.path.clone()
+        query: url.query.clone()
+    })
+    url
+}
+
+pub fn DeepLinkRegistry.take_pending(mut registry: DeepLinkRegistry) -> Vec<DeepLinkUrl> {
+    std.mem.replace(mut registry.pending, [])
+}
+
+pub service DeepLinkHost {
+    fn register_scheme(scheme: str) -> () fails { web_core.WebError }
+    fn parse_incoming(raw: str) -> DeepLinkUrl fails { web_core.WebError }
+    fn take_pending() -> Vec<DeepLinkUrl>
+}
+
+priv fn dl_shared_register(
+    shared: std.sync.Shared<std.sync.Mutex<DeepLinkRegistry>>,
+    scheme: str,
+) -> () fails { web_core.WebError } {
+    let got: Result<(), web_core.WebError> = Result<(), web_core.WebError>.Ok(())
+    std.sync.Shared.with_mutex<DeepLinkRegistry, ()>(shared, |mut registry: DeepLinkRegistry| {
+        got = try {
+            registry.register(scheme)?
+            Result<(), web_core.WebError>.Ok(())
+        } catch {
+            err => Result<(), web_core.WebError>.Err(err)
+        }
+    })
+    match got {
+        .Ok(_) => ()
+        .Err(err) => fail err
+    }
+}
+
+priv fn dl_shared_parse(
+    shared: std.sync.Shared<std.sync.Mutex<DeepLinkRegistry>>,
+    raw: str,
+) -> DeepLinkUrl fails { web_core.WebError } {
+    let got: Option<DeepLinkUrl> = .None
+    let failed: Option<web_core.WebError> = .None
+    std.sync.Shared.with_mutex<DeepLinkRegistry, ()>(shared, |mut registry: DeepLinkRegistry| {
+        try {
+            let url = registry.parse_incoming(raw)?
+            got = .Some(url)
+        } catch {
+            err => failed = .Some(err)
+        }
+    })
+    match failed {
+        .Some(err) => fail err
+        .None => ()
+    }
+    match got {
+        .Some(url) => url
+        .None => fail web_core.WebError { kind: .Unknown, detail: "deep link state unavailable" }
+    }
+}
+
+priv fn dl_shared_take_pending(
+    shared: std.sync.Shared<std.sync.Mutex<DeepLinkRegistry>>,
+) -> Vec<DeepLinkUrl> {
+    let got: Vec<DeepLinkUrl> = Vec.new<DeepLinkUrl>()
+    std.sync.Shared.with_mutex<DeepLinkRegistry, ()>(shared, |mut registry: DeepLinkRegistry| {
+        got = registry.take_pending()
+    })
+    got
+}
+
+pub layer DeepLinkStub: DeepLinkHost {
+    let state: std.sync.Shared<std.sync.Mutex<DeepLinkRegistry>> =
+        std.sync.Shared.new_mutex<DeepLinkRegistry>(DeepLinkRegistry.new())
+
+    fn register_scheme(scheme: str) -> () fails { web_core.WebError } {
+        dl_shared_register(state, scheme)?
+    }
+
+    fn parse_incoming(raw: str) -> DeepLinkUrl fails { web_core.WebError } {
+        dl_shared_parse(state, raw)?
+    }
+
+    fn take_pending() -> Vec<DeepLinkUrl> {
+        dl_shared_take_pending(state)
+    }
+}
+
+pub layer DeepLinkLive: DeepLinkHost {
+    let state: std.sync.Shared<std.sync.Mutex<DeepLinkRegistry>> =
+        std.sync.Shared.new_mutex<DeepLinkRegistry>(DeepLinkRegistry.new())
+
+    fn register_scheme(scheme: str) -> () fails { web_core.WebError } {
+        dl_shared_register(state, scheme)?
+    }
+
+    fn parse_incoming(raw: str) -> DeepLinkUrl fails { web_core.WebError } {
+        dl_shared_parse(state, raw)?
+    }
+
+    fn take_pending() -> Vec<DeepLinkUrl> {
+        dl_shared_take_pending(state)
+    }
+}

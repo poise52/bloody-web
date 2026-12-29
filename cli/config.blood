@@ -1,0 +1,852 @@
+// Tauri v2 bloody-web.json schema parser, strict validation, and capability cross-checker.
+namespace cli
+
+pub const CONFIG_MAX_BYTES: u64 = 1_048_576
+
+@derive(Copy, Eq, Show)
+pub enum ConfigErrorKind {
+    InvalidJson
+    RootNotObject
+    TrailingData
+    MissingField
+    InvalidType
+    InvalidIdentifier
+    InvalidVersion
+    InvalidWindowLabel
+    DuplicateWindowLabel
+    NoWindows
+    InvalidWindowUrl
+    InvalidTheme
+    InvalidDimensions
+    InvalidDevUrl
+    InvalidScope
+    InvalidCapability
+    CapabilityNotDeclared
+    IoFailed
+}
+
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub kind: ConfigErrorKind
+    pub detail: str
+}
+
+pub struct BuildConfig {
+    pub before_dev_command: str
+    pub before_build_command: str
+    pub dev_url: str
+    pub frontend_dist: str
+    pub with_global_bloody: bool
+}
+
+pub struct AppWindowConfig {
+    pub label: str
+    pub title: str
+    pub url: str
+    pub width: u32
+    pub height: u32
+    pub min_width: u32
+    pub min_height: u32
+    pub max_width: u32
+    pub max_height: u32
+    pub resizable: bool
+    pub maximizable: bool
+    pub minimizable: bool
+    pub closable: bool
+    pub fullscreen: bool
+    pub focus: bool
+    pub transparent: bool
+    pub decorations: bool
+    pub always_on_top: bool
+    pub skip_taskbar: bool
+    pub shadow: bool
+    pub theme: str
+    pub devtools: bool
+    pub visible: bool
+    pub drag_drop_enabled: bool
+}
+
+pub struct SecurityConfig {
+    pub csp: str
+    pub dev_csp: str
+    pub capabilities: Vec<str>
+    pub asset_protocol_enabled: bool
+    pub asset_protocol_scope: Vec<str>
+}
+
+pub struct BundleConfig {
+    pub active: bool
+    pub targets: Vec<str>
+    pub icons: Vec<str>
+    pub resources: Vec<str>
+    pub external_bin: Vec<str>
+    pub create_updater_artifacts: bool
+}
+
+pub struct BloodyConfig {
+    pub product_name: str
+    pub version: str
+    pub identifier: str
+    pub main_binary_name: str
+    pub build: BuildConfig
+    pub windows: Vec<AppWindowConfig>
+    pub security: SecurityConfig
+    pub bundle: BundleConfig
+}
+
+priv fn config_err(kind: ConfigErrorKind, detail: str) -> ConfigError {
+    ConfigError { kind: kind, detail: detail.clone() }
+}
+
+priv fn cfg_field(node: std.json.Cursor, camel: str, snake: str) -> Option<std.json.Cursor> fails { ConfigError } {
+    let first = try {
+        node.get_field(camel)?
+    } catch {
+        std.json.Bad { .. } => fail config_err(.InvalidJson, "malformed JSON object while reading field"),
+    }
+    if first is .Some(_) {
+        return first
+    }
+    try {
+        node.get_field(snake)?
+    } catch {
+        std.json.Bad { .. } => fail config_err(.InvalidJson, "malformed JSON object while reading field"),
+    }
+}
+
+priv fn cfg_subobject(node: std.json.Cursor, camel: str, snake: str) -> Option<std.json.Cursor> fails { ConfigError } {
+    let found = cfg_field(node, camel, snake)?
+    let .Some(field) = found else {
+        return .None
+    }
+    let kind = try {
+        field.kind()?
+    } catch {
+        std.json.Bad { .. } => fail config_err(.InvalidJson, "malformed JSON while reading object field"),
+    }
+    if kind is .Null {
+        return .None
+    }
+    if !(kind is .Object) {
+        fail config_err(.InvalidType, "expected an object field")
+    }
+    .Some(field)
+}
+
+priv fn cfg_opt_str(node: std.json.Cursor, camel: str, snake: str) -> Option<str> fails { ConfigError } {
+    let found = cfg_field(node, camel, snake)?
+    let .Some(field) = found else {
+        return .None
+    }
+    let kind = try {
+        field.kind()?
+    } catch {
+        std.json.Bad { .. } => fail config_err(.InvalidJson, "malformed JSON while reading string field"),
+    }
+    if kind is .Null {
+        return .None
+    }
+    if !(kind is .Str) {
+        fail config_err(.InvalidType, "expected a string field")
+    }
+    let value = try {
+        field.as_str()?
+    } catch {
+        std.json.Bad { .. } => fail config_err(.InvalidType, "expected a string field"),
+    }
+    .Some(value)
+}
+
+priv fn cfg_req_str(node: std.json.Cursor, camel: str, snake: str) -> str fails { ConfigError } {
+    let maybe = cfg_opt_str(node, camel, snake)?
+    let .Some(value) = maybe else {
+        fail config_err(.MissingField, "missing required field: ${camel}")
+    }
+    value
+}
+
+priv fn cfg_str_or(node: std.json.Cursor, camel: str, snake: str, fallback: str) -> str fails { ConfigError } {
+    let maybe = cfg_opt_str(node, camel, snake)?
+    match maybe {
+        .Some(value) => value
+        .None => fallback.clone()
+    }
+}
+
+priv fn cfg_bool_or(node: std.json.Cursor, camel: str, snake: str, fallback: bool) -> bool fails { ConfigError } {
+    let found = cfg_field(node, camel, snake)?
+    let .Some(field) = found else {
+        return fallback
+    }
+    let kind = try {
+        field.kind()?
+    } catch {
+        std.json.Bad { .. } => fail config_err(.InvalidJson, "malformed JSON while reading boolean field"),
+    }
+    if kind is .Null {
+        return fallback
+    }
+    if !(kind is .Bool) {
+        fail config_err(.InvalidType, "expected a boolean field")
+    }
+    try {
+        field.as_bool()?
+    } catch {
+        std.json.Bad { .. } => fail config_err(.InvalidType, "expected a boolean field"),
+    }
+}
+
+priv fn cfg_u32_or(node: std.json.Cursor, camel: str, snake: str, fallback: u32) -> u32 fails { ConfigError } {
+    let found = cfg_field(node, camel, snake)?
+    let .Some(field) = found else {
+        return fallback
+    }
+    let kind = try {
+        field.kind()?
+    } catch {
+        std.json.Bad { .. } => fail config_err(.InvalidJson, "malformed JSON while reading numeric field"),
+    }
+    if kind is .Null {
+        return fallback
+    }
+    if !(kind is .Number) {
+        fail config_err(.InvalidType, "expected a numeric field")
+    }
+    let value = try {
+        field.as_u64()?
+    } catch {
+        std.json.Bad { .. } => fail config_err(.InvalidType, "expected a non-negative integer field"),
+    }
+    if value > 4294967295 {
+        fail config_err(.InvalidDimensions, "numeric field exceeds u32 range")
+    }
+    value.to_u32()
+}
+
+priv fn cfg_str_list_or(node: std.json.Cursor, camel: str, snake: str) -> Vec<str> fails { ConfigError } {
+    let out: Vec<str> = Vec.new()
+    let found = cfg_field(node, camel, snake)?
+    let .Some(field) = found else {
+        return out
+    }
+    let kind = try {
+        field.kind()?
+    } catch {
+        std.json.Bad { .. } => fail config_err(.InvalidJson, "malformed JSON while reading string list"),
+    }
+    if kind is .Null {
+        return out
+    }
+    if kind is .Str {
+        let value = try {
+            field.as_str()?
+        } catch {
+            std.json.Bad { .. } => fail config_err(.InvalidType, "expected an array of strings"),
+        }
+        out.push(value)
+        return out
+    }
+    if !(kind is .Array) {
+        fail config_err(.InvalidType, "expected an array of strings")
+    }
+    let iter = field
+    let done = false
+    while !done {
+        let next = try {
+            iter.next_elem()?
+        } catch {
+            std.json.Bad { .. } => fail config_err(.InvalidJson, "malformed JSON array"),
+        }
+        match next {
+            .Some(elem) => {
+                let ek = try {
+                    elem.kind()?
+                } catch {
+                    std.json.Bad { .. } => fail config_err(.InvalidJson, "malformed JSON array"),
+                }
+                if !(ek is .Str) {
+                    fail config_err(.InvalidType, "expected an array of strings")
+                }
+                let text = try {
+                    elem.as_str()?
+                } catch {
+                    std.json.Bad { .. } => fail config_err(.InvalidType, "expected an array of strings"),
+                }
+                out.push(text)
+            }
+            .None => {
+                done = true
+            }
+        }
+    }
+    out
+}
+
+priv fn config_validate_identifier(identifier: str) -> () fails { ConfigError } {
+    let n = identifier.len()
+    if n == 0 || n > 128 {
+        fail config_err(.InvalidIdentifier, "identifier must be between 1 and 128 characters")
+    }
+    if identifier.byte(0) == '.' || identifier.byte(n - 1) == '.' {
+        fail config_err(.InvalidIdentifier, "identifier must not start or end with a dot")
+    }
+    let parts = identifier.split(".")
+    if parts.len() < 2 {
+        fail config_err(.InvalidIdentifier, "identifier must be reverse-DNS with at least two segments")
+    }
+    let i: u64 = 0
+    while i < parts.len() {
+        let seg = parts[i]
+        let sl = seg.len()
+        if sl == 0 || sl > 64 {
+            fail config_err(.InvalidIdentifier, "identifier segments must be between 1 and 64 characters")
+        }
+        let first = seg.byte(0)
+        if !std.text.is_ascii_alpha(first) {
+            fail config_err(.InvalidIdentifier, "identifier segments must start with an ASCII letter")
+        }
+        let j: u64 = 1
+        while j < sl {
+            let b = seg.byte(j)
+            if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' {
+                fail config_err(.InvalidIdentifier, "identifier contains invalid characters")
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+priv fn config_validate_version(version: str) -> () fails { ConfigError } {
+    if version.len() == 0 {
+        fail config_err(.InvalidVersion, "version must not be empty")
+    }
+    let parts = version.split(".")
+    if parts.len() != 3 {
+        fail config_err(.InvalidVersion, "version must have major.minor.patch form")
+    }
+    let i: u64 = 0
+    while i < 3 {
+        let part = parts[i]
+        if part.len() == 0 {
+            fail config_err(.InvalidVersion, "version components must not be empty")
+        }
+        if part.len() > 1 && part.byte(0) == '0' {
+            fail config_err(.InvalidVersion, "version components must not have leading zeros")
+        }
+        if part.len() > 10 {
+            fail config_err(.InvalidVersion, "version component is too large")
+        }
+        let j: u64 = 0
+        while j < part.len() {
+            let b = part.byte(j)
+            if b < '0' || b > '9' {
+                fail config_err(.InvalidVersion, "version components must be numeric")
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+priv fn config_validate_window_label(label: str) -> () fails { ConfigError } {
+    let n = label.len()
+    if n == 0 || n > 64 {
+        fail config_err(.InvalidWindowLabel, "window label must be between 1 and 64 characters")
+    }
+    let first = label.byte(0)
+    if !std.text.is_ascii_alpha(first) && first != '_' {
+        fail config_err(.InvalidWindowLabel, "window label must start with an ASCII letter or underscore")
+    }
+    let i: u64 = 1
+    while i < n {
+        let b = label.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' {
+            fail config_err(.InvalidWindowLabel, "window label contains invalid characters")
+        }
+        i += 1
+    }
+}
+
+priv fn config_validate_window_url(url: str) -> () fails { ConfigError } {
+    let n = url.len()
+    if n > 2048 {
+        fail config_err(.InvalidWindowUrl, "window url is too long")
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = url.byte(i)
+        if b < 32 || b == 127 || b == '\\' {
+            fail config_err(.InvalidWindowUrl, "window url contains control or backslash characters")
+        }
+        i += 1
+    }
+    if url.contains("..") {
+        fail config_err(.InvalidWindowUrl, "window url must not contain parent segments")
+    }
+}
+
+priv fn config_validate_dev_url(url: str) -> () fails { ConfigError } {
+    if url.len() == 0 {
+        return
+    }
+    match try validate_dev_url_with(url, false) {
+        .Ok(_) => {}
+        .Err(err) => fail config_err(.InvalidDevUrl, "invalid dev_url: ${err.detail}"),
+    }
+}
+
+priv fn config_validate_asset_scope_entry(entry: str) -> () fails { ConfigError } {
+    let n = entry.len()
+    if n == 0 || n > 512 {
+        fail config_err(.InvalidScope, "asset protocol scope entries must be between 1 and 512 characters")
+    }
+    let first = entry.byte(0)
+    if first == '/' || first == '\\' {
+        fail config_err(.InvalidScope, "asset protocol scope entries must be relative or $$VAR anchored")
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = entry.byte(i)
+        if b < 32 || b == 127 || b == '\\' {
+            fail config_err(.InvalidScope, "asset protocol scope entries contain invalid characters")
+        }
+        i += 1
+    }
+    if entry.contains("..") {
+        fail config_err(.InvalidScope, "asset protocol scope entries must not contain parent segments")
+    }
+}
+
+priv fn config_validate_capability_name(name: str) -> () fails { ConfigError } {
+    let n = name.len()
+    if n == 0 || n > 128 {
+        fail config_err(.InvalidCapability, "capability name must be between 1 and 128 characters")
+    }
+    let first = name.byte(0)
+    if !std.text.is_ascii_alpha(first) && first != '_' {
+        fail config_err(.InvalidCapability, "capability name must start with an ASCII letter or underscore")
+    }
+    let i: u64 = 1
+    while i < n {
+        let b = name.byte(i)
+        let ok = std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == '_' || b == ':' || b == '/'
+        if !ok {
+            fail config_err(.InvalidCapability, "capability name contains invalid characters")
+        }
+        i += 1
+    }
+}
+
+priv fn config_validate_window(win: AppWindowConfig) -> () fails { ConfigError } {
+    config_validate_window_label(win.label)?
+    config_validate_window_url(win.url)?
+    if win.width == 0 || win.height == 0 {
+        fail config_err(.InvalidDimensions, "window width and height must be greater than zero")
+    }
+    if win.width > 16384 || win.height > 16384 {
+        fail config_err(.InvalidDimensions, "window width and height must not exceed 16384")
+    }
+    if win.max_width > 0 && win.max_width < win.min_width {
+        fail config_err(.InvalidDimensions, "window max_width must not be smaller than min_width")
+    }
+    if win.max_height > 0 && win.max_height < win.min_height {
+        fail config_err(.InvalidDimensions, "window max_height must not be smaller than min_height")
+    }
+    if win.min_width > 0 && win.width < win.min_width {
+        fail config_err(.InvalidDimensions, "window width must not be smaller than min_width")
+    }
+    if win.min_height > 0 && win.height < win.min_height {
+        fail config_err(.InvalidDimensions, "window height must not be smaller than min_height")
+    }
+    if win.max_width > 0 && win.width > win.max_width {
+        fail config_err(.InvalidDimensions, "window width must not exceed max_width")
+    }
+    if win.max_height > 0 && win.height > win.max_height {
+        fail config_err(.InvalidDimensions, "window height must not exceed max_height")
+    }
+}
+
+priv fn config_default_window(product_name: str) -> AppWindowConfig {
+    AppWindowConfig {
+        label: "main"
+        title: product_name.clone()
+        url: "index.html"
+        width: 800
+        height: 600
+        min_width: 0
+        min_height: 0
+        max_width: 0
+        max_height: 0
+        resizable: true
+        maximizable: true
+        minimizable: true
+        closable: true
+        fullscreen: false
+        focus: true
+        transparent: false
+        decorations: true
+        always_on_top: false
+        skip_taskbar: false
+        shadow: true
+        theme: ""
+        devtools: false
+        visible: true
+        drag_drop_enabled: true
+    }
+}
+
+priv fn config_parse_window(node: std.json.Cursor, product_name: str, index: u64) -> AppWindowConfig fails { ConfigError } {
+    let default_label = if index == 0 {
+        "main"
+    } else {
+        "window-${index}"
+    }
+    let label = cfg_str_or(node, "label", "label", default_label)?
+    let title = cfg_str_or(node, "title", "title", product_name)?
+    let url = cfg_str_or(node, "url", "url", "index.html")?
+    let width = cfg_u32_or(node, "width", "width", 800)?
+    let height = cfg_u32_or(node, "height", "height", 600)?
+    let min_width = cfg_u32_or(node, "minWidth", "min_width", 0)?
+    let min_height = cfg_u32_or(node, "minHeight", "min_height", 0)?
+    let max_width = cfg_u32_or(node, "maxWidth", "max_width", 0)?
+    let max_height = cfg_u32_or(node, "maxHeight", "max_height", 0)?
+    let resizable = cfg_bool_or(node, "resizable", "resizable", true)?
+    let maximizable = cfg_bool_or(node, "maximizable", "maximizable", true)?
+    let minimizable = cfg_bool_or(node, "minimizable", "minimizable", true)?
+    let closable = cfg_bool_or(node, "closable", "closable", true)?
+    let fullscreen = cfg_bool_or(node, "fullscreen", "fullscreen", false)?
+    let focus = cfg_bool_or(node, "focus", "focus", true)?
+    let transparent = cfg_bool_or(node, "transparent", "transparent", false)?
+    let decorations = cfg_bool_or(node, "decorations", "decorations", true)?
+    let always_on_top = cfg_bool_or(node, "alwaysOnTop", "always_on_top", false)?
+    let skip_taskbar = cfg_bool_or(node, "skipTaskbar", "skip_taskbar", false)?
+    let shadow = cfg_bool_or(node, "shadow", "shadow", true)?
+    let theme = cfg_str_or(node, "theme", "theme", "")?
+    if theme.len() > 0 && theme != "light" && theme != "dark" && theme != "system" {
+        fail config_err(.InvalidTheme, "window theme must be light, dark, or system")
+    }
+    let devtools = cfg_bool_or(node, "devtools", "devtools", false)?
+    let visible = cfg_bool_or(node, "visible", "visible", true)?
+    let drag_drop_enabled = cfg_bool_or(node, "dragDropEnabled", "drag_drop_enabled", true)?
+    let win = AppWindowConfig {
+        label: label
+        title: title
+        url: url
+        width: width
+        height: height
+        min_width: min_width
+        min_height: min_height
+        max_width: max_width
+        max_height: max_height
+        resizable: resizable
+        maximizable: maximizable
+        minimizable: minimizable
+        closable: closable
+        fullscreen: fullscreen
+        focus: focus
+        transparent: transparent
+        decorations: decorations
+        always_on_top: always_on_top
+        skip_taskbar: skip_taskbar
+        shadow: shadow
+        theme: theme
+        devtools: devtools
+        visible: visible
+        drag_drop_enabled: drag_drop_enabled
+    }
+    config_validate_window(win)?
+    win
+}
+
+priv fn config_windows_node(root: std.json.Cursor) -> Option<std.json.Cursor> fails { ConfigError } {
+    let app_opt = cfg_subobject(root, "app", "app")?
+    match app_opt {
+        .Some(app) => {
+            let windows = cfg_field(app, "windows", "windows")?
+            if windows is .Some(_) {
+                return windows
+            }
+            let window = cfg_field(app, "window", "window")?
+            if window is .Some(_) {
+                return window
+            }
+        }
+        .None => {}
+    }
+    let top_windows = cfg_field(root, "windows", "windows")?
+    if top_windows is .Some(_) {
+        return top_windows
+    }
+    cfg_field(root, "window", "window")?
+}
+
+priv fn config_parse_windows(root: std.json.Cursor, product_name: str) -> Vec<AppWindowConfig> fails { ConfigError } {
+    let out: Vec<AppWindowConfig> = Vec.new()
+    let node_opt = config_windows_node(root)?
+    let .Some(node) = node_opt else {
+        out.push(config_default_window(product_name))
+        return out
+    }
+    let kind = try {
+        node.kind()?
+    } catch {
+        std.json.Bad { .. } => fail config_err(.InvalidJson, "malformed JSON while reading windows"),
+    }
+    if kind is .Null {
+        out.push(config_default_window(product_name))
+        return out
+    }
+    if kind is .Object {
+        let win = config_parse_window(node, product_name, 0)?
+        out.push(win)
+        return out
+    }
+    if !(kind is .Array) {
+        fail config_err(.InvalidType, "windows must be an array or object")
+    }
+    let iter = node
+    let done = false
+    let index: u64 = 0
+    while !done {
+        let next = try {
+            iter.next_elem()?
+        } catch {
+            std.json.Bad { .. } => fail config_err(.InvalidJson, "malformed JSON windows array"),
+        }
+        match next {
+            .Some(elem) => {
+                let ek = try {
+                    elem.kind()?
+                } catch {
+                    std.json.Bad { .. } => fail config_err(.InvalidJson, "malformed JSON windows array"),
+                }
+                if !(ek is .Object) {
+                    fail config_err(.InvalidType, "each window entry must be an object")
+                }
+                let win = config_parse_window(elem, product_name, index)?
+                out.push(win)
+                index += 1
+            }
+            .None => {
+                done = true
+            }
+        }
+    }
+    if out.len() == 0 {
+        fail config_err(.NoWindows, "config must declare at least one window")
+    }
+    let i: u64 = 0
+    while i < out.len() {
+        let j: u64 = i + 1
+        while j < out.len() {
+            if out[i].label == out[j].label {
+                fail config_err(.DuplicateWindowLabel, "window labels must be unique")
+            }
+            j += 1
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn config_parse_build(root: std.json.Cursor) -> BuildConfig fails { ConfigError } {
+    let maybe = cfg_subobject(root, "build", "build")?
+    let .Some(build) = maybe else {
+        return BuildConfig {
+            before_dev_command: ""
+            before_build_command: ""
+            dev_url: ""
+            frontend_dist: ""
+            with_global_bloody: false
+        }
+    }
+    let before_dev_command = cfg_str_or(build, "beforeDevCommand", "before_dev_command", "")?
+    let before_build_command = cfg_str_or(build, "beforeBuildCommand", "before_build_command", "")?
+    let dev_url = cfg_str_or(build, "devUrl", "dev_url", "")?
+    let frontend_dist = cfg_str_or(build, "frontendDist", "frontend_dist", "")?
+    let with_global_bloody = cfg_bool_or(build, "withGlobalTauri", "with_global_bloody", false)?
+    config_validate_dev_url(dev_url)?
+    BuildConfig {
+        before_dev_command: before_dev_command
+        before_build_command: before_build_command
+        dev_url: dev_url
+        frontend_dist: frontend_dist
+        with_global_bloody: with_global_bloody
+    }
+}
+
+priv fn config_parse_security(root: std.json.Cursor) -> SecurityConfig fails { ConfigError } {
+    let app_opt = cfg_subobject(root, "app", "app")?
+    let from_app: Option<std.json.Cursor> = match app_opt {
+        .Some(app) => cfg_subobject(app, "security", "security")?
+        .None => .None
+    }
+    let sec = match from_app {
+        .Some(value) => value
+        .None => {
+            let top = cfg_subobject(root, "security", "security")?
+            match top {
+                .Some(value) => value
+                .None => {
+                    return SecurityConfig {
+                        csp: ""
+                        dev_csp: ""
+                        capabilities: Vec.new()
+                        asset_protocol_enabled: false
+                        asset_protocol_scope: Vec.new()
+                    }
+                }
+            }
+        }
+    }
+    let csp = cfg_str_or(sec, "csp", "csp", "")?
+    let dev_csp = cfg_str_or(sec, "devCsp", "dev_csp", "")?
+    let capabilities = cfg_str_list_or(sec, "capabilities", "capabilities")?
+    let asset_protocol_enabled = cfg_bool_or(sec, "assetProtocolEnabled", "asset_protocol_enabled", false)?
+    let asset_protocol_scope = cfg_str_list_or(sec, "assetProtocolScope", "asset_protocol_scope")?
+    let ap_opt = cfg_subobject(sec, "assetProtocol", "asset_protocol")?
+    match ap_opt {
+        .Some(ap) => {
+            asset_protocol_enabled = cfg_bool_or(ap, "enable", "enabled", asset_protocol_enabled)?
+            let nested_scope = cfg_str_list_or(ap, "scope", "scope")?
+            if nested_scope.len() > 0 {
+                asset_protocol_scope = nested_scope
+            }
+        }
+        .None => {}
+    }
+    let ci: u64 = 0
+    while ci < capabilities.len() {
+        config_validate_capability_name(capabilities[ci])?
+        ci += 1
+    }
+    let si: u64 = 0
+    while si < asset_protocol_scope.len() {
+        config_validate_asset_scope_entry(asset_protocol_scope[si])?
+        si += 1
+    }
+    SecurityConfig {
+        csp: csp
+        dev_csp: dev_csp
+        capabilities: capabilities
+        asset_protocol_enabled: asset_protocol_enabled
+        asset_protocol_scope: asset_protocol_scope
+    }
+}
+
+priv fn config_parse_bundle(root: std.json.Cursor) -> BundleConfig fails { ConfigError } {
+    let maybe = cfg_subobject(root, "bundle", "bundle")?
+    let .Some(bundle) = maybe else {
+        return BundleConfig {
+            active: true
+            targets: Vec.new()
+            icons: Vec.new()
+            resources: Vec.new()
+            external_bin: Vec.new()
+            create_updater_artifacts: false
+        }
+    }
+    let active = cfg_bool_or(bundle, "active", "active", true)?
+    let targets = cfg_str_list_or(bundle, "targets", "targets")?
+    let icons = cfg_str_list_or(bundle, "icons", "icons")?
+    let resources = cfg_str_list_or(bundle, "resources", "resources")?
+    let external_bin = cfg_str_list_or(bundle, "externalBin", "external_bin")?
+    let create_updater_artifacts = cfg_bool_or(bundle, "createUpdaterArtifacts", "create_updater_artifacts", false)?
+    BundleConfig {
+        active: active
+        targets: targets
+        icons: icons
+        resources: resources
+        external_bin: external_bin
+        create_updater_artifacts: create_updater_artifacts
+    }
+}
+
+priv fn parse_config(text: str) -> BloodyConfig fails { ConfigError } {
+    if text.len() == 0 {
+        fail config_err(.InvalidJson, "bloody-web.json is empty")
+    }
+    if text.len() > CONFIG_MAX_BYTES {
+        fail config_err(.InvalidJson, "bloody-web.json exceeds the size limit")
+    }
+    let stream = std.json.Cursor.new(text)
+    let root_doc = try {
+        stream.next_doc()?
+    } catch {
+        std.json.Bad { .. } => fail config_err(.InvalidJson, "malformed bloody-web.json"),
+    }
+    let .Some(root) = root_doc else {
+        fail config_err(.InvalidJson, "bloody-web.json is empty")
+    }
+    let trailing = try {
+        stream.next_doc()?
+    } catch {
+        std.json.Bad { .. } => fail config_err(.InvalidJson, "malformed bloody-web.json"),
+    }
+    if trailing is .Some(_) {
+        fail config_err(.TrailingData, "bloody-web.json has trailing data")
+    }
+    let kind = try {
+        root.kind()?
+    } catch {
+        std.json.Bad { .. } => fail config_err(.InvalidJson, "malformed bloody-web.json"),
+    }
+    if !(kind is .Object) {
+        fail config_err(.RootNotObject, "bloody-web.json root must be a JSON object")
+    }
+    let product_opt = cfg_opt_str(root, "productName", "product_name")?
+    let product_name = match product_opt {
+        .Some(value) => value
+        .None => cfg_req_str(root, "name", "name")?,
+    }
+    let version = cfg_req_str(root, "version", "version")?
+    config_validate_version(version)?
+    let identifier = cfg_req_str(root, "identifier", "identifier")?
+    config_validate_identifier(identifier)?
+    let main_binary_name = cfg_str_or(root, "mainBinaryName", "main_binary_name", product_name)?
+    let build = config_parse_build(root)?
+    let windows = config_parse_windows(root, product_name)?
+    let security = config_parse_security(root)?
+    let bundle = config_parse_bundle(root)?
+    BloodyConfig {
+        product_name: product_name
+        version: version
+        identifier: identifier
+        main_binary_name: main_binary_name
+        build: build
+        windows: windows
+        security: security
+        bundle: bundle
+    }
+}
+
+priv fn cross_check_capabilities(config: BloodyConfig, declared_caps: [str]) -> () fails { ConfigError } {
+    let i: u64 = 0
+    while i < config.security.capabilities.len() {
+        let requested = config.security.capabilities[i].clone()
+        let found = false
+        let j: u64 = 0
+        while j < declared_caps.len() {
+            if declared_caps[j] == requested {
+                found = true
+                break
+            }
+            j += 1
+        }
+        if !found {
+            fail config_err(.CapabilityNotDeclared, "bloody-web.json requests capability \"${requested}\" but package.blood caps does not declare it")
+        }
+        i += 1
+    }
+}
+
+priv fn load_config(path: str) -> BloodyConfig needs { std.sys.Fs } fails { ConfigError } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail config_err(.IoFailed, "failed to read bloody-web.json"),
+        std.Malformed { .. } => fail config_err(.IoFailed, "bloody-web.json is not valid UTF-8"),
+    }
+    parse_config(text)?
+}

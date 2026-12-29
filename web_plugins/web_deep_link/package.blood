@@ -1,0 +1,10 @@
+// Deep link capability plugin manifest with no host capabilities and pure stubs.
+Package {
+    name: "web_deep_link"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "web_core" }
+    ]
+}

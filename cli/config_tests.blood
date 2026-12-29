@@ -1,0 +1,336 @@
+// Headless tests for the bloody-web.json schema parser, validation, and capability cross-checker.
+namespace cli
+
+@budget(max_heap_allocs: 0)
+priv fn config_test_window_label_ok(label: str) -> bool {
+    match try config_validate_window_label(label) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn config_test_parse_fails_with(text: str, expected: ConfigErrorKind) -> bool {
+    match try parse_config(text) {
+        .Ok(_) => false
+        .Err(err) => err.kind == expected
+    }
+}
+
+priv fn config_test_ident_json(ident: str) -> str {
+    "{\"productName\":\"App\",\"version\":\"1.0.0\",\"identifier\":\"${ident}\"}"
+}
+
+priv fn config_test_version_json(ver: str) -> str {
+    "{\"productName\":\"App\",\"version\":\"${ver}\",\"identifier\":\"com.example.app\"}"
+}
+
+priv fn config_test_windows_json(windows: str) -> str {
+    "{\"productName\":\"App\",\"version\":\"1.0.0\",\"identifier\":\"com.example.app\",\"app\":{\"windows\":${windows}}}"
+}
+
+priv fn config_test_dev_url_json(url: str) -> str {
+    "{\"productName\":\"App\",\"version\":\"1.0.0\",\"identifier\":\"com.example.app\",\"build\":{\"devUrl\":\"${url}\"}}"
+}
+
+priv fn config_test_scope_json(entry: str) -> str {
+    "{\"productName\":\"App\",\"version\":\"1.0.0\",\"identifier\":\"com.example.app\",\"app\":{\"security\":{\"assetProtocol\":{\"enable\":true,\"scope\":[\"${entry}\"]}}}}"
+}
+
+priv fn config_test_cap_json(cap: str) -> str {
+    "{\"productName\":\"App\",\"version\":\"1.0.0\",\"identifier\":\"com.example.app\",\"app\":{\"security\":{\"capabilities\":[\"${cap}\"]}}}"
+}
+
+priv fn config_test_capabilities_json() -> str {
+    "{\"productName\":\"App\",\"version\":\"1.0.0\",\"identifier\":\"com.example.app\",\"app\":{\"security\":{\"capabilities\":[\"fs.read\",\"net.http\"]}}}"
+}
+
+priv fn config_test_full_json() -> str {
+    let out = "{"
+    out.push("\"productName\":\"Bloody Demo\",")
+    out.push("\"version\":\"1.2.3\",")
+    out.push("\"identifier\":\"com.bloody.demo\",")
+    out.push("\"mainBinaryName\":\"bloody-demo\",")
+    out.push("\"build\":{")
+    out.push("\"beforeDevCommand\":\"npm run dev\",")
+    out.push("\"beforeBuildCommand\":\"npm run build\",")
+    out.push("\"devUrl\":\"http://localhost:5173\",")
+    out.push("\"frontendDist\":\"../dist\",")
+    out.push("\"withGlobalTauri\":true},")
+    out.push("\"app\":{\"windows\":[")
+    out.push("{\"label\":\"main\",\"title\":\"Demo Window\",\"url\":\"index.html\",")
+    out.push("\"width\":1024,\"height\":768,\"minWidth\":320,\"minHeight\":240,\"maxWidth\":1920,\"maxHeight\":1080,")
+    out.push("\"resizable\":false,\"maximizable\":false,\"minimizable\":false,\"closable\":false,")
+    out.push("\"fullscreen\":true,\"focus\":false,\"transparent\":true,\"decorations\":false,")
+    out.push("\"alwaysOnTop\":true,\"skipTaskbar\":true,\"shadow\":false,\"theme\":\"dark\",")
+    out.push("\"devtools\":true,\"visible\":false,\"dragDropEnabled\":false},")
+    out.push("{\"label\":\"prefs\",\"title\":\"Preferences\"}],")
+    out.push("\"security\":{\"csp\":\"default-src 'self'\",\"devCsp\":\"default-src 'self' http://localhost:5173\",")
+    out.push("\"capabilities\":[\"fs.read\",\"net.http\"],")
+    out.push("\"assetProtocol\":{\"enable\":true,\"scope\":[\"$$APPDATA/**\",\"assets/**\"]}}},")
+    out.push("\"bundle\":{\"active\":false,\"targets\":[\"dmg\",\"app\"],")
+    out.push("\"icons\":[\"icons/32x32.png\",\"icons/icon.icns\"],")
+    out.push("\"resources\":[\"assets/**\"],\"externalBin\":[\"binaries/helper\"],")
+    out.push("\"createUpdaterArtifacts\":true}}")
+    out
+}
+
+test "parses full Tauri v2 bloody-web.json schema" {
+    let config = parse_config(config_test_full_json())?
+    assert config.product_name == "Bloody Demo"
+    assert config.version == "1.2.3"
+    assert config.identifier == "com.bloody.demo"
+    assert config.main_binary_name == "bloody-demo"
+    assert config.build.before_dev_command == "npm run dev"
+    assert config.build.before_build_command == "npm run build"
+    assert config.build.dev_url == "http://localhost:5173"
+    assert config.build.frontend_dist == "../dist"
+    assert config.build.with_global_bloody
+    assert config.windows.len() == 2
+    assert config.windows[0].label == "main"
+    assert config.windows[0].title == "Demo Window"
+    assert config.windows[0].url == "index.html"
+    assert config.windows[0].width == 1024
+    assert config.windows[0].height == 768
+    assert config.windows[0].min_width == 320
+    assert config.windows[0].min_height == 240
+    assert config.windows[0].max_width == 1920
+    assert config.windows[0].max_height == 1080
+    assert !config.windows[0].resizable
+    assert !config.windows[0].maximizable
+    assert !config.windows[0].minimizable
+    assert !config.windows[0].closable
+    assert config.windows[0].fullscreen
+    assert !config.windows[0].focus
+    assert config.windows[0].transparent
+    assert !config.windows[0].decorations
+    assert config.windows[0].always_on_top
+    assert config.windows[0].skip_taskbar
+    assert !config.windows[0].shadow
+    assert config.windows[0].theme == "dark"
+    assert config.windows[0].devtools
+    assert !config.windows[0].visible
+    assert !config.windows[0].drag_drop_enabled
+    assert config.windows[1].label == "prefs"
+    assert config.windows[1].title == "Preferences"
+    assert config.windows[1].url == "index.html"
+    assert config.windows[1].width == 800
+    assert config.windows[1].height == 600
+    assert config.windows[1].min_width == 0
+    assert config.windows[1].max_width == 0
+    assert config.windows[1].resizable
+    assert config.windows[1].maximizable
+    assert config.windows[1].minimizable
+    assert config.windows[1].closable
+    assert !config.windows[1].fullscreen
+    assert config.windows[1].focus
+    assert !config.windows[1].transparent
+    assert config.windows[1].decorations
+    assert !config.windows[1].always_on_top
+    assert !config.windows[1].skip_taskbar
+    assert config.windows[1].shadow
+    assert config.windows[1].theme == ""
+    assert !config.windows[1].devtools
+    assert config.windows[1].visible
+    assert config.windows[1].drag_drop_enabled
+    assert config.security.csp == "default-src 'self'"
+    assert config.security.dev_csp == "default-src 'self' http://localhost:5173"
+    assert config.security.capabilities.len() == 2
+    assert config.security.capabilities[0] == "fs.read"
+    assert config.security.capabilities[1] == "net.http"
+    assert config.security.asset_protocol_enabled
+    assert config.security.asset_protocol_scope.len() == 2
+    assert config.security.asset_protocol_scope[0] == "$$APPDATA/**"
+    assert config.security.asset_protocol_scope[1] == "assets/**"
+    assert !config.bundle.active
+    assert config.bundle.targets.len() == 2
+    assert config.bundle.targets[0] == "dmg"
+    assert config.bundle.targets[1] == "app"
+    assert config.bundle.icons.len() == 2
+    assert config.bundle.icons[0] == "icons/32x32.png"
+    assert config.bundle.resources.len() == 1
+    assert config.bundle.resources[0] == "assets/**"
+    assert config.bundle.external_bin.len() == 1
+    assert config.bundle.external_bin[0] == "binaries/helper"
+    assert config.bundle.create_updater_artifacts
+}
+
+test "parses snake_case aliases and fills defaults" {
+    let text = "{\"product_name\":\"Snake App\",\"version\":\"0.1.0\",\"identifier\":\"io.example.snake\",\"build\":{\"dev_url\":\"\",\"with_global_bloody\":false},\"app\":{\"windows\":[{\"label\":\"_win\",\"url\":\"panel.html\"}],\"security\":{\"asset_protocol_enabled\":true,\"asset_protocol_scope\":[\"data/**\"],\"capabilities\":[\"fs.read\"]}},\"bundle\":{\"targets\":\"all\"}}"
+    let config = parse_config(text)?
+    assert config.product_name == "Snake App"
+    assert config.main_binary_name == "Snake App"
+    assert config.version == "0.1.0"
+    assert config.identifier == "io.example.snake"
+    assert config.build.before_dev_command == ""
+    assert config.build.before_build_command == ""
+    assert config.build.dev_url == ""
+    assert config.build.frontend_dist == ""
+    assert !config.build.with_global_bloody
+    assert config.windows.len() == 1
+    assert config.windows[0].label == "_win"
+    assert config.windows[0].title == "Snake App"
+    assert config.windows[0].url == "panel.html"
+    assert config.security.csp == ""
+    assert config.security.dev_csp == ""
+    assert config.security.capabilities.len() == 1
+    assert config.security.capabilities[0] == "fs.read"
+    assert config.security.asset_protocol_enabled
+    assert config.security.asset_protocol_scope.len() == 1
+    assert config.security.asset_protocol_scope[0] == "data/**"
+    assert config.bundle.active
+    assert config.bundle.targets.len() == 1
+    assert config.bundle.targets[0] == "all"
+    assert !config.bundle.create_updater_artifacts
+}
+
+test "minimal config synthesizes a default window and legacy name alias" {
+    let config = parse_config("{\"productName\":\"Min\",\"version\":\"1.0.0\",\"identifier\":\"com.min.app\"}")?
+    assert config.product_name == "Min"
+    assert config.windows.len() == 1
+    assert config.windows[0].label == "main"
+    assert config.windows[0].title == "Min"
+    assert config.windows[0].width == 800
+    assert config.windows[0].height == 600
+    assert config.windows[0].resizable
+    assert config.windows[0].visible
+    assert config.windows[0].drag_drop_enabled
+    assert config.build.dev_url == ""
+    assert config.bundle.active
+    assert config.security.capabilities.len() == 0
+    let legacy = parse_config("{\"name\":\"Legacy\",\"version\":\"1.0.0\",\"identifier\":\"com.legacy.app\"}")?
+    assert legacy.product_name == "Legacy"
+    assert legacy.main_binary_name == "Legacy"
+}
+
+test "window label validation is zero allocation on the valid path" {
+    assert config_test_window_label_ok("main_window-1")
+}
+
+test "accepts valid reverse-DNS identifiers" {
+    let config = parse_config(config_test_ident_json("com.example.app"))?
+    assert config.identifier == "com.example.app"
+    let hyphen = parse_config(config_test_ident_json("io.bloody-web.app_2"))?
+    assert hyphen.identifier == "io.bloody-web.app_2"
+}
+
+test "rejects invalid identifiers" {
+    let bads: Vec<str> = ["nodot", "com..example", ".com.example", "com.example.", "com.1example", "com.exa mple", "com/example", ""]
+    for bad in bads {
+        assert config_test_parse_fails_with(config_test_ident_json(bad), .InvalidIdentifier)
+    }
+}
+
+test "rejects invalid versions" {
+    let bads: Vec<str> = ["1.0", "1.0.0.0", "01.0.0", "1.a.0", "", "1.0.-1", "1.0.0 ", "1.0.00"]
+    for bad in bads {
+        assert config_test_parse_fails_with(config_test_version_json(bad), .InvalidVersion)
+    }
+    assert config_test_parse_fails_with("{\"productName\":\"A\",\"identifier\":\"com.a.b\"}", .MissingField)
+    assert config_test_parse_fails_with("{\"productName\":\"A\",\"version\":\"1.0.0\"}", .MissingField)
+}
+
+test "validates window labels for safety and uniqueness" {
+    assert config_test_parse_fails_with(config_test_windows_json("[{\"label\":\"\"}]"), .InvalidWindowLabel)
+    assert config_test_parse_fails_with(config_test_windows_json("[{\"label\":\"bad label\"}]"), .InvalidWindowLabel)
+    assert config_test_parse_fails_with(config_test_windows_json("[{\"label\":\"1bad\"}]"), .InvalidWindowLabel)
+    assert config_test_parse_fails_with(config_test_windows_json("[{\"label\":\"bad/slash\"}]"), .InvalidWindowLabel)
+    assert config_test_parse_fails_with(config_test_windows_json("[{\"label\":\"main\"},{\"label\":\"main\"}]"), .DuplicateWindowLabel)
+    assert config_test_parse_fails_with(config_test_windows_json("[]"), .NoWindows)
+    let ok = parse_config(config_test_windows_json("[{\"label\":\"main\"},{\"label\":\"prefs\"}]"))?
+    assert ok.windows.len() == 2
+    assert ok.windows[1].label == "prefs"
+    let single = parse_config(config_test_windows_json("{\"label\":\"only\"}"))?
+    assert single.windows.len() == 1
+    assert single.windows[0].label == "only"
+}
+
+test "validates dev_url schemes and locality" {
+    let ok = parse_config(config_test_dev_url_json("http://localhost:5173"))?
+    assert ok.build.dev_url == "http://localhost:5173"
+    let empty = parse_config(config_test_dev_url_json(""))?
+    assert empty.build.dev_url == ""
+    assert config_test_parse_fails_with(config_test_dev_url_json("http://192.168.1.20:5173"), .InvalidDevUrl)
+    assert config_test_parse_fails_with(config_test_dev_url_json("ftp://localhost:21"), .InvalidDevUrl)
+    assert config_test_parse_fails_with(config_test_dev_url_json("localhost:5173"), .InvalidDevUrl)
+}
+
+test "validates asset protocol scope entries" {
+    let ok = parse_config(config_test_scope_json("$$RESOURCE/**"))?
+    assert ok.security.asset_protocol_scope.len() == 1
+    assert ok.security.asset_protocol_scope[0] == "$$RESOURCE/**"
+    assert config_test_parse_fails_with(config_test_scope_json("../secret"), .InvalidScope)
+    assert config_test_parse_fails_with(config_test_scope_json("/etc/passwd"), .InvalidScope)
+    assert config_test_parse_fails_with(config_test_scope_json(""), .InvalidScope)
+}
+
+test "validates window themes and dimensions" {
+    assert config_test_parse_fails_with(config_test_windows_json("[{\"label\":\"main\",\"theme\":\"neon\"}]"), .InvalidTheme)
+    let light = parse_config(config_test_windows_json("[{\"label\":\"main\",\"theme\":\"light\"}]"))?
+    assert light.windows[0].theme == "light"
+    assert config_test_parse_fails_with(config_test_windows_json("[{\"label\":\"main\",\"width\":0}]"), .InvalidDimensions)
+    assert config_test_parse_fails_with(config_test_windows_json("[{\"label\":\"main\",\"width\":20000}]"), .InvalidDimensions)
+    assert config_test_parse_fails_with(config_test_windows_json("[{\"label\":\"main\",\"width\":320,\"minWidth\":640}]"), .InvalidDimensions)
+    assert config_test_parse_fails_with(config_test_windows_json("[{\"label\":\"main\",\"minWidth\":600,\"maxWidth\":400}]"), .InvalidDimensions)
+    assert config_test_parse_fails_with(config_test_windows_json("[{\"label\":\"main\",\"width\":1024,\"maxWidth\":800}]"), .InvalidDimensions)
+    assert config_test_parse_fails_with(config_test_windows_json("[{\"label\":\"main\",\"width\":-1}]"), .InvalidType)
+    assert config_test_parse_fails_with(config_test_windows_json("[{\"label\":\"main\",\"width\":5000000000}]"), .InvalidDimensions)
+}
+
+test "rejects malformed and mistyped JSON" {
+    assert config_test_parse_fails_with("", .InvalidJson)
+    assert config_test_parse_fails_with("not json", .InvalidJson)
+    assert config_test_parse_fails_with("[]", .RootNotObject)
+    let trailing = "{\"productName\":\"A\",\"version\":\"1.0.0\",\"identifier\":\"com.a.b\"}{}"
+    assert config_test_parse_fails_with(trailing, .TrailingData)
+    assert config_test_parse_fails_with("{\"productName\":123,\"version\":\"1.0.0\",\"identifier\":\"com.a.b\"}", .InvalidType)
+    assert config_test_parse_fails_with(config_test_windows_json("[{\"label\":\"main\",\"resizable\":\"yes\"}]"), .InvalidType)
+    assert config_test_parse_fails_with(config_test_windows_json("\"nope\""), .InvalidType)
+    assert config_test_parse_fails_with(config_test_windows_json("[\"nope\"]"), .InvalidType)
+}
+
+test "validates capability names" {
+    let ok = parse_config(config_test_cap_json("fs.read"))?
+    assert ok.security.capabilities[0] == "fs.read"
+    assert config_test_parse_fails_with(config_test_cap_json("bad cap"), .InvalidCapability)
+    assert config_test_parse_fails_with(config_test_cap_json(""), .InvalidCapability)
+    assert config_test_parse_fails_with(config_test_cap_json("1cap"), .InvalidCapability)
+    assert config_test_parse_fails_with(config_test_cap_json("bad$$cap"), .InvalidCapability)
+}
+
+test "cross_check_capabilities rejects undeclared capabilities" {
+    let config = parse_config(config_test_capabilities_json())?
+    let declared: Vec<str> = ["fs.read", "net.http"]
+    match try cross_check_capabilities(config, declared) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+    let config_partial = parse_config(config_test_capabilities_json())?
+    let partial: Vec<str> = ["fs.read"]
+    match try cross_check_capabilities(config_partial, partial) {
+        .Ok(_) => assert false
+        .Err(err) => {
+            assert err.kind == .CapabilityNotDeclared
+            assert err.detail.contains("net.http")
+        }
+    }
+    let config_empty = parse_config("{\"productName\":\"App\",\"version\":\"1.0.0\",\"identifier\":\"com.example.app\"}")?
+    let none: Vec<str> = []
+    match try cross_check_capabilities(config_empty, none) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+}
+
+test "load_config reads bloody-web.json through the filesystem" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("app")?
+        std.sys.Fs.write("app/bloody-web.json", std.bytes.of_str("{\"productName\":\"Loaded\",\"version\":\"2.0.0\",\"identifier\":\"com.loaded.app\"}"))?
+        let config = load_config("app/bloody-web.json")?
+        assert config.product_name == "Loaded"
+        assert config.version == "2.0.0"
+        match try load_config("app/missing.json") {
+            .Ok(_) => assert false
+            .Err(err) => assert err.kind == .IoFailed
+        }
+    }
+}

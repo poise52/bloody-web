@@ -10,13 +10,15 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "bloody": "bloody-web"
   },
   "dependencies": {
-    "@bloody-web/api": "file:../../sdk"
+    "@bloody-web/api": "^0.1.0"
   },
   "devDependencies": {
-    "typescript": "^7.1.2",
+    "@bloody-web/cli": "^0.1.0",
+    "typescript": "^5.9.3",
     "vite": "^8.4.6"
   }
 }

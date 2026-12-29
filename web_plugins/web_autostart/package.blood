@@ -1,0 +1,10 @@
+// Autostart capability plugin manifest with manifest-gated Fs access and pure stubs.
+Package {
+    name: "web_autostart"
+    version: "0.1.0"
+    caps: [.Fs]
+    test_caps: []
+    deps: [
+        Dep { name: "web_core" }
+    ]
+}

@@ -1,0 +1,290 @@
+// Typed state registry keyed by type and slot plus bidirectional window label map.
+namespace web_core
+
+pub const MAX_STATE_VALUE_LEN: u64 = 65_536
+pub const MAX_STATE_NAME_LEN: u64 = 128
+pub const MAX_WINDOW_LABEL_LEN: u64 = 128
+
+pub struct StateEntry {
+    pub type_name: str
+    pub slot: str
+    pub value: str
+    pub version: u64
+}
+
+pub struct StateEdit {
+    pub type_name: str
+    pub slot: str
+    pub value: str
+    pub version: u64
+}
+
+pub struct StateRegistry {
+    priv entries: Vec<StateEntry>
+}
+
+pub struct WindowEntry {
+    pub window_id: u64
+    pub label: str
+}
+
+pub struct WindowRegistry {
+    priv entries: Vec<WindowEntry>
+}
+
+priv fn state_safe_name(raw: str, limit: u64) -> bool {
+    let n = raw.len()
+    if n == 0 || n > limit {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        let alpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        let digit = b >= 48 && b <= 57
+        let punct = b == 46 || b == 95 || b == 45 || b == 58 || b == 47
+        if !alpha && !digit && !punct {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn state_find_index(r: StateRegistry, type_name: str, slot: str) -> Option<u64> {
+    let i: u64 = 0
+    let n = r.entries.len()
+    while i < n {
+        if r.entries[i].type_name == type_name && r.entries[i].slot == slot {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn StateRegistry.new() -> StateRegistry {
+    StateRegistry { entries: [] }
+}
+
+pub fn StateRegistry.len(r: StateRegistry) -> u64 {
+    r.entries.len()
+}
+
+pub fn StateRegistry.has(r: StateRegistry, type_name: str, slot: str) -> bool {
+    let found = state_find_index(r, type_name, slot)
+    if found is .Some(_) {
+        return true
+    }
+    false
+}
+
+pub fn StateRegistry.register(
+    mut r: StateRegistry,
+    type_name: str,
+    slot: str,
+    initial: str,
+) -> bool {
+    if !state_safe_name(type_name, MAX_STATE_NAME_LEN) || !state_safe_name(slot, MAX_STATE_NAME_LEN) {
+        return false
+    }
+    if initial.len() > MAX_STATE_VALUE_LEN {
+        return false
+    }
+    let existing = state_find_index(r, type_name, slot)
+    if existing is .Some(_) {
+        return false
+    }
+    r.entries.push(StateEntry {
+        type_name: type_name.clone()
+        slot: slot.clone()
+        value: initial.clone()
+        version: 0
+    })
+    true
+}
+
+pub fn StateRegistry.borrow(r: StateRegistry, type_name: str, slot: str) -> Option<str> {
+    let found = state_find_index(r, type_name, slot)
+    let .Some(i) = found else { return .None }
+    .Some(r.entries[i].value.clone())
+}
+
+pub fn StateRegistry.borrow_entry(r: StateRegistry, type_name: str, slot: str) -> Option<StateEntry> {
+    let found = state_find_index(r, type_name, slot)
+    let .Some(i) = found else { return .None }
+    let entry = r.entries[i]
+    .Some(StateEntry {
+        type_name: entry.type_name.clone()
+        slot: entry.slot.clone()
+        value: entry.value.clone()
+        version: entry.version
+    })
+}
+
+pub fn StateRegistry.borrow_mut(r: StateRegistry, type_name: str, slot: str) -> Option<StateEdit> {
+    let found = state_find_index(r, type_name, slot)
+    let .Some(i) = found else { return .None }
+    let entry = r.entries[i]
+    .Some(StateEdit {
+        type_name: entry.type_name.clone()
+        slot: entry.slot.clone()
+        value: entry.value.clone()
+        version: entry.version
+    })
+}
+
+pub fn StateRegistry.commit(mut r: StateRegistry, edit: StateEdit) -> bool {
+    if edit.value.len() > MAX_STATE_VALUE_LEN {
+        return false
+    }
+    let found = state_find_index(r, edit.type_name, edit.slot)
+    let .Some(i) = found else { return false }
+    if r.entries[i].version != edit.version {
+        return false
+    }
+    r.entries[i].value = edit.value.clone()
+    r.entries[i].version = r.entries[i].version + 1
+    true
+}
+
+pub fn StateRegistry.update(mut r: StateRegistry, type_name: str, slot: str, value: str) -> bool {
+    if value.len() > MAX_STATE_VALUE_LEN {
+        return false
+    }
+    let found = state_find_index(r, type_name, slot)
+    let .Some(i) = found else { return false }
+    r.entries[i].value = value.clone()
+    r.entries[i].version = r.entries[i].version + 1
+    true
+}
+
+pub fn StateRegistry.remove(mut r: StateRegistry, type_name: str, slot: str) -> bool {
+    let found = state_find_index(r, type_name, slot)
+    let .Some(i) = found else { return false }
+    let removed = try {
+        r.entries.swap_remove(i)?
+    } catch {
+        std.NotFound { .. } => return false
+    }
+    removed.type_name == type_name && removed.slot == slot
+}
+
+pub fn WindowRegistry.new() -> WindowRegistry {
+    WindowRegistry { entries: [] }
+}
+
+pub fn WindowRegistry.len(w: WindowRegistry) -> u64 {
+    w.entries.len()
+}
+
+pub fn WindowRegistry.register(mut w: WindowRegistry, label: str, window_id: u64) -> bool {
+    if window_id == 0 || !state_safe_name(label, MAX_WINDOW_LABEL_LEN) {
+        return false
+    }
+    let i: u64 = 0
+    let n = w.entries.len()
+    while i < n {
+        if w.entries[i].window_id == window_id || w.entries[i].label == label {
+            return false
+        }
+        i = i + 1
+    }
+    w.entries.push(WindowEntry {
+        window_id: window_id
+        label: label.clone()
+    })
+    true
+}
+
+pub fn WindowRegistry.get_by_label(w: WindowRegistry, label: str) -> Option<u64> {
+    if label.len() == 0 {
+        return .None
+    }
+    let i: u64 = 0
+    let n = w.entries.len()
+    while i < n {
+        if w.entries[i].label == label {
+            return .Some(w.entries[i].window_id)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn WindowRegistry.label_for(w: WindowRegistry, window_id: u64) -> Option<str> {
+    if window_id == 0 {
+        return .None
+    }
+    let i: u64 = 0
+    let n = w.entries.len()
+    while i < n {
+        if w.entries[i].window_id == window_id {
+            return .Some(w.entries[i].label.clone())
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn WindowRegistry.all_labels(w: WindowRegistry) -> Vec<str> {
+    let labels = Vec.new<str>()
+    let i: u64 = 0
+    while i < w.entries.len() {
+        labels.push(w.entries[i].label.clone())
+        i = i + 1
+    }
+    labels
+}
+
+pub fn WindowRegistry.all_window_ids(w: WindowRegistry) -> Vec<u64> {
+    let ids = Vec.new<u64>()
+    let i: u64 = 0
+    while i < w.entries.len() {
+        ids.push(w.entries[i].window_id)
+        i = i + 1
+    }
+    ids
+}
+
+pub fn WindowRegistry.unregister(mut w: WindowRegistry, window_id: u64) -> bool {
+    if window_id == 0 {
+        return false
+    }
+    let idx: Option<u64> = .None
+    let i: u64 = 0
+    while i < w.entries.len() {
+        if idx is .None && w.entries[i].window_id == window_id {
+            idx = .Some(i)
+        }
+        i = i + 1
+    }
+    let .Some(found) = idx else { return false }
+    let removed = try {
+        w.entries.swap_remove(found)?
+    } catch {
+        std.NotFound { .. } => return false
+    }
+    removed.window_id == window_id
+}
+
+pub fn WindowRegistry.unregister_label(mut w: WindowRegistry, label: str) -> bool {
+    if label.len() == 0 {
+        return false
+    }
+    let idx: Option<u64> = .None
+    let i: u64 = 0
+    while i < w.entries.len() {
+        if idx is .None && w.entries[i].label == label {
+            idx = .Some(i)
+        }
+        i = i + 1
+    }
+    let .Some(found) = idx else { return false }
+    let removed = try {
+        w.entries.swap_remove(found)?
+    } catch {
+        std.NotFound { .. } => return false
+    }
+    removed.label == label
+}

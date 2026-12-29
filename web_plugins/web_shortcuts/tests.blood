@@ -1,0 +1,225 @@
+// Headless tests for shortcut parsing, conflict rejection, and register lifecycle.
+namespace web_shortcuts
+
+priv fn tests_sc_rejected(raw: str) -> bool {
+    try {
+        let _ = parse_shortcut(raw)?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+}
+
+priv fn tests_sc_conflict(mut registry: ShortcutRegistry, spec: ShortcutSpec) -> bool {
+    try {
+        ShortcutRegistry.register(mut registry, spec)?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+}
+
+priv fn tests_sc_modifier_equals(token: str, expected: u32) -> bool {
+    match shortcuts_modifier_bit(token) {
+        .Some(value) => value == expected
+        .None => false
+    }
+}
+
+priv fn tests_sc_validators_clean() -> bool {
+    tests_sc_modifier_equals("Ctrl", MOD_CTRL)
+        && tests_sc_modifier_equals("Shift", MOD_SHIFT)
+        && shortcuts_modifier_bit("Hyper") is .None
+        && shortcuts_is_ascii_alpha('K')
+        && shortcuts_is_ascii_digit('4')
+        && shortcuts_is_ascii_alnum('7')
+        && !shortcuts_is_ascii_alnum('!')
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tests_sc_hot_validators_zero_alloc() -> bool {
+    tests_sc_validators_clean()
+}
+
+test "shortcut string helpers stay zero allocation on safe inputs" {
+    assert tests_sc_hot_validators_zero_alloc()
+}
+
+test "parse_shortcut accepts CmdOrCtrl+Shift+K with canonical normalization" {
+    let spec = parse_shortcut("CmdOrCtrl+Shift+K")?
+    assert spec.modifiers.bits == (cmd_or_ctrl_bit() | MOD_SHIFT)
+    assert spec.key == "K"
+    if std.os.target() is .MacOs {
+        assert spec.normalized == "Shift+Super+K"
+    } else {
+        assert spec.normalized == "Ctrl+Shift+K"
+    }
+    let reordered = parse_shortcut("Shift+CmdOrCtrl+k")?
+    assert reordered.key == "K"
+    assert reordered.normalized == spec.normalized
+    assert reordered.modifiers == spec.modifiers
+}
+
+test "parse_shortcut accepts Alt+F4 and function keys" {
+    let spec = parse_shortcut("Alt+F4")?
+    assert spec.modifiers.alt()
+    assert !spec.modifiers.ctrl()
+    assert !spec.modifiers.shift()
+    assert !spec.modifiers.super()
+    assert spec.key == "F4"
+    assert spec.normalized == "Alt+F4"
+    let f12 = parse_shortcut("Ctrl+f12")?
+    assert f12.key == "F12"
+    assert f12.normalized == "Ctrl+F12"
+    let f24 = parse_shortcut("Shift+F24")?
+    assert f24.key == "F24"
+    assert f24.normalized == "Shift+F24"
+    let named = parse_shortcut("Ctrl+Shift+space")?
+    assert named.key == "Space"
+    assert named.normalized == "Ctrl+Shift+Space"
+    let alias = parse_shortcut("Control+Return")?
+    assert alias.normalized == "Ctrl+Enter"
+}
+
+test "parse_shortcut rejects malformed shortcut strings" {
+    assert tests_sc_rejected("")
+    assert tests_sc_rejected("K")
+    assert tests_sc_rejected("Ctrl")
+    assert tests_sc_rejected("Ctrl+")
+    assert tests_sc_rejected("+K")
+    assert tests_sc_rejected("Ctrl+Ctrl+K")
+    assert tests_sc_rejected("Ctrl+Control+K")
+    assert tests_sc_rejected("Shift+Shift+K")
+    assert tests_sc_rejected("CmdOrCtrl+CmdOrCtrl+K")
+    assert tests_sc_rejected("Hyper+K")
+    assert tests_sc_rejected("Ctrl+Hyper+K")
+    assert tests_sc_rejected("Ctrl+!")
+    assert tests_sc_rejected("Ctrl+F25")
+    assert tests_sc_rejected("Ctrl+F01")
+    assert tests_sc_rejected("Ctrl+F0")
+    assert tests_sc_rejected("Ctrl+K\n")
+    assert tests_sc_rejected("Ctrl+\x00K")
+    assert tests_sc_rejected("Ctrl K")
+    let long_raw = "Ctrl+Ctrl+Ctrl+Ctrl+Ctrl+Ctrl+Ctrl+Ctrl+Ctrl+Ctrl+Ctrl+Ctrl+Ctrl+K"
+    assert long_raw.len() > MAX_SHORTCUT_BYTES
+    assert tests_sc_rejected(long_raw)
+}
+
+test "ShortcutRegistry rejects duplicate normalized shortcuts" {
+    let registry = ShortcutRegistry.new()
+    let first = parse_shortcut("Ctrl+Shift+K")?
+    ShortcutRegistry.register(mut registry, first)?
+    assert ShortcutRegistry.len(registry) == 1
+    let same_order = parse_shortcut("Shift+Ctrl+k")?
+    assert same_order.normalized == first.normalized
+    assert tests_sc_conflict(mut registry, same_order)
+    let alias = parse_shortcut("Control+Shift+K")?
+    assert alias.normalized == first.normalized
+    assert tests_sc_conflict(mut registry, alias)
+    let other_key = parse_shortcut("Ctrl+Shift+J")?
+    ShortcutRegistry.register(mut registry, other_key)?
+    assert ShortcutRegistry.len(registry) == 2
+    let resolved = parse_shortcut("CmdOrCtrl+O")?
+    ShortcutRegistry.register(mut registry, resolved)?
+    let explicit_raw = if std.os.target() is .MacOs {
+        "Super+O"
+    } else {
+        "Ctrl+O"
+    }
+    let explicit = parse_shortcut(explicit_raw)?
+    assert explicit.normalized == resolved.normalized
+    assert tests_sc_conflict(mut registry, explicit)
+}
+
+test "ShortcutRegistry unregisters entries and clears all" {
+    let registry = ShortcutRegistry.new()
+    let first = parse_shortcut("Alt+F4")?
+    let second = parse_shortcut("Ctrl+Shift+K")?
+    ShortcutRegistry.register(mut registry, first)?
+    ShortcutRegistry.register(mut registry, second)?
+    assert ShortcutRegistry.is_registered(registry, first.normalized)
+    match ShortcutRegistry.lookup(registry, second.normalized) {
+        .Some(found) => assert found.key == "K"
+        .None => assert false
+    }
+    assert ShortcutRegistry.unregister(mut registry, first.normalized)
+    assert !ShortcutRegistry.is_registered(registry, first.normalized)
+    assert !ShortcutRegistry.unregister(mut registry, first.normalized)
+    assert ShortcutRegistry.is_registered(registry, second.normalized)
+    ShortcutRegistry.unregister_all(mut registry)
+    assert ShortcutRegistry.len(registry) == 0
+    assert !ShortcutRegistry.is_registered(registry, second.normalized)
+}
+
+test "ShortcutRegistry rejects forged shortcut specs" {
+    let registry = ShortcutRegistry.new()
+    let invalid_bits = ShortcutSpec {
+        modifiers: ModifierBits { bits: 0 }
+        key: "K"
+        normalized: "K"
+    }
+    assert tests_sc_conflict(mut registry, invalid_bits)
+    let forged = ShortcutSpec {
+        modifiers: parse_shortcut("Alt+F4")?.modifiers
+        key: "K"
+        normalized: "Alt+F4"
+    }
+    assert tests_sc_conflict(mut registry, forged)
+    let bad_key = ShortcutSpec {
+        modifiers: ModifierBits { bits: MOD_CTRL }
+        key: "!"
+        normalized: "Ctrl+!"
+    }
+    assert tests_sc_conflict(mut registry, bad_key)
+    assert ShortcutRegistry.len(registry) == 0
+}
+
+test "GlobalShortcutStub register unregister and conflict lifecycle" {
+    provide { GlobalShortcutStub } {
+        let spec = parse_shortcut("CmdOrCtrl+Shift+K")?
+        assert !GlobalShortcutHost.is_registered(spec)
+        GlobalShortcutHost.register(spec)?
+        assert GlobalShortcutHost.is_registered(spec)
+        let duplicate = parse_shortcut("CmdOrCtrl+Shift+k")?
+        let rejected = try {
+            GlobalShortcutHost.register(duplicate)?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert rejected
+        let alt = parse_shortcut("Alt+F4")?
+        GlobalShortcutHost.register(alt)?
+        assert GlobalShortcutHost.is_registered(alt)
+        assert GlobalShortcutHost.unregister(spec)
+        assert !GlobalShortcutHost.is_registered(spec)
+        assert !GlobalShortcutHost.unregister(spec)
+        assert GlobalShortcutHost.is_registered(alt)
+        GlobalShortcutHost.unregister_all()
+        assert !GlobalShortcutHost.is_registered(alt)
+    }
+}
+
+@target(os: "macos")
+test "cmd_or_ctrl resolves to super on macOS" {
+    assert cmd_or_ctrl_bit() == MOD_SUPER
+    assert cmd_or_ctrl_label() == "Super"
+    let spec = parse_shortcut("CmdOrCtrl+K")?
+    assert spec.normalized == "Super+K"
+}
+
+@target(os: "windows")
+test "cmd_or_ctrl resolves to ctrl on Windows" {
+    assert cmd_or_ctrl_bit() == MOD_CTRL
+    assert cmd_or_ctrl_label() == "Ctrl"
+    let spec = parse_shortcut("CmdOrCtrl+K")?
+    assert spec.normalized == "Ctrl+K"
+}
+
+@target(os: "linux")
+test "cmd_or_ctrl resolves to ctrl on Linux" {
+    assert cmd_or_ctrl_bit() == MOD_CTRL
+    assert cmd_or_ctrl_label() == "Ctrl"
+    let spec = parse_shortcut("CmdOrCtrl+K")?
+    assert spec.normalized == "Ctrl+K"
+}

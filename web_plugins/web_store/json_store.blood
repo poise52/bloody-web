@@ -1,0 +1,757 @@
+// Single-file atomic JSON document store service with live Fs and pure stub layers.
+namespace web_store
+
+pub const MAX_JSON_DOC_BYTES: u64 = 2097152
+pub const JSON_DOC_FILE_NAME: str = "store.json"
+
+@derive(Copy, Eq, Show)
+pub enum JsonStoreErrorKind {
+    InvalidKey
+    KeyTooLarge
+    ValueTooLarge
+    InvalidRoot
+    NotFound
+    DocTooLarge
+    Corrupt
+    IoFailed
+}
+
+@derive(Eq, Show)
+pub struct JsonStoreError {
+    pub kind: JsonStoreErrorKind
+    pub detail: str
+}
+
+pub struct JsonEntry {
+    pub key: str
+    pub value: str
+}
+
+pub service JsonStore {
+    fn load() fails { JsonStoreError }
+    fn save() fails { JsonStoreError }
+    fn get(key: str) -> str fails { JsonStoreError }
+    fn set(key: str, value: str) fails { JsonStoreError }
+    fn has(key: str) -> bool fails { JsonStoreError }
+    fn delete(key: str) fails { JsonStoreError }
+    fn reset() fails { JsonStoreError }
+    fn keys() -> Vec<str> fails { JsonStoreError }
+    fn length() -> u64 fails { JsonStoreError }
+    fn auto_save(enabled: bool)
+    fn auto_save_enabled() -> bool
+}
+
+priv struct JsonState {
+    priv entries: Vec<JsonEntry>
+    priv loaded: bool
+    priv auto_save: bool
+}
+
+pub layer JsonStoreLive(move root: str): JsonStore needs { std.sys.Fs } {
+    let state: std.sync.Shared<std.sync.Mutex<JsonState>> =
+        std.sync.Shared.new_mutex<JsonState>(JsonState {
+            entries: Vec.new<JsonEntry>()
+            loaded: false
+            auto_save: true
+        })
+
+    fn load() fails { JsonStoreError } {
+        json_live_load(root, state)?
+    }
+
+    fn save() fails { JsonStoreError } {
+        json_live_save(root, state)?
+    }
+
+    fn get(key: str) -> str fails { JsonStoreError } {
+        json_live_get(root, state, key)?
+    }
+
+    fn set(key: str, value: str) fails { JsonStoreError } {
+        json_live_set(root, state, key, value)?
+    }
+
+    fn has(key: str) -> bool fails { JsonStoreError } {
+        json_live_has(root, state, key)?
+    }
+
+    fn delete(key: str) fails { JsonStoreError } {
+        json_live_delete(root, state, key)?
+    }
+
+    fn reset() fails { JsonStoreError } {
+        json_live_reset(root, state)?
+    }
+
+    fn keys() -> Vec<str> fails { JsonStoreError } {
+        json_live_keys(root, state)?
+    }
+
+    fn length() -> u64 fails { JsonStoreError } {
+        json_live_length(root, state)?
+    }
+
+    fn auto_save(enabled: bool) {
+        json_live_set_auto_save(state, enabled)
+    }
+
+    fn auto_save_enabled() -> bool {
+        json_get_auto_save(state)
+    }
+}
+
+pub layer JsonStoreStub: JsonStore {
+    let state: std.sync.Shared<std.sync.Mutex<JsonState>> =
+        std.sync.Shared.new_mutex<JsonState>(JsonState {
+            entries: Vec.new<JsonEntry>()
+            loaded: true
+            auto_save: true
+        })
+
+    fn load() {
+        json_stub_load(state)
+    }
+
+    fn save() fails { JsonStoreError } {
+        json_stub_save(state)?
+    }
+
+    fn get(key: str) -> str fails { JsonStoreError } {
+        json_stub_get(state, key)?
+    }
+
+    fn set(key: str, value: str) fails { JsonStoreError } {
+        json_stub_set(state, key, value)?
+    }
+
+    fn has(key: str) -> bool fails { JsonStoreError } {
+        json_stub_has(state, key)?
+    }
+
+    fn delete(key: str) fails { JsonStoreError } {
+        json_stub_delete(state, key)?
+    }
+
+    fn reset() {
+        json_stub_reset(state)
+    }
+
+    fn keys() -> Vec<str> {
+        json_stub_keys(state)
+    }
+
+    fn length() -> u64 {
+        json_stub_length(state)
+    }
+
+    fn auto_save(enabled: bool) {
+        json_live_set_auto_save(state, enabled)
+    }
+
+    fn auto_save_enabled() -> bool {
+        json_get_auto_save(state)
+    }
+}
+
+priv fn json_map_store_error(e: StoreError) -> JsonStoreError {
+    let kind: JsonStoreErrorKind = match e.kind {
+        .InvalidKey => .InvalidKey
+        .KeyTooLarge => .KeyTooLarge
+        .ValueTooLarge => .ValueTooLarge
+        .InvalidRoot => .InvalidRoot
+        .NotFound => .NotFound
+        .IoFailed => .IoFailed
+    }
+    JsonStoreError { kind: kind, detail: e.detail.clone() }
+}
+
+priv fn json_map_io_error(e: std.sys.IoError) -> JsonStoreError {
+    match e.kind {
+        .NotFound => JsonStoreError { kind: .NotFound, detail: "document not found" }
+        .Denied => JsonStoreError { kind: .IoFailed, detail: "filesystem permission denied" }
+        .NotPermitted => JsonStoreError { kind: .IoFailed, detail: "filesystem operation not permitted" }
+        .Invalid => JsonStoreError { kind: .IoFailed, detail: "invalid store path" }
+        .IsDir => JsonStoreError { kind: .IoFailed, detail: "document path is a directory" }
+        .NotDir => JsonStoreError { kind: .IoFailed, detail: "store path component is not a directory" }
+        .Exists => JsonStoreError { kind: .IoFailed, detail: "store path already exists" }
+        .NotEmpty => JsonStoreError { kind: .IoFailed, detail: "store path is not empty" }
+        .TimedOut => JsonStoreError { kind: .IoFailed, detail: "store operation timed out" }
+        .BrokenPipe => JsonStoreError { kind: .IoFailed, detail: "store pipe is broken" }
+        .UnexpectedEof => JsonStoreError { kind: .IoFailed, detail: "unexpected end of store file" }
+        .WouldBlock => JsonStoreError { kind: .IoFailed, detail: "store operation would block" }
+        .Other { .. } => JsonStoreError { kind: .IoFailed, detail: "store operation failed" }
+    }
+}
+
+priv fn json_corrupt(detail: str) -> JsonStoreError {
+    JsonStoreError { kind: .Corrupt, detail: detail.clone() }
+}
+
+priv fn json_doc_too_large() -> JsonStoreError {
+    JsonStoreError { kind: .DocTooLarge, detail: "document exceeds maximum size" }
+}
+
+priv fn json_validate_key(key: str) -> () fails { JsonStoreError } {
+    try {
+        validate_key(key)?
+    } catch {
+        e => fail json_map_store_error(e)
+    }
+}
+
+priv fn json_validate_value(value: str) -> () fails { JsonStoreError } {
+    if value.len() > MAX_JSON_DOC_BYTES {
+        fail json_doc_too_large()
+    }
+}
+
+priv fn json_normalize_root(raw: str) -> str fails { JsonStoreError } {
+    try {
+        normalize_root(raw)?
+    } catch {
+        e => fail json_map_store_error(e)
+    }
+}
+
+priv fn json_doc_path(root: str) -> str {
+    if root == "/" {
+        "/$JSON_DOC_FILE_NAME"
+    } else {
+        "$root/$JSON_DOC_FILE_NAME"
+    }
+}
+
+priv fn json_hex_digit(n: u8) -> u8 {
+    if n < 10 {
+        48 + n
+    } else {
+        97 + n - 10
+    }
+}
+
+priv fn json_push_escaped(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte(34)
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == 34 {
+            out.push_byte(92)
+            out.push_byte(34)
+        } else if b == 92 {
+            out.push_byte(92)
+            out.push_byte(92)
+        } else if b == 8 {
+            out.push_byte(92)
+            out.push_byte(98)
+        } else if b == 12 {
+            out.push_byte(92)
+            out.push_byte(102)
+        } else if b == 10 {
+            out.push_byte(92)
+            out.push_byte(110)
+        } else if b == 13 {
+            out.push_byte(92)
+            out.push_byte(114)
+        } else if b == 9 {
+            out.push_byte(92)
+            out.push_byte(116)
+        } else if b < 32 {
+            out.push_byte(92)
+            out.push_byte(117)
+            out.push_byte(48)
+            out.push_byte(48)
+            out.push_byte(json_hex_digit(b >> 4))
+            out.push_byte(json_hex_digit(b & 15))
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte(34)
+}
+
+priv fn json_find_entry(entries: Vec<JsonEntry>, key: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].key == key {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn json_lookup_value(entries: Vec<JsonEntry>, key: str) -> str {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].key == key {
+            return entries[i].value.clone()
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn json_collect_keys(entries: Vec<JsonEntry>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < entries.len() {
+        out.push(entries[i].key.clone())
+        i += 1
+    }
+    out.sort()
+    out
+}
+
+priv fn json_serialize(entries: Vec<JsonEntry>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123)
+    let keys = json_collect_keys(entries)
+    let i: u64 = 0
+    while i < keys.len() {
+        if i > 0 {
+            out.push_byte(44)
+        }
+        let key = keys[i].clone()
+        let value = json_lookup_value(entries, key)
+        json_push_escaped(mut out, key)
+        out.push_byte(58)
+        json_push_escaped(mut out, value)
+        i += 1
+    }
+    out.push_byte(125)
+    out
+}
+
+pub fn parse_json_document(bytes: [u8]) -> Vec<JsonEntry> fails { JsonStoreError } {
+    if bytes.len() > MAX_JSON_DOC_BYTES {
+        fail json_doc_too_large()
+    }
+    if bytes.len() == 0 {
+        fail json_corrupt("document is empty")
+    }
+    let stream = std.json.Cursor.new(bytes)
+    let root_doc = try {
+        stream.next_doc()?
+    } catch {
+        std.json.Bad { .. } => fail json_corrupt("malformed JSON document")
+    }
+    let .Some(root) = root_doc else {
+        fail json_corrupt("document is empty")
+    }
+    let trailing = try {
+        stream.next_doc()?
+    } catch {
+        std.json.Bad { .. } => fail json_corrupt("malformed JSON document")
+    }
+    if trailing is .Some(_) {
+        fail json_corrupt("trailing data after document")
+    }
+    let kind = try {
+        root.kind()?
+    } catch {
+        std.json.Bad { .. } => fail json_corrupt("malformed JSON document")
+    }
+    match kind {
+        .Object => {}
+        _ => fail json_corrupt("document must be a JSON object")
+    }
+    let entries = Vec.new<JsonEntry>()
+    let cursor = root
+    let done = false
+    while !done {
+        let next = try {
+            cursor.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail json_corrupt("malformed JSON object")
+        }
+        match next {
+            .Some(field) => {
+                let key = try {
+                    field.key_str()?
+                } catch {
+                    std.json.Bad { .. } => fail json_corrupt("invalid JSON object key")
+                }
+                let key_ok = try {
+                    validate_key(key)?
+                    true
+                } catch {
+                    StoreError { .. } => false
+                }
+                if !key_ok {
+                    fail json_corrupt("document contains an invalid key")
+                }
+                if json_find_entry(entries, key) is .Some(_) {
+                    fail json_corrupt("document contains a duplicate key")
+                }
+                let value = try {
+                    field.value.as_str()?
+                } catch {
+                    std.json.Bad { .. } => fail json_corrupt("document values must be strings")
+                }
+                entries.push(JsonEntry { key: key.clone(), value: value.clone() })
+            }
+            .None => {
+                done = true
+            }
+        }
+    }
+    entries
+}
+
+pub fn serialize_json_document(entries: Vec<JsonEntry>) -> str {
+    let bytes = json_serialize(entries)
+    std.bytes.Bytes.into_str_lossy(move bytes)
+}
+
+priv fn json_read_doc(root: str) -> Vec<JsonEntry> needs { std.sys.Fs } fails { JsonStoreError } {
+    let base = json_normalize_root(root)?
+    let path = json_doc_path(base)
+    let present = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail json_map_io_error(e)
+    }
+    if !present {
+        return Vec.new<JsonEntry>()
+    }
+    let st = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        e => fail json_map_io_error(e)
+    }
+    if st.kind != .File {
+        fail JsonStoreError { kind: .IoFailed, detail: "document path is not a regular file" }
+    }
+    if st.len > MAX_JSON_DOC_BYTES {
+        fail json_doc_too_large()
+    }
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => fail json_map_io_error(e)
+    }
+    if bytes.len() > MAX_JSON_DOC_BYTES {
+        fail json_doc_too_large()
+    }
+    parse_json_document(bytes.view_of())?
+}
+
+priv fn json_guard_size(entries: Vec<JsonEntry>) -> () fails { JsonStoreError } {
+    let doc = json_serialize(entries)
+    if doc.len() > MAX_JSON_DOC_BYTES {
+        fail json_doc_too_large()
+    }
+}
+
+priv fn json_write_entries(root: str, entries: Vec<JsonEntry>) -> () needs { std.sys.Fs } fails { JsonStoreError } {
+    let base = json_normalize_root(root)?
+    let doc = json_serialize(entries)
+    if doc.len() > MAX_JSON_DOC_BYTES {
+        fail json_doc_too_large()
+    }
+    let path = json_doc_path(base)
+    try {
+        std.sys.Fs.make_dir_all(base)?
+    } catch {
+        e => fail json_map_io_error(e)
+    }
+    try {
+        std.sys.Fs.write_atomic(path, doc.view_of())?
+    } catch {
+        e => fail json_map_io_error(e)
+    }
+}
+
+priv fn json_upsert_entry(mut entries: Vec<JsonEntry>, key: str, value: str) -> () {
+    match json_find_entry(entries, key) {
+        .Some(idx) => {
+            entries[idx].value = value.clone()
+        }
+        .None => {
+            entries.push(JsonEntry { key: key.clone(), value: value.clone() })
+        }
+    }
+}
+
+priv fn json_remove_entry(mut entries: Vec<JsonEntry>, key: str) -> () fails { JsonStoreError } {
+    let idx = match json_find_entry(entries, key) {
+        .Some(i) => i
+        .None => fail JsonStoreError { kind: .NotFound, detail: "key not found" }
+    }
+    try {
+        let _ = entries.remove(idx)?
+    } catch {
+        std.NotFound { .. } => fail JsonStoreError { kind: .NotFound, detail: "key not found" }
+    }
+}
+
+priv fn json_state_snapshot(
+    state: std.sync.Shared<std.sync.Mutex<JsonState>>,
+) -> Vec<JsonEntry> {
+    let out: Vec<JsonEntry> = Vec.new<JsonEntry>()
+    std.sync.Shared.with_mutex<JsonState, ()>(state, |mut st: JsonState| {
+        out = st.entries.clone()
+    })
+    out
+}
+
+priv fn json_state_commit(
+    state: std.sync.Shared<std.sync.Mutex<JsonState>>,
+    entries: Vec<JsonEntry>,
+) -> () {
+    let staged = entries.clone()
+    std.sync.Shared.with_mutex<JsonState, ()>(state, |mut st: JsonState| {
+        st.entries = staged.clone()
+        st.loaded = true
+    })
+}
+
+priv fn json_state_is_loaded(state: std.sync.Shared<std.sync.Mutex<JsonState>>) -> bool {
+    let loaded = false
+    std.sync.Shared.with_mutex<JsonState, ()>(state, |mut st: JsonState| {
+        loaded = st.loaded
+    })
+    loaded
+}
+
+priv fn json_get_auto_save(state: std.sync.Shared<std.sync.Mutex<JsonState>>) -> bool {
+    let flag = false
+    std.sync.Shared.with_mutex<JsonState, ()>(state, |mut st: JsonState| {
+        flag = st.auto_save
+    })
+    flag
+}
+
+priv fn json_live_set_auto_save(
+    state: std.sync.Shared<std.sync.Mutex<JsonState>>,
+    enabled: bool,
+) -> () {
+    std.sync.Shared.with_mutex<JsonState, ()>(state, |mut st: JsonState| {
+        st.auto_save = enabled
+    })
+}
+
+priv fn json_ensure_loaded(
+    root: str,
+    state: std.sync.Shared<std.sync.Mutex<JsonState>>,
+) -> () needs { std.sys.Fs } fails { JsonStoreError } {
+    if json_state_is_loaded(state) {
+        return
+    }
+    let entries = json_read_doc(root)?
+    json_state_commit(state, entries)
+}
+
+priv fn json_live_load(
+    root: str,
+    state: std.sync.Shared<std.sync.Mutex<JsonState>>,
+) -> () needs { std.sys.Fs } fails { JsonStoreError } {
+    let entries = json_read_doc(root)?
+    json_state_commit(state, entries)
+}
+
+priv fn json_live_save(
+    root: str,
+    state: std.sync.Shared<std.sync.Mutex<JsonState>>,
+) -> () needs { std.sys.Fs } fails { JsonStoreError } {
+    json_ensure_loaded(root, state)?
+    let entries = json_state_snapshot(state)
+    json_write_entries(root, entries)?
+}
+
+priv fn json_live_get(
+    root: str,
+    state: std.sync.Shared<std.sync.Mutex<JsonState>>,
+    key: str,
+) -> str needs { std.sys.Fs } fails { JsonStoreError } {
+    json_validate_key(key)?
+    json_ensure_loaded(root, state)?
+    let found: Option<str> = .None
+    std.sync.Shared.with_mutex<JsonState, ()>(state, |mut st: JsonState| {
+        found = match json_find_entry(st.entries, key) {
+            .Some(idx) => .Some(st.entries[idx].value.clone())
+            .None => .None
+        }
+    })
+    match found {
+        .Some(text) => text
+        .None => fail JsonStoreError { kind: .NotFound, detail: "key not found" }
+    }
+}
+
+priv fn json_live_set(
+    root: str,
+    state: std.sync.Shared<std.sync.Mutex<JsonState>>,
+    key: str,
+    value: str,
+) -> () needs { std.sys.Fs } fails { JsonStoreError } {
+    json_validate_key(key)?
+    json_validate_value(value)?
+    json_ensure_loaded(root, state)?
+    let entries = json_state_snapshot(state)
+    json_upsert_entry(mut entries, key, value)
+    let auto = json_get_auto_save(state)
+    if auto {
+        json_write_entries(root, entries)?
+    } else {
+        json_guard_size(entries)?
+    }
+    json_state_commit(state, entries)
+}
+
+priv fn json_live_has(
+    root: str,
+    state: std.sync.Shared<std.sync.Mutex<JsonState>>,
+    key: str,
+) -> bool needs { std.sys.Fs } fails { JsonStoreError } {
+    json_validate_key(key)?
+    json_ensure_loaded(root, state)?
+    let present = false
+    std.sync.Shared.with_mutex<JsonState, ()>(state, |mut st: JsonState| {
+        present = match json_find_entry(st.entries, key) {
+            .Some(_) => true
+            .None => false
+        }
+    })
+    present
+}
+
+priv fn json_live_delete(
+    root: str,
+    state: std.sync.Shared<std.sync.Mutex<JsonState>>,
+    key: str,
+) -> () needs { std.sys.Fs } fails { JsonStoreError } {
+    json_validate_key(key)?
+    json_ensure_loaded(root, state)?
+    let entries = json_state_snapshot(state)
+    json_remove_entry(mut entries, key)?
+    let auto = json_get_auto_save(state)
+    if auto {
+        json_write_entries(root, entries)?
+    }
+    json_state_commit(state, entries)
+}
+
+priv fn json_live_reset(
+    root: str,
+    state: std.sync.Shared<std.sync.Mutex<JsonState>>,
+) -> () needs { std.sys.Fs } fails { JsonStoreError } {
+    let empty = Vec.new<JsonEntry>()
+    let auto = json_get_auto_save(state)
+    if auto {
+        json_write_entries(root, empty)?
+    }
+    json_state_commit(state, empty)
+}
+
+priv fn json_live_keys(
+    root: str,
+    state: std.sync.Shared<std.sync.Mutex<JsonState>>,
+) -> Vec<str> needs { std.sys.Fs } fails { JsonStoreError } {
+    json_ensure_loaded(root, state)?
+    let keys: Vec<str> = Vec.new<str>()
+    std.sync.Shared.with_mutex<JsonState, ()>(state, |mut st: JsonState| {
+        keys = json_collect_keys(st.entries)
+    })
+    keys
+}
+
+priv fn json_live_length(
+    root: str,
+    state: std.sync.Shared<std.sync.Mutex<JsonState>>,
+) -> u64 needs { std.sys.Fs } fails { JsonStoreError } {
+    json_ensure_loaded(root, state)?
+    let count: u64 = 0
+    std.sync.Shared.with_mutex<JsonState, ()>(state, |mut st: JsonState| {
+        count = st.entries.len()
+    })
+    count
+}
+
+priv fn json_stub_load(state: std.sync.Shared<std.sync.Mutex<JsonState>>) -> () {
+    let entries = json_state_snapshot(state)
+    json_state_commit(state, entries)
+}
+
+priv fn json_stub_save(state: std.sync.Shared<std.sync.Mutex<JsonState>>) -> () fails { JsonStoreError } {
+    let entries = json_state_snapshot(state)
+    json_guard_size(entries)?
+}
+
+priv fn json_stub_get(
+    state: std.sync.Shared<std.sync.Mutex<JsonState>>,
+    key: str,
+) -> str fails { JsonStoreError } {
+    json_validate_key(key)?
+    let found: Option<str> = .None
+    std.sync.Shared.with_mutex<JsonState, ()>(state, |mut st: JsonState| {
+        found = match json_find_entry(st.entries, key) {
+            .Some(idx) => .Some(st.entries[idx].value.clone())
+            .None => .None
+        }
+    })
+    match found {
+        .Some(text) => text
+        .None => fail JsonStoreError { kind: .NotFound, detail: "key not found" }
+    }
+}
+
+priv fn json_stub_set(
+    state: std.sync.Shared<std.sync.Mutex<JsonState>>,
+    key: str,
+    value: str,
+) -> () fails { JsonStoreError } {
+    json_validate_key(key)?
+    json_validate_value(value)?
+    let entries = json_state_snapshot(state)
+    json_upsert_entry(mut entries, key, value)
+    json_guard_size(entries)?
+    json_state_commit(state, entries)
+}
+
+priv fn json_stub_has(
+    state: std.sync.Shared<std.sync.Mutex<JsonState>>,
+    key: str,
+) -> bool fails { JsonStoreError } {
+    json_validate_key(key)?
+    let present = false
+    std.sync.Shared.with_mutex<JsonState, ()>(state, |mut st: JsonState| {
+        present = match json_find_entry(st.entries, key) {
+            .Some(_) => true
+            .None => false
+        }
+    })
+    present
+}
+
+priv fn json_stub_delete(
+    state: std.sync.Shared<std.sync.Mutex<JsonState>>,
+    key: str,
+) -> () fails { JsonStoreError } {
+    json_validate_key(key)?
+    let entries = json_state_snapshot(state)
+    json_remove_entry(mut entries, key)?
+    json_state_commit(state, entries)
+}
+
+priv fn json_stub_reset(state: std.sync.Shared<std.sync.Mutex<JsonState>>) -> () {
+    json_state_commit(state, Vec.new<JsonEntry>())
+}
+
+priv fn json_stub_keys(state: std.sync.Shared<std.sync.Mutex<JsonState>>) -> Vec<str> {
+    let keys: Vec<str> = Vec.new<str>()
+    std.sync.Shared.with_mutex<JsonState, ()>(state, |mut st: JsonState| {
+        keys = json_collect_keys(st.entries)
+    })
+    keys
+}
+
+priv fn json_stub_length(state: std.sync.Shared<std.sync.Mutex<JsonState>>) -> u64 {
+    let count: u64 = 0
+    std.sync.Shared.with_mutex<JsonState, ()>(state, |mut st: JsonState| {
+        count = st.entries.len()
+    })
+    count
+}

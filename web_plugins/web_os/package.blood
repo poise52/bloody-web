@@ -1,0 +1,10 @@
+// Tauri v2 plugin-os parity manifest with Env capability for locale and hostname lookup.
+Package {
+    name: "web_os"
+    version: "0.1.0"
+    caps: [.Env]
+    test_caps: []
+    deps: [
+        Dep { name: "web_core" }
+    ]
+}

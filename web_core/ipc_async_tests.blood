@@ -1,0 +1,350 @@
+// Headless tests for cancel tokens, stream channels, state registries, and targeted routing.
+namespace web_core
+
+@budget(max_heap_allocs: 0)
+priv fn async_cancel_lookup_zero_alloc(
+    registry: CancelRegistry,
+    cancelled_id: u64,
+    active_id: u64,
+) -> bool {
+    registry.is_cancelled(cancelled_id)
+        && !registry.is_cancelled(active_id)
+        && !registry.is_cancelled(9999)
+        && registry.state_of(cancelled_id) == .Some(.Cancelled)
+        && registry.active_count() == 1
+}
+
+test "cancel registry tracks active cancelled and completed calls" {
+    let registry = CancelRegistry.new()
+    assert registry.len() == 0
+    assert registry.active_count() == 0
+    assert registry.register(11)
+    assert registry.register(22)
+    assert !registry.register(11)
+    assert !registry.register(0)
+    assert registry.len() == 2
+    assert registry.active_count() == 2
+    assert registry.state_of(11) == .Some(.Active)
+    assert registry.state_of(99) == .None
+    assert !registry.is_cancelled(11)
+    assert registry.cancel(11)
+    assert !registry.cancel(11)
+    assert !registry.cancel(99)
+    assert registry.is_cancelled(11)
+    assert !registry.is_cancelled(22)
+    assert registry.state_of(11) == .Some(.Cancelled)
+    assert registry.active_count() == 1
+    assert registry.complete(11)
+    assert !registry.complete(11)
+    assert registry.state_of(11) == .Some(.Completed)
+    assert !registry.is_cancelled(11)
+    assert !registry.cancel(11)
+    assert registry.complete(22)
+    assert registry.state_of(22) == .Some(.Completed)
+    assert registry.active_count() == 0
+    assert !registry.complete(99)
+    assert registry.len() == 2
+}
+
+test "cancel lookup is zero heap allocations" {
+    let registry = CancelRegistry.new()
+    assert registry.register(1)
+    assert registry.register(2)
+    assert registry.cancel(1)
+    assert async_cancel_lookup_zero_alloc(registry, 1, 2)
+}
+
+test "window registry maps labels and ids bidirectionally" {
+    let windows = WindowRegistry.new()
+    assert windows.len() == 0
+    assert windows.register("main", 1)
+    assert windows.register("settings", 2)
+    assert !windows.register("main", 3)
+    assert !windows.register("other", 1)
+    assert !windows.register("", 4)
+    assert !windows.register("bad label", 5)
+    assert !windows.register("zero", 0)
+    assert windows.len() == 2
+    assert windows.get_by_label("main") == .Some(1)
+    assert windows.get_by_label("settings") == .Some(2)
+    assert windows.get_by_label("missing") == .None
+    assert windows.label_for(2) == .Some("settings")
+    assert windows.label_for(0) == .None
+    assert windows.label_for(99) == .None
+    let labels = windows.all_labels()
+    assert labels.len() == 2
+    assert labels[0] == "main" && labels[1] == "settings"
+    let ids = windows.all_window_ids()
+    assert ids.len() == 2
+    assert ids[0] == 1 && ids[1] == 2
+    assert windows.unregister(1)
+    assert !windows.unregister(1)
+    assert windows.get_by_label("main") == .None
+    assert windows.label_for(1) == .None
+    assert windows.len() == 1
+    assert windows.unregister_label("settings")
+    assert !windows.unregister_label("settings")
+    assert windows.len() == 0
+}
+
+test "state registry enforces duplicate registration and type slot keying" {
+    let registry = StateRegistry.new()
+    assert registry.len() == 0
+    assert registry.register("Counter", "main", "0")
+    assert registry.register("Counter", "secondary", "10")
+    assert registry.register("Theme", "main", "dark")
+    assert !registry.register("Counter", "main", "99")
+    assert !registry.register("", "main", "0")
+    assert !registry.register("Counter", "", "0")
+    assert !registry.register("Count er", "main", "0")
+    assert registry.len() == 3
+    assert registry.has("Counter", "main")
+    assert !registry.has("Counter", "missing")
+    assert registry.borrow("Counter", "main") == .Some("0")
+    assert registry.borrow("Counter", "secondary") == .Some("10")
+    assert registry.borrow("Theme", "main") == .Some("dark")
+    assert registry.borrow("Counter", "missing") == .None
+    let entry = registry.borrow_entry("Theme", "main") ?? StateEntry { type_name: "", slot: "", value: "", version: 9 }
+    assert entry.type_name == "Theme" && entry.slot == "main"
+    assert entry.value == "dark" && entry.version == 0
+    let huge = std.bytes.Bytes.with_capacity(MAX_STATE_VALUE_LEN + 1)
+    let i: u64 = 0
+    while i < MAX_STATE_VALUE_LEN + 1 {
+        huge.push_byte(97)
+        i = i + 1
+    }
+    let huge_text = huge.to_str() ?? ""
+    assert !registry.register("Big", "slot", huge_text)
+}
+
+test "state registry borrow commit enforces version and update removes slots" {
+    let registry = StateRegistry.new()
+    assert registry.register("Counter", "main", "0")
+    let first = registry.borrow_mut("Counter", "main") ?? StateEdit { type_name: "", slot: "", value: "", version: 999 }
+    let second = registry.borrow_mut("Counter", "main") ?? StateEdit { type_name: "", slot: "", value: "", version: 999 }
+    assert first.version == 0 && second.version == 0
+    first.value = "1"
+    assert registry.commit(first)
+    assert registry.borrow("Counter", "main") == .Some("1")
+    let after = registry.borrow_entry("Counter", "main") ?? StateEntry { type_name: "", slot: "", value: "", version: 999 }
+    assert after.version == 1
+    second.value = "2"
+    assert !registry.commit(second)
+    assert registry.borrow("Counter", "main") == .Some("1")
+    assert registry.update("Counter", "main", "3")
+    assert registry.borrow("Counter", "main") == .Some("3")
+    let after_update = registry.borrow_entry("Counter", "main") ?? StateEntry { type_name: "", slot: "", value: "", version: 999 }
+    assert after_update.version == 2
+    let missing_edit = registry.borrow_mut("Counter", "missing")
+    let has_missing = match missing_edit {
+        .Some(_) => true
+        .None => false
+    }
+    assert !has_missing
+    assert registry.remove("Counter", "main")
+    assert !registry.remove("Counter", "main")
+    assert registry.borrow("Counter", "main") == .None
+    assert registry.len() == 0
+    assert !registry.commit(StateEdit {
+        type_name: "Counter"
+        slot: "main"
+        value: "5"
+        version: 0
+    })
+}
+
+test "stream channel assigns monotonic seq and enforces backpressure cap" {
+    let channel = StreamChannel.new(7, 3)?
+    assert channel.id() == 7
+    assert channel.status() == .Open
+    assert channel.max_pending() == 3
+    assert channel.pending_count() == 0
+    assert channel.push_json_frame("{\"n\":1}")
+    assert channel.push_binary_frame(b"\x01\x02")
+    assert channel.push_json_frame("{\"n\":2}")
+    assert channel.pending_count() == 3
+    assert !channel.push_json_frame("{\"n\":3}")
+    assert !channel.push_binary_frame(b"\x03")
+    let frames = channel.drain_frames()
+    assert frames.len() == 3
+    assert frames[0].seq == 1 && frames[0].kind == .Json && frames[0].text == "{\"n\":1}"
+    assert frames[1].seq == 2 && frames[1].kind == .Binary
+    assert frames[1].data.len() == 2 && frames[1].data[0] == 1 && frames[1].data[1] == 2
+    assert frames[2].seq == 3 && frames[2].kind == .Json && frames[2].text == "{\"n\":2}"
+    assert channel.pending_count() == 0
+    assert channel.push_json_frame("{\"n\":4}")
+    let more = channel.drain_frames()
+    assert more.len() == 1 && more[0].seq == 4
+}
+
+test "stream channel validates ids caps and frame payloads" {
+    let bad_id = try {
+        let _ = StreamChannel.new(0, 4)?
+        false
+    } catch {
+        err => err.kind == .InvalidHandle
+    }
+    assert bad_id
+    let bad_zero_cap = try {
+        let _ = StreamChannel.new(1, 0)?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert bad_zero_cap
+    let bad_big_cap = try {
+        let _ = StreamChannel.new(1, STREAM_MAX_PENDING_CAP + 1)?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert bad_big_cap
+    let channel = StreamChannel.new(5, 2)?
+    assert !channel.push_json_frame("")
+    assert !channel.push_json_frame("{bad json")
+    assert !channel.push_json_frame("{\"a\":1} trailing")
+    let empty: [u8; 0] = b""
+    assert !channel.push_binary_frame(empty)
+    assert channel.pending_count() == 0
+    assert channel.push_json_frame("{\"ok\":true}")
+}
+
+test "stream channel close and failure stop new frames while draining pending" {
+    let channel = StreamChannel.new(8, 4)?
+    assert channel.push_json_frame("{\"a\":1}")
+    assert channel.close()
+    assert !channel.close()
+    assert channel.status() == .Closed
+    assert !channel.push_json_frame("{\"b\":2}")
+    let drained = channel.drain_frames()
+    assert drained.len() == 1 && drained[0].seq == 1
+    let failed = StreamChannel.new(9, 4)?
+    assert !failed.fail_channel("")
+    assert failed.fail_channel("transport exploded")
+    assert !failed.fail_channel("again")
+    assert failed.status() == .Failed
+    assert failed.failure_reason() == "transport exploded"
+    assert !failed.push_json_frame("{\"c\":3}")
+    assert !failed.push_binary_frame(b"\x01")
+    let closed = StreamChannel.new(10, 4)?
+    assert closed.close()
+    assert !closed.fail_channel("late")
+}
+
+test "stream dispatch script escapes json and encodes binary safely" {
+    let channel = StreamChannel.new(9, 4)?
+    let hostile = "{\"note\":\"</script><script>x</script>\"}"
+    assert channel.push_json_frame(hostile)
+    assert channel.push_binary_frame(b"\x01\x02\xff")
+    let script = channel.dispatch_script()
+    assert script.contains("window.__BLOODY_STREAM__&&window.__BLOODY_STREAM__(9,1,\"json\",JSON.parse(")
+    assert script.contains("\\u003c/script\\u003e")
+    assert !script.contains("</script>")
+    assert script.contains("window.__BLOODY_STREAM__&&window.__BLOODY_STREAM__(9,2,\"binary\",[1,2,255])")
+    let frames = channel.drain_frames()
+    let single = channel_frame_script(9, frames[0])
+    assert single.starts_with("window.__BLOODY_STREAM__&&window.__BLOODY_STREAM__(9,1,")
+    assert channel.dispatch_script() == ""
+}
+
+test "targeted router emits to all windows and consumes once subscriptions" {
+    let windows = WindowRegistry.new()
+    assert windows.register("main", 1)
+    assert windows.register("aux", 2)
+    let router = TargetedEventRouter.new()
+    assert router.subscription_count() == 0
+    assert router.once_count() == 0
+    let tick = router.subscribe(1, "tick", false)?
+    assert tick
+    let once = router.subscribe(1, "once", true)?
+    assert once
+    let ping = router.subscribe_once(2, "ping")?
+    assert ping
+    let duplicate = router.subscribe(1, "tick", false)?
+    assert !duplicate
+    assert router.subscription_count() == 3
+    assert router.once_count() == 2
+    assert router.is_subscribed(1, "tick")
+    let emitted = router.emit_all(windows, "tick", "payload")?
+    assert emitted == 2
+    assert router.pending() == 2
+    let events = router.drain()
+    assert events.len() == 2
+    assert events[0].window_id == 1 && events[0].topic == "tick" && events[0].payload == "payload"
+    assert events[1].window_id == 2 && events[1].topic == "tick" && events[1].payload == "payload"
+    assert router.once_count() == 2
+    let ghost = router.emit_to_label(windows, "ghost", "tick", "x")?
+    assert !ghost
+    assert router.pending() == 0
+    let first_once = router.emit_to_label(windows, "main", "once", "first")?
+    assert first_once
+    assert router.pending() == 1
+    assert !router.is_subscribed(1, "once")
+    assert router.once_count() == 1
+    assert router.once_delivered() == 1
+    let second_once = router.emit_to_label(windows, "main", "once", "second")?
+    assert second_once
+    assert router.pending() == 2
+    assert router.once_delivered() == 1
+    let pinged = router.emit_all(windows, "ping", "p")?
+    assert pinged == 2
+    assert router.once_count() == 0
+    assert router.once_delivered() == 2
+    assert router.subscription_count() == 1
+    let rest = router.drain()
+    assert rest.len() == 4
+    assert rest[0].window_id == 1 && rest[0].topic == "once" && rest[0].payload == "first"
+    assert rest[1].window_id == 1 && rest[1].topic == "once" && rest[1].payload == "second"
+    assert rest[2].window_id == 1 && rest[2].topic == "ping"
+    assert rest[3].window_id == 2 && rest[3].topic == "ping"
+    assert router.unsubscribe(1, "tick")
+    assert !router.unsubscribe(1, "tick")
+    assert router.subscription_count() == 0
+    assert router.pending() == 0
+}
+
+test "targeted router rejects invalid subscriptions and topics" {
+    let windows = WindowRegistry.new()
+    assert windows.register("main", 1)
+    let router = TargetedEventRouter.new()
+    let bad_window = try {
+        let _ = router.subscribe(0, "tick", false)?
+        false
+    } catch {
+        err => err.kind == .InvalidHandle
+    }
+    assert bad_window
+    let bad_topic = try {
+        let _ = router.subscribe(1, "", false)?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert bad_topic
+    assert router.subscription_count() == 0
+    let bad_emit_all = try {
+        let _ = router.emit_all(windows, "", "x")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert bad_emit_all
+    let bad_emit_label = try {
+        let _ = router.emit_to_label(windows, "main", "", "x")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert bad_emit_label
+    assert router.pending() == 0
+    let bad_emit = try {
+        let _ = router.emit_to(0, "tick", "x")?
+        false
+    } catch {
+        err => err.kind == .InvalidHandle
+    }
+    assert bad_emit
+    let direct = router.emit_to(1, "tick", "direct")?
+    assert direct
+    assert router.pending() == 1
+}

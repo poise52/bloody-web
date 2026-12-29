@@ -1,0 +1,871 @@
+// Window state persistence: monitor clamping, positioner presets, JSON codecs, and store layers.
+namespace web_window_state
+
+pub const MAX_STATE_JSON_BYTES: u64 = 1_048_576
+pub const MAX_LABEL_BYTES: u64 = 256
+pub const MAX_PATH_BYTES: u64 = 4096
+pub const DEFAULT_FILENAME: str = ".window-state.json"
+
+@derive(Copy, Eq, Show)
+pub struct MonitorRect {
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+    pub scale_x100: u32
+}
+
+@derive(Eq, Show)
+pub struct SavedWindowState {
+    pub label: str
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+    pub maximized: bool
+    pub fullscreen: bool
+    pub visible: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum WindowPosition {
+    TopLeft
+    TopRight
+    BottomLeft
+    BottomRight
+    TopCenter
+    BottomCenter
+    LeftCenter
+    RightCenter
+    Center
+    TrayLeft
+    TrayBottomLeft
+    TrayRight
+    TrayBottomRight
+    TrayCenter
+    TrayBottomCenter
+}
+
+@derive(Copy, Eq, Show)
+priv struct WsClampedRect {
+    priv x: i32
+    priv y: i32
+    priv width: u32
+    priv height: u32
+}
+
+priv struct WsStubState {
+    priv states: Vec<SavedWindowState>
+}
+
+priv fn ws_make_state(
+    label: str,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    maximized: bool,
+    fullscreen: bool,
+    visible: bool,
+) -> SavedWindowState {
+    SavedWindowState {
+        label: label.clone()
+        x: x
+        y: y
+        width: width
+        height: height
+        maximized: maximized
+        fullscreen: fullscreen
+        visible: visible
+    }
+}
+
+pub fn SavedWindowState.default_for(label: str) -> SavedWindowState {
+    SavedWindowState {
+        label: label.clone()
+        x: 0
+        y: 0
+        width: 800
+        height: 600
+        maximized: false
+        fullscreen: false
+        visible: true
+    }
+}
+
+pub fn WindowPosition.name(pos: WindowPosition) -> str {
+    match pos {
+        .TopLeft => "TopLeft"
+        .TopRight => "TopRight"
+        .BottomLeft => "BottomLeft"
+        .BottomRight => "BottomRight"
+        .TopCenter => "TopCenter"
+        .BottomCenter => "BottomCenter"
+        .LeftCenter => "LeftCenter"
+        .RightCenter => "RightCenter"
+        .Center => "Center"
+        .TrayLeft => "TrayLeft"
+        .TrayBottomLeft => "TrayBottomLeft"
+        .TrayRight => "TrayRight"
+        .TrayBottomRight => "TrayBottomRight"
+        .TrayCenter => "TrayCenter"
+        .TrayBottomCenter => "TrayBottomCenter"
+    }
+}
+
+pub fn window_position_from_name(name: str) -> Option<WindowPosition> {
+    match name {
+        "TopLeft" => .Some(.TopLeft)
+        "TopRight" => .Some(.TopRight)
+        "BottomLeft" => .Some(.BottomLeft)
+        "BottomRight" => .Some(.BottomRight)
+        "TopCenter" => .Some(.TopCenter)
+        "BottomCenter" => .Some(.BottomCenter)
+        "LeftCenter" => .Some(.LeftCenter)
+        "RightCenter" => .Some(.RightCenter)
+        "Center" => .Some(.Center)
+        "TrayLeft" => .Some(.TrayLeft)
+        "TrayBottomLeft" => .Some(.TrayBottomLeft)
+        "TrayRight" => .Some(.TrayRight)
+        "TrayBottomRight" => .Some(.TrayBottomRight)
+        "TrayCenter" => .Some(.TrayCenter)
+        "TrayBottomCenter" => .Some(.TrayBottomCenter)
+        _ => .None
+    }
+}
+
+priv fn ws_invalid(detail: str) -> web_core.WebError {
+    web_core.WebError { kind: .InvalidPayload, detail: detail.clone() }
+}
+
+priv fn ws_map_io(e: std.sys.IoError) -> web_core.WebError {
+    match e.kind {
+        .NotFound => web_core.WebError { kind: .InvalidPayload, detail: "window state file not found" }
+        .Denied => web_core.WebError { kind: .PermissionDenied, detail: "window state permission denied" }
+        .NotPermitted => web_core.WebError { kind: .PermissionDenied, detail: "window state operation not permitted" }
+        .Invalid => web_core.WebError { kind: .InvalidPayload, detail: "invalid window state file" }
+        .IsDir => web_core.WebError { kind: .InvalidPayload, detail: "window state path is a directory" }
+        .NotDir => web_core.WebError { kind: .InvalidPayload, detail: "window state path component is not a directory" }
+        _ => web_core.WebError { kind: .Unknown, detail: "window state storage failed" }
+    }
+}
+
+priv fn ws_label_valid(label: str) -> bool {
+    let n = label.len()
+    if n == 0 || n > MAX_LABEL_BYTES {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = label.byte(i)
+        if b < 32 || b == 127 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn validate_window_label(label: str) -> () fails { web_core.WebError } {
+    if !ws_label_valid(label) {
+        fail ws_invalid("window label is empty or contains unsafe bytes")
+    }
+}
+
+priv fn ws_copy_state(state: SavedWindowState) -> SavedWindowState {
+    SavedWindowState {
+        label: state.label.clone()
+        x: state.x
+        y: state.y
+        width: state.width
+        height: state.height
+        maximized: state.maximized
+        fullscreen: state.fullscreen
+        visible: state.visible
+    }
+}
+
+priv fn ws_clamp_i64_to_i32(v: i64) -> i32 {
+    let lo: i64 = -2147483648
+    let hi: i64 = 2147483647
+    std.num.clamp(v, lo, hi).to_i32()
+}
+
+priv fn ws_clamp_geometry(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    monitors: [MonitorRect],
+) -> WsClampedRect {
+    if monitors.len() == 0 {
+        return WsClampedRect { x: x, y: y, width: width, height: height }
+    }
+    let left = x.to_i64()
+    let top = y.to_i64()
+    let right = left + width.to_i64()
+    let bottom = top + height.to_i64()
+    let cx = left + width.to_i64() / 2
+    let cy = top + height.to_i64() / 2
+    let chosen: u64 = 0
+    let best_inside = false
+    let best_area: i64 = -1
+    let best_dist: i64 = 9223372036854775807
+    let i: u64 = 0
+    while i < monitors.len() {
+        let m = monitors[i]
+        let ml = m.x.to_i64()
+        let mt = m.y.to_i64()
+        let mr = ml + m.width.to_i64()
+        let mb = mt + m.height.to_i64()
+        let inside = cx >= ml && cx < mr && cy >= mt && cy < mb
+        let ix0 = if left > ml { left } else { ml }
+        let iy0 = if top > mt { top } else { mt }
+        let ix1 = if right < mr { right } else { mr }
+        let iy1 = if bottom < mb { bottom } else { mb }
+        let iw = if ix1 > ix0 { ix1 - ix0 } else { 0 }
+        let ih = if iy1 > iy0 { iy1 - iy0 } else { 0 }
+        let area = std.i64.saturating_mul(iw, ih)
+        let dx = if cx < ml { ml - cx } else if cx >= mr { cx - (mr - 1) } else { 0 }
+        let dy = if cy < mt { mt - cy } else if cy >= mb { cy - (mb - 1) } else { 0 }
+        let dist = std.i64.saturating_add(
+            std.i64.saturating_mul(dx, dx),
+            std.i64.saturating_mul(dy, dy),
+        )
+        let better = if inside && !best_inside {
+            true
+        } else if inside == best_inside {
+            if inside {
+                area > best_area || (area == best_area && dist < best_dist)
+            } else {
+                dist < best_dist || (dist == best_dist && area > best_area)
+            }
+        } else {
+            false
+        }
+        if better {
+            chosen = i
+            best_inside = inside
+            best_area = area
+            best_dist = dist
+        }
+        i += 1
+    }
+    let target = monitors[chosen]
+    let tl = target.x.to_i64()
+    let tt = target.y.to_i64()
+    let tw = target.width.to_i64()
+    let th = target.height.to_i64()
+    let cw = if width.to_i64() > tw { tw } else { width.to_i64() }
+    let ch = if height.to_i64() > th { th } else { height.to_i64() }
+    let max_x = if tw > cw { tl + tw - cw } else { tl }
+    let max_y = if th > ch { tt + th - ch } else { tt }
+    let nx = if left < tl { tl } else if left > max_x { max_x } else { left }
+    let ny = if top < tt { tt } else if top > max_y { max_y } else { top }
+    WsClampedRect {
+        x: ws_clamp_i64_to_i32(nx)
+        y: ws_clamp_i64_to_i32(ny)
+        width: cw.to_u32()
+        height: ch.to_u32()
+    }
+}
+
+pub fn clamp_to_monitors(state: SavedWindowState, monitors: [MonitorRect]) -> SavedWindowState {
+    let rect = ws_clamp_geometry(state.x, state.y, state.width, state.height, monitors)
+    SavedWindowState {
+        label: state.label.clone()
+        x: rect.x
+        y: rect.y
+        width: rect.width
+        height: rect.height
+        maximized: state.maximized
+        fullscreen: state.fullscreen
+        visible: state.visible
+    }
+}
+
+priv fn ws_tray_above_y(tray_y: i64, tray_h: i64, win_h: i64) -> i64 {
+    let y = tray_y - win_h
+    if y < 0 {
+        match std.os.target() {
+            .Windows => tray_y + tray_h
+            .MacOs => tray_y
+            .Linux | .Wasm => y
+        }
+    } else {
+        y
+    }
+}
+
+pub fn compute_position(
+    pos: WindowPosition,
+    monitor: MonitorRect,
+    tray_rect: MonitorRect,
+    win_w: u32,
+    win_h: u32,
+) -> (i32, i32) {
+    let mx = monitor.x.to_i64()
+    let my = monitor.y.to_i64()
+    let mw = monitor.width.to_i64()
+    let mh = monitor.height.to_i64()
+    let ww = win_w.to_i64()
+    let wh = win_h.to_i64()
+    let tx = tray_rect.x.to_i64()
+    let ty = tray_rect.y.to_i64()
+    let tw = tray_rect.width.to_i64()
+    let th = tray_rect.height.to_i64()
+    let x: i64 = 0
+    let y: i64 = 0
+    match pos {
+        .TopLeft => {
+            x = mx
+            y = my
+        }
+        .TopRight => {
+            x = mx + (mw - ww)
+            y = my
+        }
+        .BottomLeft => {
+            x = mx
+            y = my + mh - wh
+        }
+        .BottomRight => {
+            x = mx + (mw - ww)
+            y = my + mh - wh
+        }
+        .TopCenter => {
+            x = mx + (mw / 2 - ww / 2)
+            y = my
+        }
+        .BottomCenter => {
+            x = mx + (mw / 2 - ww / 2)
+            y = my + mh - wh
+        }
+        .LeftCenter => {
+            x = mx
+            y = my + (mh / 2 - wh / 2)
+        }
+        .RightCenter => {
+            x = mx + (mw - ww)
+            y = my + (mh / 2 - wh / 2)
+        }
+        .Center => {
+            x = mx + (mw / 2 - ww / 2)
+            y = my + (mh / 2 - wh / 2)
+        }
+        .TrayLeft => {
+            x = tx
+            y = ws_tray_above_y(ty, th, wh)
+        }
+        .TrayBottomLeft => {
+            x = tx
+            y = ty
+        }
+        .TrayRight => {
+            x = tx + tw
+            y = ws_tray_above_y(ty, th, wh)
+        }
+        .TrayBottomRight => {
+            x = tx + tw
+            y = ty
+        }
+        .TrayCenter => {
+            x = tx + tw / 2 - ww / 2
+            y = ws_tray_above_y(ty, th, wh)
+        }
+        .TrayBottomCenter => {
+            x = tx + tw / 2 - ww / 2
+            y = ty
+        }
+    }
+    (ws_clamp_i64_to_i32(x), ws_clamp_i64_to_i32(y))
+}
+
+pub fn SavedWindowState.to_json(state: SavedWindowState) -> str {
+    let escaped = web_core.json_escape(state.label)
+    let maximized = if state.maximized { "true" } else { "false" }
+    let fullscreen = if state.fullscreen { "true" } else { "false" }
+    let visible = if state.visible { "true" } else { "false" }
+    let out = ""
+    out.push("{\"label\":\"")
+    out.push(escaped)
+    out.push("\",\"x\":")
+    out.push("${state.x}")
+    out.push(",\"y\":")
+    out.push("${state.y}")
+    out.push(",\"width\":")
+    out.push("${state.width}")
+    out.push(",\"height\":")
+    out.push("${state.height}")
+    out.push(",\"maximized\":")
+    out.push(maximized)
+    out.push(",\"fullscreen\":")
+    out.push(fullscreen)
+    out.push(",\"visible\":")
+    out.push(visible)
+    out.push("}")
+    out
+}
+
+pub fn serialize_window_state(state: SavedWindowState) -> str {
+    SavedWindowState.to_json(state)
+}
+
+priv fn ws_require_field(root: std.json.Cursor, key: str) -> std.json.Cursor fails { web_core.WebError } {
+    let maybe = try {
+        root.get_field(key)?
+    } catch {
+        std.json.Bad { .. } => fail ws_invalid("window state JSON is malformed")
+    }
+    let .Some(field) = maybe else {
+        fail ws_invalid("window state JSON is missing a required field")
+    }
+    field
+}
+
+priv fn ws_opt_field(root: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { web_core.WebError } {
+    try {
+        root.get_field(key)?
+    } catch {
+        std.json.Bad { .. } => fail ws_invalid("window state JSON is malformed")
+    }
+}
+
+priv fn ws_cursor_as_str(cursor: std.json.Cursor) -> str fails { web_core.WebError } {
+    try {
+        cursor.as_str()?
+    } catch {
+        std.json.Bad { .. } => fail ws_invalid("window state JSON field must be a string")
+    }
+}
+
+priv fn ws_field_str(root: std.json.Cursor, key: str) -> str fails { web_core.WebError } {
+    ws_cursor_as_str(ws_require_field(root, key)?)?
+}
+
+priv fn ws_field_i64(root: std.json.Cursor, key: str) -> i64 fails { web_core.WebError } {
+    let field = ws_require_field(root, key)?
+    try {
+        field.as_i64()?
+    } catch {
+        std.json.Bad { .. } => fail ws_invalid("window state JSON field must be an integer")
+    }
+}
+
+priv fn ws_field_u64(root: std.json.Cursor, key: str) -> u64 fails { web_core.WebError } {
+    let field = ws_require_field(root, key)?
+    try {
+        field.as_u64()?
+    } catch {
+        std.json.Bad { .. } => fail ws_invalid("window state JSON field must be a non-negative integer")
+    }
+}
+
+priv fn ws_field_bool(root: std.json.Cursor, key: str) -> bool fails { web_core.WebError } {
+    let field = ws_require_field(root, key)?
+    try {
+        field.as_bool()?
+    } catch {
+        std.json.Bad { .. } => fail ws_invalid("window state JSON field must be a boolean")
+    }
+}
+
+priv fn ws_field_i32(root: std.json.Cursor, key: str) -> i32 fails { web_core.WebError } {
+    let value = ws_field_i64(root, key)?
+    let lo: i64 = -2147483648
+    let hi: i64 = 2147483647
+    if value < lo || value > hi {
+        fail ws_invalid("window state JSON coordinate is out of range")
+    }
+    value.to_i32()
+}
+
+priv fn ws_field_u32(root: std.json.Cursor, key: str) -> u32 fails { web_core.WebError } {
+    let value = ws_field_u64(root, key)?
+    let hi: u64 = 4294967295
+    if value > hi {
+        fail ws_invalid("window state JSON dimension is out of range")
+    }
+    value.to_u32()
+}
+
+priv fn ws_parse_state_cursor(
+    root: std.json.Cursor,
+    fallback_label: str,
+) -> SavedWindowState fails { web_core.WebError } {
+    let kind = try {
+        root.kind()?
+    } catch {
+        std.json.Bad { .. } => fail ws_invalid("window state JSON is malformed")
+    }
+    if !(kind is .Object) {
+        fail ws_invalid("window state entry must be a JSON object")
+    }
+    let label = if fallback_label.len() > 0 {
+        match ws_opt_field(root, "label")? {
+            .Some(field) => ws_cursor_as_str(field)?
+            .None => fallback_label.clone()
+        }
+    } else {
+        ws_field_str(root, "label")?
+    }
+    if !ws_label_valid(label) {
+        fail ws_invalid("window state JSON label is empty or contains unsafe bytes")
+    }
+    let x = ws_field_i32(root, "x")?
+    let y = ws_field_i32(root, "y")?
+    let width = ws_field_u32(root, "width")?
+    let height = ws_field_u32(root, "height")?
+    let maximized = ws_field_bool(root, "maximized")?
+    let fullscreen = ws_field_bool(root, "fullscreen")?
+    let visible = ws_field_bool(root, "visible")?
+    SavedWindowState {
+        label: label
+        x: x
+        y: y
+        width: width
+        height: height
+        maximized: maximized
+        fullscreen: fullscreen
+        visible: visible
+    }
+}
+
+pub fn SavedWindowState.from_json(text: str) -> SavedWindowState fails { web_core.WebError } {
+    if text.len() == 0 {
+        fail ws_invalid("window state JSON is empty")
+    }
+    if text.len() > MAX_STATE_JSON_BYTES {
+        fail ws_invalid("window state JSON exceeds size limit")
+    }
+    let stream = std.json.Cursor.new(text)
+    let doc = try {
+        stream.next_doc()?
+    } catch {
+        std.json.Bad { .. } => fail ws_invalid("window state JSON is malformed")
+    }
+    let .Some(root) = doc else {
+        fail ws_invalid("window state JSON is empty")
+    }
+    let trailing = try {
+        stream.next_doc()?
+    } catch {
+        std.json.Bad { .. } => fail ws_invalid("window state JSON is malformed")
+    }
+    if trailing is .Some(_) {
+        fail ws_invalid("window state JSON has trailing data")
+    }
+    ws_parse_state_cursor(root, "")?
+}
+
+pub fn deserialize_window_state(text: str) -> SavedWindowState fails { web_core.WebError } {
+    SavedWindowState.from_json(text)?
+}
+
+pub fn saved_states_to_json(states: Vec<SavedWindowState>) -> str {
+    let out = ""
+    out.push("{")
+    let first = true
+    let i: u64 = 0
+    while i < states.len() {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        let escaped = web_core.json_escape(states[i].label)
+        out.push("\"")
+        out.push(escaped)
+        out.push("\":")
+        out.push(SavedWindowState.to_json(states[i]))
+        i += 1
+    }
+    out.push("}")
+    out
+}
+
+pub fn saved_states_from_json(text: str) -> Vec<SavedWindowState> fails { web_core.WebError } {
+    if text.len() == 0 {
+        fail ws_invalid("window state JSON is empty")
+    }
+    if text.len() > MAX_STATE_JSON_BYTES {
+        fail ws_invalid("window state JSON exceeds size limit")
+    }
+    let stream = std.json.Cursor.new(text)
+    let doc = try {
+        stream.next_doc()?
+    } catch {
+        std.json.Bad { .. } => fail ws_invalid("window state JSON is malformed")
+    }
+    let .Some(root) = doc else {
+        fail ws_invalid("window state JSON is empty")
+    }
+    let trailing = try {
+        stream.next_doc()?
+    } catch {
+        std.json.Bad { .. } => fail ws_invalid("window state JSON is malformed")
+    }
+    if trailing is .Some(_) {
+        fail ws_invalid("window state JSON has trailing data")
+    }
+    let kind = try {
+        root.kind()?
+    } catch {
+        std.json.Bad { .. } => fail ws_invalid("window state JSON is malformed")
+    }
+    let out = Vec.new<SavedWindowState>()
+    if kind is .Object {
+        let iter = root
+        while true {
+            let maybe = try {
+                iter.next_field()?
+            } catch {
+                std.json.Bad { .. } => fail ws_invalid("window state JSON is malformed")
+            }
+            let .Some(field) = maybe else {
+                break
+            }
+            let key = try {
+                field.key_str()?
+            } catch {
+                std.json.Bad { .. } => fail ws_invalid("window state JSON object key is invalid")
+            }
+            let state = ws_parse_state_cursor(field.value, key)?
+            out.push(state)
+        }
+        return out
+    }
+    if kind is .Array {
+        let iter = root
+        while true {
+            let maybe = try {
+                iter.next_elem()?
+            } catch {
+                std.json.Bad { .. } => fail ws_invalid("window state JSON is malformed")
+            }
+            let .Some(elem) = maybe else {
+                break
+            }
+            let state = ws_parse_state_cursor(elem, "")?
+            out.push(state)
+        }
+        return out
+    }
+    fail ws_invalid("window state JSON must be an object or array")
+}
+
+pub service WindowStateStore {
+    fn save(state: SavedWindowState) -> () fails { web_core.WebError }
+    fn load(label: str) -> Option<SavedWindowState> fails { web_core.WebError }
+}
+
+pub layer WindowStateStoreLive(move root: str): WindowStateStore needs { std.sys.Fs } {
+    fn save(state: SavedWindowState) -> () fails { web_core.WebError } {
+        ws_live_save(root, state)?
+    }
+
+    fn load(label: str) -> Option<SavedWindowState> fails { web_core.WebError } {
+        ws_live_load(root, label)?
+    }
+}
+
+pub layer WindowStateStoreStub: WindowStateStore {
+    let shared: std.sync.Shared<std.sync.Mutex<WsStubState>> =
+        std.sync.Shared.new_mutex<WsStubState>(WsStubState { states: Vec.new<SavedWindowState>() })
+
+    fn save(state: SavedWindowState) -> () fails { web_core.WebError } {
+        validate_window_label(state.label)?
+        ws_stub_save(shared, state)
+    }
+
+    fn load(label: str) -> Option<SavedWindowState> fails { web_core.WebError } {
+        validate_window_label(label)?
+        ws_stub_load(shared, label)
+    }
+}
+
+priv fn ws_stub_store_put(mut store: WsStubState, state: SavedWindowState) -> () {
+    let i: u64 = 0
+    let found = false
+    while i < store.states.len() {
+        if store.states[i].label == state.label {
+            store.states[i] = ws_copy_state(state)
+            found = true
+        }
+        i += 1
+    }
+    if !found {
+        store.states.push(ws_copy_state(state))
+    }
+}
+
+priv fn ws_stub_store_get(store: WsStubState, label: str) -> Option<SavedWindowState> {
+    let i: u64 = 0
+    while i < store.states.len() {
+        if store.states[i].label == label {
+            return .Some(ws_copy_state(store.states[i]))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn ws_stub_save(
+    shared: std.sync.Shared<std.sync.Mutex<WsStubState>>,
+    state: SavedWindowState,
+) -> () {
+    std.sync.Shared.with_mutex<WsStubState, ()>(shared, |mut store: WsStubState| {
+        ws_stub_store_put(mut store, state)
+    })
+}
+
+priv fn ws_stub_load(
+    shared: std.sync.Shared<std.sync.Mutex<WsStubState>>,
+    label: str,
+) -> Option<SavedWindowState> {
+    let got: Option<SavedWindowState> = .None
+    std.sync.Shared.with_mutex<WsStubState, ()>(shared, |mut store: WsStubState| {
+        got = ws_stub_store_get(store, label)
+    })
+    got
+}
+
+priv fn ws_normalize_root(raw: str) -> str fails { web_core.WebError } {
+    let n = raw.len()
+    if n == 0 || raw.byte(0) != 47 {
+        fail ws_invalid("window state root must be an absolute path")
+    }
+    if n > MAX_PATH_BYTES {
+        fail ws_invalid("window state root exceeds maximum length")
+    }
+    let k: u64 = 0
+    while k < n {
+        let b = raw.byte(k)
+        if b == 0 {
+            fail ws_invalid("window state root contains a NUL byte")
+        }
+        if b == 92 {
+            fail ws_invalid("window state root contains a backslash")
+        }
+        k += 1
+    }
+    let out = std.bytes.Bytes.new()
+    let start: u64 = 1
+    let i: u64 = 1
+    while i <= n {
+        let b: u8 = if i == n { 47 } else { raw.byte(i) }
+        if b == 47 {
+            let seg_len = i - start
+            if seg_len == 2 && raw.byte(start) == 46 && raw.byte(start + 1) == 46 {
+                fail web_core.WebError { kind: .PermissionDenied, detail: "window state root traversal segment rejected" }
+            }
+            if seg_len > 0 && !(seg_len == 1 && raw.byte(start) == 46) {
+                out.push_byte(47)
+                out.push_str_range(raw, start, seg_len)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if out.len() == 0 {
+        return "/"
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn ws_state_file_path(root: str) -> str {
+    if root == "/" {
+        "/.window-state.json"
+    } else {
+        "$root/.window-state.json"
+    }
+}
+
+priv fn ws_states_put(
+    states: Vec<SavedWindowState>,
+    state: SavedWindowState,
+) -> Vec<SavedWindowState> {
+    let out = Vec.new<SavedWindowState>()
+    let seen = false
+    let i: u64 = 0
+    while i < states.len() {
+        if states[i].label == state.label {
+            out.push(ws_copy_state(state))
+            seen = true
+        } else {
+            out.push(ws_copy_state(states[i]))
+        }
+        i += 1
+    }
+    if !seen {
+        out.push(ws_copy_state(state))
+    }
+    out
+}
+
+priv fn ws_live_read_states(
+    root: str,
+) -> Vec<SavedWindowState> needs { std.sys.Fs } fails { web_core.WebError } {
+    let base = ws_normalize_root(root)?
+    let path = ws_state_file_path(base)
+    let present = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail ws_map_io(e)
+    }
+    if !present {
+        return Vec.new<SavedWindowState>()
+    }
+    let data = try {
+        std.sys.Fs.read_regular_bounded(path, MAX_STATE_JSON_BYTES)?
+    } catch {
+        e => fail ws_map_io(e)
+    }
+    let raw = std.bytes.Bytes.into_vec(move data)
+    let text = try {
+        std.bytes.to_str(raw.view_of())?
+    } catch {
+        std.Malformed { .. } => fail ws_invalid("window state file is not valid UTF-8")
+    }
+    saved_states_from_json(text)?
+}
+
+priv fn ws_live_save(
+    root: str,
+    state: SavedWindowState,
+) -> () needs { std.sys.Fs } fails { web_core.WebError } {
+    validate_window_label(state.label)?
+    let base = ws_normalize_root(root)?
+    let existing = ws_live_read_states(base)?
+    let updated = ws_states_put(existing, state)
+    let json = saved_states_to_json(updated)
+    let bytes = std.bytes.of_str(json)
+    if base != "/" {
+        try {
+            std.sys.Fs.make_dir_all(base)?
+        } catch {
+            e => fail ws_map_io(e)
+        }
+    }
+    let path = ws_state_file_path(base)
+    try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+    } catch {
+        e => fail ws_map_io(e)
+    }
+}
+
+priv fn ws_live_load(
+    root: str,
+    label: str,
+) -> Option<SavedWindowState> needs { std.sys.Fs } fails { web_core.WebError } {
+    validate_window_label(label)?
+    let states = ws_live_read_states(root)?
+    let i: u64 = 0
+    while i < states.len() {
+        if states[i].label == label {
+            return .Some(ws_copy_state(states[i]))
+        }
+        i += 1
+    }
+    .None
+}

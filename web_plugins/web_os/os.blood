@@ -1,0 +1,404 @@
+// OS info service contract, snapshot types, and pure stub plus Env-backed live layers.
+namespace web_os
+
+pub const MAX_LOCALE_BYTES: u64 = 35
+pub const MAX_HOSTNAME_BYTES: u64 = 253
+pub const MAX_VERSION_BYTES: u64 = 64
+pub const DEFAULT_LOCALE: str = "en-US"
+pub const DEFAULT_HOSTNAME: str = "localhost"
+pub const UNKNOWN_VERSION: str = "unknown"
+
+@derive(Copy, Eq, Show)
+pub enum OsTheme {
+    Light
+    Dark
+    Unknown
+}
+
+@derive(Eq, Show)
+pub struct OsSnapshot {
+    pub platform: str
+    pub arch: str
+    pub family: str
+    pub os_type: str
+    pub version: str
+    pub locale: str
+    pub hostname: str
+    pub eol: str
+    pub theme: OsTheme
+}
+
+pub fn OsTheme.label(theme: OsTheme) -> str {
+    match theme {
+        .Light => "light"
+        .Dark => "dark"
+        .Unknown => "unknown"
+    }
+}
+
+pub fn platform_for_os(os: std.os.Os) -> str {
+    match os {
+        .MacOs => "macos"
+        .Windows => "windows"
+        .Linux => "linux"
+        .Wasm => "unknown"
+    }
+}
+
+pub fn family_for_os(os: std.os.Os) -> str {
+    match os {
+        .MacOs => "unix"
+        .Linux => "unix"
+        .Windows => "windows"
+        .Wasm => "unknown"
+    }
+}
+
+pub fn os_type_for_os(os: std.os.Os) -> str {
+    match os {
+        .MacOs => "macos"
+        .Windows => "windows"
+        .Linux => "linux"
+        .Wasm => "unknown"
+    }
+}
+
+pub fn eol_for_os(os: std.os.Os) -> str {
+    match os {
+        .Windows => "\r\n"
+        .MacOs => "\n"
+        .Linux => "\n"
+        .Wasm => "\n"
+    }
+}
+
+pub fn arch_name(cpu: std.os.CpuArch) -> str {
+    match cpu {
+        .X86_64 => "x86_64"
+        .Aarch64 => "aarch64"
+    }
+}
+
+priv fn os_live_arch_name() -> str {
+    if std.os.target() is .Wasm {
+        return "wasm32"
+    }
+    if std.cpu.has_aes() {
+        return "x86_64"
+    }
+    "aarch64"
+}
+
+pub service OsInfo {
+    fn platform() -> str
+    fn arch() -> str
+    fn family() -> str
+    fn os_type() -> str
+    fn version() -> str
+    fn locale() -> str
+    fn hostname() -> str
+    fn eol() -> str
+    fn theme() -> OsTheme
+    fn snapshot() -> OsSnapshot
+}
+
+priv fn os_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn os_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn os_ascii_alnum(b: u8) -> bool {
+    os_ascii_alpha(b) || os_ascii_digit(b)
+}
+
+priv fn os_ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        b + 32
+    } else {
+        b
+    }
+}
+
+priv fn os_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if os_ascii_lower(a.byte(i)) != os_ascii_lower(b.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn os_is_hostname_byte(b: u8) -> bool {
+    os_ascii_alnum(b) || b == 45 || b == 46 || b == 95
+}
+
+priv fn os_valid_hostname(text: str) -> bool {
+    let n = text.len()
+    if n == 0 || n > MAX_HOSTNAME_BYTES {
+        return false
+    }
+    if !os_ascii_alnum(text.byte(0)) || !os_ascii_alnum(text.byte(n - 1)) {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        if !os_is_hostname_byte(text.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn os_is_version_byte(b: u8) -> bool {
+    os_ascii_alnum(b) || b == 46 || b == 45 || b == 95 || b == 43
+}
+
+priv fn os_valid_version(text: str) -> bool {
+    let n = text.len()
+    if n == 0 || n > MAX_VERSION_BYTES {
+        return false
+    }
+    if !os_ascii_alnum(text.byte(0)) || !os_ascii_alnum(text.byte(n - 1)) {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        if !os_is_version_byte(text.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn os_normalize_locale(raw: str) -> Option<str> {
+    let n = raw.len()
+    if n == 0 || n > 128 {
+        return .None
+    }
+    let end = n
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if b == 46 || b == 64 {
+            end = i
+            break
+        }
+        i += 1
+    }
+    if end == 0 || end > MAX_LOCALE_BYTES {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(end)
+    let k: u64 = 0
+    while k < end {
+        let b = raw.byte(k)
+        if b == 95 {
+            out.push_byte(45)
+        } else if os_ascii_alnum(b) || b == 45 {
+            out.push_byte(b)
+        } else {
+            return .None
+        }
+        k += 1
+    }
+    let normalized = std.bytes.Bytes.into_str_lossy(move out)
+    if !os_ascii_alpha(normalized.byte(0)) {
+        return .None
+    }
+    if os_eq_ignore_case(normalized, "c") || os_eq_ignore_case(normalized, "posix") {
+        return .None
+    }
+    .Some(normalized)
+}
+
+priv fn os_normalize_theme(raw: str) -> Option<OsTheme> {
+    if os_eq_ignore_case(raw, "light") {
+        .Some(.Light)
+    } else if os_eq_ignore_case(raw, "dark") {
+        .Some(.Dark)
+    } else {
+        .None
+    }
+}
+
+priv fn os_env_value(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(value) => value
+        .None => ""
+    }
+}
+
+priv fn os_locale_text() -> str needs { std.sys.Env } {
+    let names: [str; 3] = ["LC_ALL", "LC_MESSAGES", "LANG"]
+    let i: u64 = 0
+    while i < 3 {
+        let raw = os_env_value(names[i])
+        match os_normalize_locale(raw) {
+            .Some(tag) => return tag
+            .None => ()
+        }
+        i += 1
+    }
+    DEFAULT_LOCALE
+}
+
+priv fn os_version_text() -> str needs { std.sys.Env } {
+    let raw = os_env_value("BLOODY_WEB_OS_VERSION")
+    if os_valid_version(raw) {
+        return raw
+    }
+    UNKNOWN_VERSION
+}
+
+priv fn os_probe_hostname() -> Option<str> needs { std.sys.Env } {
+    try {
+        .Some(std.sys.Env.hostname()?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn os_hostname_text() -> str needs { std.sys.Env } {
+    let probed = match os_probe_hostname() {
+        .Some(value) => value
+        .None => ""
+    }
+    if os_valid_hostname(probed) {
+        return probed
+    }
+    let env_host = os_env_value("HOSTNAME")
+    if os_valid_hostname(env_host) {
+        return env_host
+    }
+    let env_computer = os_env_value("COMPUTERNAME")
+    if os_valid_hostname(env_computer) {
+        return env_computer
+    }
+    DEFAULT_HOSTNAME
+}
+
+priv fn os_theme_value() -> OsTheme needs { std.sys.Env } {
+    let raw = os_env_value("BLOODY_WEB_THEME")
+    match os_normalize_theme(raw) {
+        .Some(theme) => theme
+        .None => .Unknown
+    }
+}
+
+priv fn os_snapshot_build() -> OsSnapshot needs { std.sys.Env } {
+    OsSnapshot {
+        platform: platform_for_os(std.os.target())
+        arch: os_live_arch_name()
+        family: family_for_os(std.os.target())
+        os_type: os_type_for_os(std.os.target())
+        version: os_version_text()
+        locale: os_locale_text()
+        hostname: os_hostname_text()
+        eol: eol_for_os(std.os.target())
+        theme: os_theme_value()
+    }
+}
+
+pub layer OsInfoLive: OsInfo needs { std.sys.Env } {
+    fn platform() -> str {
+        platform_for_os(std.os.target())
+    }
+
+    fn arch() -> str {
+        os_live_arch_name()
+    }
+
+    fn family() -> str {
+        family_for_os(std.os.target())
+    }
+
+    fn os_type() -> str {
+        os_type_for_os(std.os.target())
+    }
+
+    fn version() -> str {
+        os_version_text()
+    }
+
+    fn locale() -> str {
+        os_locale_text()
+    }
+
+    fn hostname() -> str {
+        os_hostname_text()
+    }
+
+    fn eol() -> str {
+        eol_for_os(std.os.target())
+    }
+
+    fn theme() -> OsTheme {
+        os_theme_value()
+    }
+
+    fn snapshot() -> OsSnapshot {
+        os_snapshot_build()
+    }
+}
+
+pub layer OsInfoStub: OsInfo {
+    fn platform() -> str {
+        "stub"
+    }
+
+    fn arch() -> str {
+        "unknown"
+    }
+
+    fn family() -> str {
+        "unknown"
+    }
+
+    fn os_type() -> str {
+        "stub"
+    }
+
+    fn version() -> str {
+        "0.0.0"
+    }
+
+    fn locale() -> str {
+        "en-US"
+    }
+
+    fn hostname() -> str {
+        "stub"
+    }
+
+    fn eol() -> str {
+        "\n"
+    }
+
+    fn theme() -> OsTheme {
+        .Unknown
+    }
+
+    fn snapshot() -> OsSnapshot {
+        OsSnapshot {
+            platform: "stub"
+            arch: "unknown"
+            family: "unknown"
+            os_type: "stub"
+            version: "0.0.0"
+            locale: "en-US"
+            hostname: "stub"
+            eol: "\n"
+            theme: .Unknown
+        }
+    }
+}

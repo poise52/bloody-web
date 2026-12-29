@@ -1,0 +1,192 @@
+// Headless tests for process stubs, single-instance locks, argv forwarding, and validation.
+namespace web_process
+
+priv fn process_test_long_id() -> str {
+    let out = std.bytes.Bytes.with_capacity(MAX_APP_ID_LEN + 1)
+    let i: u64 = 0
+    while i <= MAX_APP_ID_LEN {
+        out.push_byte(97)
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn process_test_valid_id_zero_alloc() -> bool {
+    try {
+        validate_app_id("com.example.app")?
+        true
+    } catch {
+        err => err.kind == .Unknown
+    }
+}
+
+test "validate_app_id accepts safe reverse-DNS identifiers without allocations" {
+    assert process_test_valid_id_zero_alloc()
+    validate_app_id("my_app-1")?
+    validate_app_id("app")?
+}
+
+test "AppProcessStub records exit and relaunch requests without terminating" {
+    provide { AppProcessStub } {
+        assert AppProcessStubCtrl.exit_codes().len() == 0
+        assert AppProcessStubCtrl.relaunches().len() == 0
+        AppProcess.exit(0)
+        AppProcess.exit(7)
+        AppProcess.exit(-1)
+        let args: Vec<str> = ["--profile", "dev", "two words"]
+        AppProcess.relaunch(args.view_of())?
+        let exits = AppProcessStubCtrl.exit_codes()
+        assert exits.len() == 3
+        assert exits[0] == 0
+        assert exits[1] == 7
+        assert exits[2] == -1
+        let relaunches = AppProcessStubCtrl.relaunches()
+        assert relaunches.len() == 1
+        assert relaunches[0].len() == 3
+        assert relaunches[0][0] == "--profile"
+        assert relaunches[0][1] == "dev"
+        assert relaunches[0][2] == "two words"
+        AppProcessStubCtrl.clear()
+        assert AppProcessStubCtrl.exit_codes().len() == 0
+        assert AppProcessStubCtrl.relaunches().len() == 0
+    }
+}
+
+test "SingleInstanceStub enforces lock contention and forwards arguments" {
+    provide { SingleInstanceStub } {
+        let idle: Vec<str> = ["--early"]
+        assert !SingleInstance.forward_args("com.example.app", "/state", idle.view_of(), "/work")?
+        let first = SingleInstance.acquire_lock("com.example.app", "/state")?
+        assert first.acquired
+        assert first.lock_path == "/state/single-instance-com.example.app.lock"
+        assert first.inbox_path == "/state/single-instance-com.example.app.inbox"
+        let second = SingleInstance.acquire_lock("com.example.app", "/state")?
+        assert !second.acquired
+        let args: Vec<str> = ["--open", "/tmp/a b.txt"]
+        assert SingleInstance.forward_args("com.example.app", "/state", args.view_of(), "/work")?
+        match SingleInstance.poll_forwarded("com.example.app", "/state")? {
+            .Some(record) => {
+                assert record.args.len() == 2
+                assert record.args[0] == "--open"
+                assert record.args[1] == "/tmp/a b.txt"
+                assert record.cwd == "/work"
+            }
+            .None => assert false
+        }
+        assert SingleInstance.poll_forwarded("com.example.app", "/state")?.is_none()
+        SingleInstance.release_lock("com.example.app", "/state")?
+        assert !SingleInstance.forward_args("com.example.app", "/state", idle.view_of(), "/work")?
+        let reacquired = SingleInstance.acquire_lock("com.example.app", "/state")?
+        assert reacquired.acquired
+    }
+}
+
+test "SingleInstanceLive locks forwards polls and releases under MemFs" {
+    provide { std.sys.MemFs, SingleInstanceLive } {
+        let idle: Vec<str> = ["--idle"]
+        assert !SingleInstance.forward_args("com.example.desktop", "/state", idle.view_of(), "/workspace")?
+        let first = SingleInstance.acquire_lock("com.example.desktop", "/state")?
+        assert first.acquired
+        assert first.lock_path == "/state/single-instance-com.example.desktop.lock"
+        assert std.sys.Fs.exists(first.lock_path)?
+        let second = SingleInstance.acquire_lock("com.example.desktop", "/state")?
+        assert !second.acquired
+        let args: Vec<str> = ["--route", "/items?x=1"]
+        assert SingleInstance.forward_args("com.example.desktop", "/state", args.view_of(), "/workspace")?
+        match SingleInstance.poll_forwarded("com.example.desktop", "/state")? {
+            .Some(record) => {
+                assert record.args.len() == 2
+                assert record.args[0] == "--route"
+                assert record.args[1] == "/items?x=1"
+                assert record.cwd == "/workspace"
+            }
+            .None => assert false
+        }
+        assert SingleInstance.poll_forwarded("com.example.desktop", "/state")?.is_none()
+        let more: Vec<str> = ["--second"]
+        assert SingleInstance.forward_args("com.example.desktop", "/state", more.view_of(), "/workspace")?
+        assert SingleInstance.forward_args("com.example.desktop", "/state", more.view_of(), "/workspace")?
+        match SingleInstance.poll_forwarded("com.example.desktop", "/state")? {
+            .Some(record) => assert record.args.len() == 1 && record.args[0] == "--second"
+            .None => assert false
+        }
+        match SingleInstance.poll_forwarded("com.example.desktop", "/state")? {
+            .Some(record) => assert record.args.len() == 1 && record.args[0] == "--second"
+            .None => assert false
+        }
+        SingleInstance.release_lock("com.example.desktop", "/state")?
+        assert !(std.sys.Fs.exists(first.lock_path)?)
+        assert !(std.sys.Fs.exists(first.inbox_path)?)
+        let third = SingleInstance.acquire_lock("com.example.desktop", "/state")?
+        assert third.acquired
+    }
+}
+
+test "SingleInstance rejects bad app_id and traversal lock_dir values" {
+    let bad_ids: Vec<str> = ["", "../escape", "com/evil", "com\\evil", "..", ".hidden", "trailing.", "a..b", "with space", "bad\x00id"]
+    provide { SingleInstanceStub } {
+        for bad in bad_ids {
+            let rejected = try {
+                let _ = SingleInstance.acquire_lock(bad, "/state")?
+                false
+            } catch {
+                err => err.kind == .PermissionDenied || err.kind == .InvalidPayload || err.kind == .ProtocolRejected
+            }
+            assert rejected
+        }
+        let too_long = process_test_long_id()
+        let rejected_long = try {
+            let _ = SingleInstance.acquire_lock(too_long, "/state")?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert rejected_long
+        let traversal_dir = try {
+            let _ = SingleInstance.acquire_lock("com.example.app", "/state/../escape")?
+            false
+        } catch {
+            err => err.kind == .PermissionDenied
+        }
+        assert traversal_dir
+        let relative_dir = try {
+            let _ = SingleInstance.acquire_lock("com.example.app", "state")?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert relative_dir
+    }
+    provide { std.sys.MemFs, SingleInstanceLive } {
+        let traversal = try {
+            let _ = SingleInstance.acquire_lock("../evil", "/state")?
+            false
+        } catch {
+            err => err.kind == .PermissionDenied
+        }
+        assert traversal
+        let separator = try {
+            let _ = SingleInstance.acquire_lock("com/evil", "/state")?
+            false
+        } catch {
+            err => err.kind == .PermissionDenied
+        }
+        assert separator
+        let empty = try {
+            let _ = SingleInstance.acquire_lock("", "/state")?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert empty
+        let dir_escape = try {
+            let _ = SingleInstance.acquire_lock("com.example.app", "/state/../elsewhere")?
+            false
+        } catch {
+            err => err.kind == .PermissionDenied
+        }
+        assert dir_escape
+        assert !(std.sys.Fs.exists("/state")?)
+    }
+}

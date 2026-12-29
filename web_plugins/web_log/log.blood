@@ -1,0 +1,498 @@
+// Leveled log records with injection-safe formatting, rotating file storage, and pure stub layer.
+namespace web_log
+
+@derive(Copy, Eq, Show)
+pub enum LogLevel {
+    Trace
+    Debug
+    Info
+    Warn
+    Error
+}
+
+pub fn LogLevel.rank(level: LogLevel) -> u8 {
+    match level {
+        .Trace => 0
+        .Debug => 1
+        .Info => 2
+        .Warn => 3
+        .Error => 4
+    }
+}
+
+pub fn LogLevel.label(level: LogLevel) -> str {
+    match level {
+        .Trace => "TRACE"
+        .Debug => "DEBUG"
+        .Info => "INFO"
+        .Warn => "WARN"
+        .Error => "ERROR"
+    }
+}
+
+pub fn LogLevel.allows(level: LogLevel, min_level: LogLevel) -> bool {
+    LogLevel.rank(level) >= LogLevel.rank(min_level)
+}
+
+@derive(Copy, Eq, Show)
+pub enum LogTarget {
+    Stdout
+    File
+    Webview
+}
+
+pub fn LogTarget.label(target: LogTarget) -> str {
+    match target {
+        .Stdout => "stdout"
+        .File => "file"
+        .Webview => "webview"
+    }
+}
+
+@derive(Eq, Show)
+pub struct LogRecord {
+    pub level: LogLevel
+    pub target: LogTarget
+    pub message: str
+}
+
+pub fn LogRecord.new(level: LogLevel, target: LogTarget, message: str) -> LogRecord {
+    LogRecord {
+        level: level
+        target: target
+        message: message.clone()
+    }
+}
+
+@derive(Eq, Show)
+pub struct RotatingFileLogConfig {
+    pub dir: str
+    pub file_name: str
+    pub max_bytes: u64
+    pub max_files: u32
+}
+
+pub fn RotatingFileLogConfig.new(
+    dir: str,
+    file_name: str,
+    max_bytes: u64,
+    max_files: u32,
+) -> RotatingFileLogConfig {
+    RotatingFileLogConfig {
+        dir: dir.clone()
+        file_name: file_name.clone()
+        max_bytes: max_bytes
+        max_files: max_files
+    }
+}
+
+priv fn log_hex_digit(v: u32) -> u8 {
+    if v < 10 {
+        48 + v.to_u8()
+    } else {
+        87 + v.to_u8()
+    }
+}
+
+pub fn sanitize_message(message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(message.len() + 8)
+    let i: u64 = 0
+    let n = message.len()
+    while i < n {
+        let b = message.byte(i)
+        if b == '\\' {
+            out.push_byte('\\')
+            out.push_byte('\\')
+        } else if b == '\n' {
+            out.push_byte('\\')
+            out.push_byte('n')
+        } else if b == '\r' {
+            out.push_byte('\\')
+            out.push_byte('r')
+        } else if b == '\t' {
+            out.push_byte('\\')
+            out.push_byte('t')
+        } else if b < 32 || b == 127 {
+            out.push_byte('\\')
+            out.push_byte('x')
+            out.push_byte(log_hex_digit((b >> 4).to_u32()))
+            out.push_byte(log_hex_digit((b & 15).to_u32()))
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn format_log_line(record: LogRecord) -> str {
+    let out = ""
+    out.push("[")
+    out.push(LogLevel.label(record.level))
+    out.push("] [")
+    out.push(LogTarget.label(record.target))
+    out.push("] ")
+    out.push(sanitize_message(record.message))
+    out.push("\n")
+    out
+}
+
+pub service WebLog {
+    fn log_record(record: LogRecord) fails { web_core.WebError }
+    fn flush() fails { web_core.WebError }
+    fn set_min_level(level: LogLevel) fails { web_core.WebError }
+    fn records() -> Vec<LogRecord>
+}
+
+@derive(Copy)
+priv struct LogLiveState {
+    priv min_level: LogLevel
+}
+
+priv struct LogStubState {
+    priv min_level: LogLevel
+    priv records: Vec<LogRecord>
+}
+
+pub layer WebLogLive(move config: RotatingFileLogConfig): WebLog needs { std.sys.Fs } {
+    let state: std.sync.Shared<std.sync.Mutex<LogLiveState>> =
+        std.sync.Shared.new_mutex<LogLiveState>(LogLiveState { min_level: .Info })
+
+    fn log_record(record: LogRecord) fails { web_core.WebError } {
+        log_live_record(state, config, record)?
+    }
+
+    fn flush() fails { web_core.WebError } {
+        log_live_flush(config)?
+    }
+
+    fn set_min_level(level: LogLevel) {
+        log_live_set_min_level(state, level)
+    }
+
+    fn records() -> Vec<LogRecord> {
+        Vec.new<LogRecord>()
+    }
+}
+
+pub layer WebLogStub: WebLog {
+    let state: std.sync.Shared<std.sync.Mutex<LogStubState>> =
+        std.sync.Shared.new_mutex<LogStubState>(LogStubState {
+            min_level: .Info
+            records: Vec.new<LogRecord>()
+        })
+
+    fn log_record(record: LogRecord) {
+        log_stub_record(state, record)
+    }
+
+    fn flush() {
+        log_stub_flush(state)
+    }
+
+    fn set_min_level(level: LogLevel) {
+        log_stub_set_min_level(state, level)
+    }
+
+    fn records() -> Vec<LogRecord> {
+        log_stub_records(state)
+    }
+}
+
+priv fn log_map_io(e: std.sys.IoError) -> web_core.WebError {
+    match e.kind {
+        .NotFound => web_core.WebError { kind: .InvalidPayload, detail: "log path not found" }
+        .Denied => web_core.WebError { kind: .PermissionDenied, detail: "log filesystem permission denied" }
+        .NotPermitted => web_core.WebError { kind: .PermissionDenied, detail: "log filesystem operation not permitted" }
+        .Invalid => web_core.WebError { kind: .InvalidPayload, detail: "invalid log path or size" }
+        .IsDir => web_core.WebError { kind: .InvalidPayload, detail: "log path is a directory" }
+        .NotDir => web_core.WebError { kind: .InvalidPayload, detail: "log path component is not a directory" }
+        _ => web_core.WebError { kind: .Unknown, detail: "log filesystem operation failed" }
+    }
+}
+
+priv fn log_stub_record(
+    shared: std.sync.Shared<std.sync.Mutex<LogStubState>>,
+    record: LogRecord,
+) -> () {
+    std.sync.Shared.with_mutex<LogStubState, ()>(shared, |mut state: LogStubState| {
+        if LogLevel.allows(record.level, state.min_level) {
+            state.records.push(LogRecord {
+                level: record.level
+                target: record.target
+                message: sanitize_message(record.message)
+            })
+        }
+    })
+}
+
+priv fn log_stub_flush(shared: std.sync.Shared<std.sync.Mutex<LogStubState>>) -> () {
+    let _ = shared
+}
+
+priv fn log_stub_set_min_level(
+    shared: std.sync.Shared<std.sync.Mutex<LogStubState>>,
+    level: LogLevel,
+) -> () {
+    std.sync.Shared.with_mutex<LogStubState, ()>(shared, |mut state: LogStubState| {
+        state.min_level = level
+    })
+}
+
+priv fn log_stub_collect(state: LogStubState) -> Vec<LogRecord> {
+    let out = Vec.new<LogRecord>()
+    for record in state.records {
+        out.push(LogRecord {
+            level: record.level
+            target: record.target
+            message: record.message.clone()
+        })
+    }
+    out
+}
+
+priv fn log_stub_records(
+    shared: std.sync.Shared<std.sync.Mutex<LogStubState>>,
+) -> Vec<LogRecord> {
+    let got: Vec<LogRecord> = Vec.new<LogRecord>()
+    std.sync.Shared.with_mutex<LogStubState, ()>(shared, |mut state: LogStubState| {
+        got = log_stub_collect(state)
+    })
+    got
+}
+
+priv fn log_current_min(shared: std.sync.Shared<std.sync.Mutex<LogLiveState>>) -> LogLevel {
+    let got: LogLevel = .Info
+    std.sync.Shared.with_mutex<LogLiveState, ()>(shared, |mut state: LogLiveState| {
+        got = state.min_level
+    })
+    got
+}
+
+priv fn log_live_set_min_level(
+    shared: std.sync.Shared<std.sync.Mutex<LogLiveState>>,
+    level: LogLevel,
+) -> () {
+    std.sync.Shared.with_mutex<LogLiveState, ()>(shared, |mut state: LogLiveState| {
+        state.min_level = level
+    })
+}
+
+priv fn log_live_flush(config: RotatingFileLogConfig) -> () needs { std.sys.Fs } fails { web_core.WebError } {
+    let dir = log_normalize_dir(config.dir)?
+    log_validate_file_name(config.file_name)?
+    log_validate_limits(config.max_bytes, config.max_files)?
+    log_ensure_dir(dir)?
+}
+
+priv fn log_live_record(
+    shared: std.sync.Shared<std.sync.Mutex<LogLiveState>>,
+    config: RotatingFileLogConfig,
+    record: LogRecord,
+) -> () needs { std.sys.Fs } fails { web_core.WebError } {
+    let min_level = log_current_min(shared)
+    if !LogLevel.allows(record.level, min_level) {
+        return
+    }
+    let line = format_log_line(record)
+    log_append_line(config, line)?
+}
+
+priv fn log_validate_limits(max_bytes: u64, max_files: u32) -> () fails { web_core.WebError } {
+    if max_bytes == 0 {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "log max_bytes must be positive" }
+    }
+    if max_files == 0 {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "log max_files must be at least one" }
+    }
+}
+
+priv fn log_normalize_dir(raw: str) -> str fails { web_core.WebError } {
+    let n = raw.len()
+    if n == 0 || raw.byte(0) != 47 {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "log directory must be an absolute path" }
+    }
+    let k: u64 = 0
+    while k < n {
+        let b = raw.byte(k)
+        if b == 0 || b == 92 {
+            fail web_core.WebError { kind: .InvalidPayload, detail: "log directory contains an unsafe byte" }
+        }
+        k += 1
+    }
+    let out = std.bytes.Bytes.new()
+    let start: u64 = 1
+    let i: u64 = 1
+    while i <= n {
+        let b: u8 = if i == n { 47 } else { raw.byte(i) }
+        if b == 47 {
+            let seg_len = i - start
+            if seg_len == 2 && raw.byte(start) == 46 && raw.byte(start + 1) == 46 {
+                fail web_core.WebError { kind: .InvalidPayload, detail: "log directory traversal segment rejected" }
+            }
+            if seg_len > 0 && !(seg_len == 1 && raw.byte(start) == 46) {
+                out.push_byte(47)
+                out.push_str_range(raw, start, seg_len)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if out.len() == 0 {
+        return "/"
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn log_validate_file_name(name: str) fails { web_core.WebError } {
+    let n = name.len()
+    if n == 0 || n > 128 {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "log file name length is invalid" }
+    }
+    if name == "." || name == ".." {
+        fail web_core.WebError { kind: .InvalidPayload, detail: "log file name is reserved" }
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = name.byte(i)
+        if b == 0 || b == 47 || b == 92 || b < 32 || b == 127 {
+            fail web_core.WebError { kind: .InvalidPayload, detail: "log file name contains unsafe bytes" }
+        }
+        i += 1
+    }
+}
+
+priv fn log_join(dir: str, name: str) -> str {
+    if dir == "/" {
+        "/$name"
+    } else {
+        "$dir/$name"
+    }
+}
+
+priv fn log_backup_path(dir: str, file_name: str, idx: u32) -> str {
+    let name = ""
+    name.push(file_name)
+    name.push(".")
+    name.push("$idx")
+    log_join(dir, name)
+}
+
+priv fn log_path_exists(path: str) -> bool needs { std.sys.Fs } fails { web_core.WebError } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail log_map_io(e)
+    }
+}
+
+priv fn log_ensure_dir(dir: str) -> () needs { std.sys.Fs } fails { web_core.WebError } {
+    let present = log_path_exists(dir)?
+    if !present {
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+        } catch {
+            e => fail log_map_io(e)
+        }
+    }
+}
+
+priv fn log_remove_if_present(path: str) -> () needs { std.sys.Fs } fails { web_core.WebError } {
+    let present = log_path_exists(path)?
+    if present {
+        try {
+            std.sys.Fs.remove(path)?
+        } catch {
+            e => fail log_map_io(e)
+        }
+    }
+}
+
+priv fn log_active_size(path: str) -> u64 needs { std.sys.Fs } fails { web_core.WebError } {
+    let present = log_path_exists(path)?
+    if !present {
+        return 0
+    }
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        e => fail log_map_io(e)
+    }
+    st.len
+}
+
+priv fn log_rotate(
+    config: RotatingFileLogConfig,
+    active_path: str,
+) -> () needs { std.sys.Fs } fails { web_core.WebError } {
+    if config.max_files <= 1 {
+        log_remove_if_present(active_path)?
+        return
+    }
+    let last: u32 = config.max_files - 1
+    let oldest = log_backup_path(config.dir, config.file_name, last)
+    log_remove_if_present(oldest)?
+    let idx: u32 = last
+    while idx > 1 {
+        let src = log_backup_path(config.dir, config.file_name, idx - 1)
+        let dst = log_backup_path(config.dir, config.file_name, idx)
+        if log_path_exists(src)? {
+            log_remove_if_present(dst)?
+            try {
+                std.sys.Fs.rename(src, dst)?
+            } catch {
+                e => fail log_map_io(e)
+            }
+        }
+        idx -= 1
+    }
+    let present = log_path_exists(active_path)?
+    if present {
+        let first = log_backup_path(config.dir, config.file_name, 1)
+        log_remove_if_present(first)?
+        try {
+            std.sys.Fs.rename(active_path, first)?
+        } catch {
+            e => fail log_map_io(e)
+        }
+    }
+}
+
+priv fn log_append_line(
+    config: RotatingFileLogConfig,
+    line: str,
+) -> () needs { std.sys.Fs } fails { web_core.WebError } {
+    let dir = log_normalize_dir(config.dir)?
+    log_validate_file_name(config.file_name)?
+    log_validate_limits(config.max_bytes, config.max_files)?
+    let normalized = RotatingFileLogConfig {
+        dir: dir
+        file_name: config.file_name.clone()
+        max_bytes: config.max_bytes
+        max_files: config.max_files
+    }
+    log_ensure_dir(normalized.dir)?
+    let active = log_join(normalized.dir, normalized.file_name)
+    let line_len = line.len()
+    let current = log_active_size(active)?
+    if current > 0 && current + line_len > normalized.max_bytes {
+        log_rotate(normalized, active)?
+        current = 0
+    }
+    let payload = Vec.with_capacity<u8>(current + line_len)
+    if current > 0 {
+        let existing = try {
+            std.sys.Fs.read(active)?
+        } catch {
+            e => fail log_map_io(e)
+        }
+        payload.push_bytes(existing.view_of())
+    }
+    let line_bytes = std.bytes.of_str(line)
+    payload.push_bytes(line_bytes.view_of())
+    try {
+        std.sys.Fs.write_atomic(active, payload)?
+    } catch {
+        e => fail log_map_io(e)
+    }
+}

@@ -1,0 +1,524 @@
+// Headless tests for autostart validation, platform generators, MemFs live layer, and stub.
+namespace web_autostart
+
+@budget(max_heap_allocs: 0)
+priv fn autostart_test_hot_validators() -> bool {
+    !autostart_has_control("safe path")
+        && autostart_has_control("bad\nline")
+        && autostart_has_control("bad\x00byte")
+        && autostart_app_name_char('A')
+        && !autostart_app_name_char('/')
+        && autostart_app_id_char('.')
+        && autostart_ascii_alpha('z')
+        && autostart_ascii_digit('9')
+}
+
+priv fn autostart_test_mac_config() -> AutostartConfig fails { web_core.WebError } {
+    let args: Vec<str> = ["--minimized", "A&B <tag>", "\"quoted\""]
+    AutostartConfig.new(
+        "Demo App",
+        "com.example.demo",
+        "/Applications/Demo App.app/Contents/MacOS/demo",
+        args,
+    )?
+}
+
+priv fn autostart_test_linux_config() -> AutostartConfig fails { web_core.WebError } {
+    let args: Vec<str> = ["--flag", "a b", "100%", r#"$HOME"#]
+    AutostartConfig.new(
+        "My App",
+        "com.example.myapp",
+        "/usr/bin/demo",
+        args,
+    )?
+}
+
+priv fn autostart_test_windows_config() -> AutostartConfig fails { web_core.WebError } {
+    let args: Vec<str> = ["--minimized", "a b"]
+    AutostartConfig.new(
+        "Demo App",
+        "com.example.demo",
+        "C:\\Program Files\\Demo\\demo.exe",
+        args,
+    )?
+}
+
+priv fn autostart_test_bad_config() -> AutostartConfig {
+    AutostartConfig {
+        app_name: "Demo"
+        app_id: "com.example.demo"
+        exec_path: "relative/demo"
+        args: Vec.new<str>()
+    }
+}
+
+test "autostart byte validators stay zero allocation" {
+    assert autostart_test_hot_validators()
+}
+
+test "platform mapping and labels cover all targets" {
+    assert AutostartPlatform.label(.MacOsLaunchAgent) == "macos-launch-agent"
+    assert AutostartPlatform.label(.LinuxXdgAutostart) == "linux-xdg-autostart"
+    assert AutostartPlatform.label(.WindowsRunKey) == "windows-run-key"
+    assert windows_run_key_path() == WINDOWS_RUN_KEY
+    let current = AutostartPlatform.current()
+    match std.os.target() {
+        .MacOs => assert current == .MacOsLaunchAgent
+        .Windows => assert current == .WindowsRunKey
+        .Linux => assert current == .LinuxXdgAutostart
+        .Wasm => assert current == .LinuxXdgAutostart
+    }
+}
+
+test "AutostartConfig.new validates and clones configuration" {
+    let config = autostart_test_mac_config()?
+    assert config.app_name == "Demo App"
+    assert config.app_id == "com.example.demo"
+    assert config.exec_path == "/Applications/Demo App.app/Contents/MacOS/demo"
+    assert config.args.len() == 3
+    assert config.args[0] == "--minimized"
+    assert config.args[2] == "\"quoted\""
+    let empty_args = Vec.new<str>()
+    let minimal = AutostartConfig.new("demo", "com.example.demo", "/usr/bin/demo", empty_args)?
+    assert minimal.args.len() == 0
+    let windows = AutostartConfig.new(
+        "Demo",
+        "com.example.win",
+        "C:\\Program Files\\Demo\\demo.exe",
+        Vec.new<str>(),
+    )?
+    assert windows.exec_path == "C:\\Program Files\\Demo\\demo.exe"
+}
+
+test "app_name validation rejects unsafe names" {
+    let bad_names: Vec<str> = ["", ".", "..", ".hidden", "trail.", "trail ", "a/b", "a\\b", "bad\nname", "bad\x00name"]
+    for name in bad_names {
+        let config = AutostartConfig {
+            app_name: name.clone()
+            app_id: "com.example.demo"
+            exec_path: "/usr/bin/demo"
+            args: Vec.new<str>()
+        }
+        let rejected = try {
+            validate_config(config)?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert rejected
+    }
+    let too_long = ""
+    let i: u64 = 0
+    while i < MAX_APP_NAME_BYTES + 1 {
+        too_long.push("a")
+        i += 1
+    }
+    let config = AutostartConfig {
+        app_name: too_long
+        app_id: "com.example.demo"
+        exec_path: "/usr/bin/demo"
+        args: Vec.new<str>()
+    }
+    let rejected = try {
+        validate_config(config)?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert rejected
+}
+
+test "app_id validation rejects traversal and unsafe identifiers" {
+    let bad_ids: Vec<str> = ["", ".", "..", ".start", "end.", "a..b", "a/b", "a\\b", "has space", "bad\nline"]
+    for id in bad_ids {
+        let config = AutostartConfig {
+            app_name: "Demo"
+            app_id: id.clone()
+            exec_path: "/usr/bin/demo"
+            args: Vec.new<str>()
+        }
+        let rejected = try {
+            validate_config(config)?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert rejected
+    }
+}
+
+test "exec_path validation requires absolute executable paths" {
+    let bad_paths: Vec<str> = [
+        "",
+        "demo",
+        "bin/demo",
+        "C:relative.exe",
+        "/usr/bin/",
+        "/usr/bin/demo/",
+        "C:\\Program Files\\Demo\\",
+        "/usr/bin/\x00demo",
+        "/usr/bin/bad\nname",
+    ]
+    for path in bad_paths {
+        let config = AutostartConfig {
+            app_name: "Demo"
+            app_id: "com.example.demo"
+            exec_path: path.clone()
+            args: Vec.new<str>()
+        }
+        let rejected = try {
+            validate_config(config)?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert rejected
+    }
+    let traversal = AutostartConfig {
+        app_name: "Demo"
+        app_id: "com.example.demo"
+        exec_path: "/usr/bin/../bin/demo"
+        args: Vec.new<str>()
+    }
+    let rejected = try {
+        validate_config(traversal)?
+        false
+    } catch {
+        err => err.kind == .PermissionDenied
+    }
+    assert rejected
+    let windows_traversal = AutostartConfig {
+        app_name: "Demo"
+        app_id: "com.example.demo"
+        exec_path: "C:\\Program Files\\..\\demo.exe"
+        args: Vec.new<str>()
+    }
+    let rejected_windows = try {
+        validate_config(windows_traversal)?
+        false
+    } catch {
+        err => err.kind == .PermissionDenied
+    }
+    assert rejected_windows
+}
+
+test "args validation bounds count length and control bytes" {
+    let many = Vec.new<str>()
+    let i: u64 = 0
+    while i < MAX_ARGS + 1 {
+        many.push("--flag")
+        i += 1
+    }
+    let config = AutostartConfig {
+        app_name: "Demo"
+        app_id: "com.example.demo"
+        exec_path: "/usr/bin/demo"
+        args: many
+    }
+    let too_many = try {
+        validate_config(config)?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert too_many
+    let long_arg = ""
+    let j: u64 = 0
+    while j < MAX_ARG_BYTES + 1 {
+        long_arg.push("a")
+        j += 1
+    }
+    let long_args: Vec<str> = [long_arg]
+    let config_long = AutostartConfig {
+        app_name: "Demo"
+        app_id: "com.example.demo"
+        exec_path: "/usr/bin/demo"
+        args: long_args
+    }
+    let too_long = try {
+        validate_config(config_long)?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert too_long
+    let control_args: Vec<str> = ["bad\narg", "bad\x00arg"]
+    for arg in control_args {
+        let single: Vec<str> = []
+        single.push(arg.clone())
+        let config_control = AutostartConfig {
+            app_name: "Demo"
+            app_id: "com.example.demo"
+            exec_path: "/usr/bin/demo"
+            args: single
+        }
+        let rejected = try {
+            validate_config(config_control)?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert rejected
+    }
+}
+
+test "launch agent and desktop paths validate directories and names" {
+    assert launch_agent_path("/agents", "com.example.demo")? == "/agents/com.example.demo.plist"
+    assert launch_agent_path("/agents/", "com.example.demo")? == "/agents/com.example.demo.plist"
+    assert launch_agent_path("/", "com.example.demo")? == "/com.example.demo.plist"
+    assert xdg_desktop_path("/xdg", "My App")? == "/xdg/My App.desktop"
+    assert xdg_desktop_path("/xdg/", "My App")? == "/xdg/My App.desktop"
+    let relative = try {
+        let _ = launch_agent_path("agents", "com.example.demo")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert relative
+    let traversal = try {
+        let _ = launch_agent_path("/agents/../escape", "com.example.demo")?
+        false
+    } catch {
+        err => err.kind == .PermissionDenied
+    }
+    assert traversal
+    let bad_id = try {
+        let _ = launch_agent_path("/agents", "../escape")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert bad_id
+    let bad_name = try {
+        let _ = xdg_desktop_path("/xdg", "bad/name")?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert bad_name
+}
+
+test "render_launch_agent_plist escapes XML and lists arguments" {
+    let config = autostart_test_mac_config()?
+    let plist = render_launch_agent_plist(config)?
+    assert plist.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+    assert plist.contains("<!DOCTYPE plist PUBLIC")
+    assert plist.contains("<key>Label</key>")
+    assert plist.contains("<string>com.example.demo</string>")
+    assert plist.contains("<key>ProgramArguments</key>")
+    assert plist.contains("<string>/Applications/Demo App.app/Contents/MacOS/demo</string>")
+    assert plist.contains("<string>--minimized</string>")
+    assert plist.contains("<string>A&amp;B &lt;tag&gt;</string>")
+    assert plist.contains("<string>&quot;quoted&quot;</string>")
+    assert plist.contains("<key>RunAtLoad</key>")
+    assert plist.ends_with("</plist>\n")
+    let bad = autostart_test_bad_config()
+    let rejected = try {
+        let _ = render_launch_agent_plist(bad)?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert rejected
+}
+
+test "render_xdg_desktop quotes and escapes Exec arguments" {
+    let config = autostart_test_linux_config()?
+    let desktop = render_xdg_desktop(config)?
+    assert desktop.starts_with("[Desktop Entry]\n")
+    assert desktop.contains("Type=Application\n")
+    assert desktop.contains("Name=My App\n")
+    assert desktop.contains(r#"Exec=/usr/bin/demo --flag "a b" "100%%" "\$HOME""#)
+    assert desktop.contains("Terminal=false\n")
+    assert desktop.contains("X-GNOME-Autostart-enabled=true\n")
+    assert desktop.ends_with("\n")
+    let bad = autostart_test_bad_config()
+    let rejected = try {
+        let _ = render_xdg_desktop(bad)?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert rejected
+}
+
+test "format_windows_run_value and reg entry escape quotes and backslashes" {
+    let config = autostart_test_windows_config()?
+    let value = format_windows_run_value(config)?
+    assert value == r#""C:\Program Files\Demo\demo.exe" --minimized "a b""#
+    let quoted_args: Vec<str> = ["say \"hi\""]
+    let quoted_config = AutostartConfig.new(
+        "Demo App",
+        "com.example.demo",
+        "C:\\Program Files\\Demo\\demo.exe",
+        quoted_args,
+    )?
+    let quoted_value = format_windows_run_value(quoted_config)?
+    assert quoted_value.contains(r#"\"hi\""#)
+    let reg = render_windows_reg_entry(config)?
+    assert reg.starts_with("Windows Registry Editor Version 5.00\r\n\r\n")
+    assert reg.contains(r#"[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run]"#)
+    assert reg.contains("\"Demo App\"=\"")
+    assert reg.contains(r#"\"C:\\Program Files\\Demo\\demo.exe\" --minimized \"a b\""#)
+    let bad = autostart_test_bad_config()
+    let rejected = try {
+        let _ = format_windows_run_value(bad)?
+        false
+    } catch {
+        err => err.kind == .InvalidPayload
+    }
+    assert rejected
+}
+
+test "AutostartStub tracks enabled state without capabilities" {
+    let config = autostart_test_mac_config()?
+    let other = autostart_test_linux_config()?
+    provide { AutostartStub } {
+        assert !Autostart.is_enabled(config)?
+        Autostart.enable(config)?
+        assert Autostart.is_enabled(config)?
+        Autostart.enable(config)?
+        assert Autostart.is_enabled(config)?
+        assert !Autostart.is_enabled(other)?
+        Autostart.enable(other)?
+        assert Autostart.is_enabled(other)?
+        Autostart.disable(config)?
+        assert !Autostart.is_enabled(config)?
+        assert Autostart.is_enabled(other)?
+        Autostart.disable(config)?
+        assert Autostart.is_enabled(other)?
+        Autostart.disable(other)?
+        assert !Autostart.is_enabled(other)?
+        let bad = autostart_test_bad_config()
+        let enable_rejected = try {
+            Autostart.enable(bad)?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert enable_rejected
+        let disable_rejected = try {
+            Autostart.disable(bad)?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert disable_rejected
+        let check_rejected = try {
+            let _ = Autostart.is_enabled(bad)?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert check_rejected
+    }
+}
+
+test "AutostartStub state is isolated between provide scopes" {
+    let config = autostart_test_mac_config()?
+    provide { AutostartStub } {
+        Autostart.enable(config)?
+        assert Autostart.is_enabled(config)?
+    }
+    provide { AutostartStub } {
+        assert !Autostart.is_enabled(config)?
+    }
+}
+
+test "AutostartLive writes and removes macOS LaunchAgent under MemFs" {
+    let config = autostart_test_mac_config()?
+    let dir = "/agents"
+    provide { std.sys.MemFs, AutostartLive(.MacOsLaunchAgent, "/agents") } {
+        assert !Autostart.is_enabled(config)?
+        Autostart.enable(config)?
+        assert Autostart.is_enabled(config)?
+        let path = launch_agent_path(dir, config.app_id)?
+        assert std.sys.Fs.exists(path)?
+        let content = std.sys.Fs.read_text(path)?
+        assert content.contains("<key>Label</key>")
+        assert content.contains("<string>com.example.demo</string>")
+        assert content.contains("<string>A&amp;B &lt;tag&gt;</string>")
+        Autostart.enable(config)?
+        assert Autostart.is_enabled(config)?
+        Autostart.disable(config)?
+        assert !Autostart.is_enabled(config)?
+        assert !std.sys.Fs.exists(path)?
+        Autostart.disable(config)?
+        let bad = autostart_test_bad_config()
+        let rejected = try {
+            Autostart.enable(bad)?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert rejected
+    }
+}
+
+test "AutostartLive writes and removes Linux XDG desktop entry under MemFs" {
+    let config = autostart_test_linux_config()?
+    let dir = "/xdg-autostart"
+    provide { std.sys.MemFs, AutostartLive(.LinuxXdgAutostart, "/xdg-autostart") } {
+        assert !Autostart.is_enabled(config)?
+        Autostart.enable(config)?
+        assert Autostart.is_enabled(config)?
+        let path = xdg_desktop_path(dir, config.app_name)?
+        assert path == "/xdg-autostart/My App.desktop"
+        assert std.sys.Fs.exists(path)?
+        let content = std.sys.Fs.read_text(path)?
+        assert content.contains("[Desktop Entry]")
+        assert content.contains("Name=My App")
+        assert content.contains("Exec=/usr/bin/demo")
+        Autostart.enable(config)?
+        assert Autostart.is_enabled(config)?
+        Autostart.disable(config)?
+        assert !Autostart.is_enabled(config)?
+        assert !std.sys.Fs.exists(path)?
+        Autostart.disable(config)?
+    }
+}
+
+test "AutostartLive rejects unsafe directories and Windows registry requests" {
+    let config = autostart_test_windows_config()?
+    provide { std.sys.MemFs, AutostartLive(.MacOsLaunchAgent, "relative/dir") } {
+        let rejected = try {
+            Autostart.enable(config)?
+            false
+        } catch {
+            err => err.kind == .InvalidPayload
+        }
+        assert rejected
+    }
+    provide { std.sys.MemFs, AutostartLive(.LinuxXdgAutostart, "/agents/../escape") } {
+        let rejected = try {
+            Autostart.enable(config)?
+            false
+        } catch {
+            err => err.kind == .PermissionDenied
+        }
+        assert rejected
+    }
+    provide { std.sys.MemFs, AutostartLive(.WindowsRunKey, "/unused") } {
+        let enable_rejected = try {
+            Autostart.enable(config)?
+            false
+        } catch {
+            err => err.kind == .NotImplemented
+        }
+        assert enable_rejected
+        let disable_rejected = try {
+            Autostart.disable(config)?
+            false
+        } catch {
+            err => err.kind == .NotImplemented
+        }
+        assert disable_rejected
+        let check_rejected = try {
+            let _ = Autostart.is_enabled(config)?
+            false
+        } catch {
+            err => err.kind == .NotImplemented
+        }
+        assert check_rejected
+    }
+}

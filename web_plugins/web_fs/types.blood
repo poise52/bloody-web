@@ -1,0 +1,69 @@
+// Pure public data types for Tauri-compatible scoped filesystem operations.
+namespace web_fs
+
+@derive(Copy, Eq, Show)
+pub enum BaseDirectory {
+    AppData
+    AppConfig
+    AppCache
+    AppLocalData
+    Config
+    Cache
+    Data
+    Desktop
+    Document
+    Download
+    Home
+    Temp
+    Resource
+}
+
+@derive(Eq, Show)
+pub struct BaseDirEntry {
+    pub directory: BaseDirectory
+    pub root: str
+}
+
+@derive(Eq, Show)
+pub struct BaseDirMap {
+    pub entries: Vec<BaseDirEntry>
+}
+
+@derive(Copy, Eq, Show)
+pub struct FileStat {
+    pub size: u64
+    pub is_file: bool
+    pub is_dir: bool
+}
+
+@derive(Eq, Show)
+pub struct DirEntryInfo {
+    pub name: str
+    pub is_file: bool
+    pub is_dir: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum WatchEventKind {
+    Created
+    Modified
+    Removed
+    Other
+}
+
+@derive(Eq, Show)
+pub struct WatchEvent {
+    pub path: str
+    pub kind: WatchEventKind
+}
+
+@derive(Eq, Show)
+pub struct WatchSpec {
+    pub path: str
+    pub recursive: bool
+    pub delay_ms: u64
+}
+
+pub fn WatchSpec.new(path: str, recursive: bool, delay_ms: u64) -> WatchSpec {
+    WatchSpec { path: path.clone(), recursive, delay_ms }
+}

@@ -10,18 +10,20 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "bloody": "bloody-web"
   },
   "dependencies": {
-    "@bloody-web/api": "file:../../sdk",
+    "@bloody-web/api": "^0.1.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
+    "@bloody-web/cli": "^0.1.0",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.4.0",
-    "typescript": "^7.1.2",
+    "typescript": "^5.9.3",
     "vite": "^8.4.6"
   }
 }

@@ -1,0 +1,436 @@
+// Headless tests for SQL URL policy, query guards, migrations, and in-memory stub.
+namespace web_sql
+
+priv fn tests_url_kind(policy: SqlPolicy, url: str) -> SqlErrorKind {
+    try {
+        let _ = SqlPolicy.resolve_url(policy, url)?
+        .Unknown
+    } catch {
+        err => err.kind
+    }
+}
+
+priv fn tests_query_kind(policy: SqlPolicy, sql: str) -> SqlErrorKind {
+    try {
+        SqlPolicy.validate_query(policy, sql)?
+        .Unknown
+    } catch {
+        err => err.kind
+    }
+}
+
+priv fn tests_query_ok(policy: SqlPolicy, sql: str) -> bool {
+    tests_query_kind(policy, sql) == .Unknown
+}
+
+priv fn tests_one_int(value: i64) -> Vec<SqlValue> {
+    let params = Vec.new<SqlValue>()
+    params.push(.Int(value))
+    params
+}
+
+priv fn tests_text_only(value: str) -> Vec<SqlValue> {
+    let params = Vec.new<SqlValue>()
+    params.push(.Text(value.clone()))
+    params
+}
+
+priv fn tests_int_plus_text(number: i64, text: str) -> Vec<SqlValue> {
+    let params = Vec.new<SqlValue>()
+    params.push(.Int(number))
+    params.push(.Text(text.clone()))
+    params
+}
+
+priv fn tests_text_plus_int(text: str, number: i64) -> Vec<SqlValue> {
+    let params = Vec.new<SqlValue>()
+    params.push(.Text(text.clone()))
+    params.push(.Int(number))
+    params
+}
+
+priv fn tests_text_is(row: SqlRow, index: u64, expected: str) -> bool {
+    match SqlRow.text(row, index) {
+        .Some(actual) => actual == expected
+        .None => false
+    }
+}
+
+priv fn tests_int_is(row: SqlRow, index: u64, expected: i64) -> bool {
+    match SqlRow.int(row, index) {
+        .Some(actual) => actual == expected
+        .None => false
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tests_hot_policy_checks(policy: SqlPolicy, safe: str, injected: str) -> bool {
+    tests_query_kind(policy, safe) == .Unknown
+        && tests_query_kind(policy, injected) == .MultiStatementRejected
+}
+
+test "query policy guards reject injection with zero heap allocations" {
+    let scope = web_core.PathScope.new("/data/**")?
+    let policy = SqlPolicy.new(scope, SqlPolicyOptions.default())
+    assert tests_hot_policy_checks(
+        policy,
+        "SELECT * FROM users WHERE id = ?",
+        "SELECT 1; DROP TABLE users",
+    )
+}
+
+test "SqlPolicy validates sqlite URLs and rejects traversal" {
+    let scope = web_core.PathScope.new("/data/**")?
+    let policy = SqlPolicy.new(scope, SqlPolicyOptions.default())
+    assert SqlPolicy.resolve_url(policy, "sqlite:/data/app.db")? == "/data/app.db"
+    assert SqlPolicy.resolve_url(policy, "sqlite:///data/app.db")? == "/data/app.db"
+    assert tests_url_kind(policy, "postgres://data/app.db") == .InvalidUrl
+    assert tests_url_kind(policy, "sqlite:relative.db") == .InvalidUrl
+    assert tests_url_kind(policy, "sqlite:/etc/app.db") == .PathRejected
+    assert tests_url_kind(policy, "sqlite:/data/../etc/app.db") == .PathRejected
+    assert tests_url_kind(policy, "sqlite:/data/%2e%2e/app.db") == .InvalidUrl
+    assert tests_url_kind(policy, "sqlite:/data/app.db?mode=rw") == .InvalidUrl
+    assert tests_url_kind(policy, "sqlite:/data/app.db#frag") == .InvalidUrl
+    assert tests_url_kind(policy, "sqlite:") == .InvalidUrl
+    assert tests_url_kind(policy, "") == .InvalidUrl
+    assert tests_url_kind(policy, "sqlite:/data\\app.db") == .PathRejected
+}
+
+test "SqlPolicy rejects multi-statement injection under strict single statement" {
+    let scope = web_core.PathScope.new("/data/**")?
+    let strict = SqlPolicy.new(scope, SqlPolicyOptions.default())
+    assert tests_query_ok(strict, "SELECT * FROM users")
+    assert tests_query_ok(strict, "SELECT * FROM users;")
+    assert tests_query_ok(strict, "SELECT ';' AS semi FROM users")
+    assert tests_query_kind(strict, "SELECT 1; DROP TABLE users") == .MultiStatementRejected
+    assert tests_query_kind(strict, "SELECT 1; SELECT 2") == .MultiStatementRejected
+    assert tests_query_kind(strict, "SELECT 1; -- trailing\nDELETE FROM users") == .MultiStatementRejected
+    assert tests_query_kind(strict, "SELECT 1;;") == .MultiStatementRejected
+    assert tests_query_kind(strict, "SELECT 'unterminated") == .InvalidQuery
+    assert tests_query_kind(strict, "SELECT 1 /* unterminated") == .InvalidQuery
+    assert tests_query_kind(strict, "SELECT 1\x00") == .InvalidQuery
+    assert tests_query_kind(strict, "") == .InvalidQuery
+    assert tests_query_ok(strict, "DROP TABLE users")
+    let relaxed = SqlPolicy.with_strict_single_statement(strict, false)
+    assert tests_query_ok(relaxed, "SELECT 1; SELECT 2")
+    assert tests_query_kind(relaxed, "SELECT 1; DROP TABLE users") == .Unknown
+}
+
+test "SqlPolicy read-only mode rejects DDL and DML writes" {
+    let scope = web_core.PathScope.new("/data/**")?
+    let base = SqlPolicy.new(scope, SqlPolicyOptions.default())
+    let policy = SqlPolicy.with_read_only(base, true)
+    assert tests_query_ok(policy, "SELECT * FROM users WHERE id = ?")
+    assert tests_query_ok(policy, "WITH cte AS (SELECT 1) SELECT * FROM cte")
+    assert tests_query_ok(policy, "SELECT 'DELETE FROM users' AS label FROM t")
+    assert tests_query_kind(policy, "INSERT INTO users (name) VALUES (?)") == .ReadOnlyViolation
+    assert tests_query_kind(policy, "insert into users (name) values (?)") == .ReadOnlyViolation
+    assert tests_query_kind(policy, "UPDATE users SET name = ?") == .ReadOnlyViolation
+    assert tests_query_kind(policy, "DELETE FROM users") == .ReadOnlyViolation
+    assert tests_query_kind(policy, "CREATE TABLE t (id INTEGER)") == .ReadOnlyViolation
+    assert tests_query_kind(policy, "DROP TABLE users") == .ReadOnlyViolation
+    assert tests_query_kind(policy, "ALTER TABLE users ADD COLUMN age INTEGER") == .ReadOnlyViolation
+    assert tests_query_kind(policy, "PRAGMA user_version = 1") == .ReadOnlyViolation
+    assert tests_query_kind(policy, "ATTACH DATABASE 'x.db' AS x") == .ReadOnlyViolation
+    assert sql_is_read_only("SELECT * FROM users")
+    assert !sql_is_read_only("DELETE FROM users")
+    assert !sql_is_read_only("PRAGMA user_version = 1")
+}
+
+test "parameterized query validation counts placeholders outside literals" {
+    validate_parameters("SELECT * FROM users WHERE id = ? AND name = ?", 2)?
+    validate_parameters("SELECT 1", 0)?
+    assert count_query_parameters("SELECT '?' AS q FROM t")? == 0
+    assert count_query_parameters("SELECT * FROM t WHERE a = ? -- ?\n AND b = ?")? == 2
+    let mismatch = try {
+        validate_parameters("SELECT * FROM t WHERE a = ?", 0)?
+        false
+    } catch {
+        err => err.kind == .InvalidParameters
+    }
+    assert mismatch
+    let too_many = try {
+        validate_parameters("SELECT 1", MAX_PARAMETERS + 1)?
+        false
+    } catch {
+        err => err.kind == .InvalidParameters
+    }
+    assert too_many
+}
+
+test "SqlDatabaseStub runs parameterized table operations safely" {
+    let scope = web_core.PathScope.new("/data/**")?
+    let policy = SqlPolicy.new(scope, SqlPolicyOptions.default())
+    provide { SqlDatabaseStub(policy) } {
+        SqlDatabase.open("sqlite:/data/app.db")?
+        let created = SqlDatabase.execute(
+            "CREATE TABLE users (id INTEGER, name TEXT)",
+            Vec.new<SqlValue>(),
+        )?
+        assert created.rows_affected == 1
+        let first = SqlDatabase.execute(
+            "INSERT INTO users (id, name) VALUES (?, ?)",
+            tests_int_plus_text(1, "alice"),
+        )?
+        assert first.rows_affected == 1
+        assert first.last_insert_id == 1
+        let second = SqlDatabase.execute(
+            "INSERT INTO users (id, name) VALUES (?, ?)",
+            tests_int_plus_text(2, "bob"),
+        )?
+        assert second.rows_affected == 1
+        assert second.last_insert_id == 2
+        let third = SqlDatabase.execute(
+            "INSERT INTO users (name) VALUES (?)",
+            tests_text_only("carol"),
+        )?
+        assert third.rows_affected == 1
+        assert third.last_insert_id == 3
+        let all_rows = SqlDatabase.select("SELECT id, name FROM users", Vec.new<SqlValue>())?
+        assert all_rows.len() == 3
+        assert all_rows[0].columns.len() == 2
+        assert tests_int_is(all_rows[0], 0, 1)
+        assert tests_text_is(all_rows[0], 1, "alice")
+        let bob_rows = SqlDatabase.select(
+            "SELECT name FROM users WHERE id = ?",
+            tests_one_int(2),
+        )?
+        assert bob_rows.len() == 1
+        assert tests_text_is(bob_rows[0], 0, "bob")
+        let carol_rows = SqlDatabase.select(
+            "SELECT id, name FROM users WHERE name = ?",
+            tests_text_only("carol"),
+        )?
+        assert carol_rows.len() == 1
+        assert SqlRow.is_null(carol_rows[0], 0)
+        assert tests_text_is(carol_rows[0], 1, "carol")
+        let injected_text = "x'); DROP TABLE users; --"
+        let injected_insert = SqlDatabase.execute(
+            "INSERT INTO users (name) VALUES (?)",
+            tests_text_only(injected_text),
+        )?
+        assert injected_insert.rows_affected == 1
+        let injected_found = SqlDatabase.select(
+            "SELECT name FROM users WHERE name = ?",
+            tests_text_only(injected_text),
+        )?
+        assert injected_found.len() == 1
+        assert tests_text_is(injected_found[0], 0, injected_text)
+        let multi = try {
+            let _ = SqlDatabase.select(
+                "SELECT * FROM users; DROP TABLE users",
+                Vec.new<SqlValue>(),
+            )?
+            false
+        } catch {
+            err => err.kind == .MultiStatementRejected
+        }
+        assert multi
+        let mismatch = try {
+            let _ = SqlDatabase.select(
+                "SELECT * FROM users WHERE id = ?",
+                Vec.new<SqlValue>(),
+            )?
+            false
+        } catch {
+            err => err.kind == .InvalidParameters
+        }
+        assert mismatch
+        let updated = SqlDatabase.execute(
+            "UPDATE users SET name = ? WHERE id = ?",
+            tests_text_plus_int("robert", 2),
+        )?
+        assert updated.rows_affected == 1
+        let robert_rows = SqlDatabase.select(
+            "SELECT name FROM users WHERE id = ?",
+            tests_one_int(2),
+        )?
+        assert tests_text_is(robert_rows[0], 0, "robert")
+        let deleted = SqlDatabase.execute(
+            "DELETE FROM users WHERE id = ?",
+            tests_one_int(1),
+        )?
+        assert deleted.rows_affected == 1
+        let remaining = SqlDatabase.select("SELECT * FROM users", Vec.new<SqlValue>())?
+        assert remaining.len() == 3
+        let missing_table = try {
+            let _ = SqlDatabase.execute(
+                "INSERT INTO ghosts (id) VALUES (?)",
+                tests_one_int(9),
+            )?
+            false
+        } catch {
+            err => err.kind == .TableNotFound
+        }
+        assert missing_table
+        SqlDatabase.close()?
+        let closed = try {
+            let _ = SqlDatabase.execute("DELETE FROM users", Vec.new<SqlValue>())?
+            false
+        } catch {
+            err => err.kind == .NotOpen
+        }
+        assert closed
+        let double_close = try {
+            SqlDatabase.close()?
+            false
+        } catch {
+            err => err.kind == .NotOpen
+        }
+        assert double_close
+        SqlDatabase.open("sqlite:/data/app.db")?
+        let reopen = try {
+            SqlDatabase.open("sqlite:/data/app.db")?
+            false
+        } catch {
+            err => err.kind == .AlreadyOpen
+        }
+        assert reopen
+        SqlDatabase.close()?
+    }
+}
+
+test "SqlDatabaseStub applies migrations in order idempotently" {
+    let scope = web_core.PathScope.new("/data/**")?
+    let policy = SqlPolicy.new(scope, SqlPolicyOptions.default())
+    let migrations = Vec.new<Migration>()
+    migrations.push(Migration.new(
+        2,
+        "seed users and logs",
+        "INSERT INTO users (id, name) VALUES (1, 'alice'); CREATE TABLE logs (id INTEGER, msg TEXT)",
+    ))
+    migrations.push(Migration.new(
+        1,
+        "create users",
+        "CREATE TABLE users (id INTEGER, name TEXT)",
+    ))
+    provide { SqlDatabaseStub(policy) } {
+        SqlDatabase.open("sqlite:/data/app.db")?
+        let first = SqlDatabase.apply_migrations(migrations)?
+        assert first.rows_affected == 2
+        assert first.last_insert_id == 2
+        let users = SqlDatabase.select("SELECT name FROM users", Vec.new<SqlValue>())?
+        assert users.len() == 1
+        assert tests_text_is(users[0], 0, "alice")
+        let logs = SqlDatabase.select("SELECT id, msg FROM logs", Vec.new<SqlValue>())?
+        assert logs.len() == 0
+        let again = SqlDatabase.apply_migrations(migrations)?
+        assert again.rows_affected == 0
+        assert again.last_insert_id == 0
+        let still_one = SqlDatabase.select("SELECT name FROM users", Vec.new<SqlValue>())?
+        assert still_one.len() == 1
+        let log_insert = SqlDatabase.execute(
+            "INSERT INTO logs (id, msg) VALUES (?, ?)",
+            tests_int_plus_text(1, "ready"),
+        )?
+        assert log_insert.rows_affected == 1
+        let dup = Vec.new<Migration>()
+        dup.push(Migration.new(5, "a", "CREATE TABLE dup_a (id INTEGER)"))
+        dup.push(Migration.new(5, "b", "CREATE TABLE dup_b (id INTEGER)"))
+        let duplicate_version = try {
+            let _ = SqlDatabase.apply_migrations(dup)?
+            false
+        } catch {
+            err => err.kind == .InvalidMigration
+        }
+        assert duplicate_version
+        let zero_version = try {
+            let bad = Vec.new<Migration>()
+            bad.push(Migration.new(0, "zero", "CREATE TABLE zero_a (id INTEGER)"))
+            let _ = SqlDatabase.apply_migrations(bad)?
+            false
+        } catch {
+            err => err.kind == .InvalidMigration
+        }
+        assert zero_version
+        let failed = try {
+            let bad = Vec.new<Migration>()
+            bad.push(Migration.new(9, "broken", "CREATE TABLE"))
+            let _ = SqlDatabase.apply_migrations(bad)?
+            false
+        } catch {
+            err => err.kind == .MigrationFailed
+        }
+        assert failed
+        SqlDatabase.close()?
+    }
+}
+
+test "SqlDatabaseStub rejects writes under a read-only policy" {
+    let scope = web_core.PathScope.new("/data/**")?
+    let base = SqlPolicy.new(scope, SqlPolicyOptions.default())
+    let policy = SqlPolicy.with_read_only(base, true)
+    provide { SqlDatabaseStub(policy) } {
+        SqlDatabase.open("sqlite:/data/app.db")?
+        let create_denied = try {
+            let _ = SqlDatabase.execute(
+                "CREATE TABLE items (id INTEGER)",
+                Vec.new<SqlValue>(),
+            )?
+            false
+        } catch {
+            err => err.kind == .ReadOnlyViolation
+        }
+        assert create_denied
+        let insert_denied = try {
+            let _ = SqlDatabase.execute(
+                "INSERT INTO items (id) VALUES (?)",
+                tests_one_int(1),
+            )?
+            false
+        } catch {
+            err => err.kind == .ReadOnlyViolation
+        }
+        assert insert_denied
+        let migration_denied = try {
+            let migs = Vec.new<Migration>()
+            migs.push(Migration.new(1, "init", "CREATE TABLE items (id INTEGER)"))
+            let _ = SqlDatabase.apply_migrations(migs)?
+            false
+        } catch {
+            err => err.kind == .ReadOnlyViolation
+        }
+        assert migration_denied
+        let select_allowed = try {
+            let _ = SqlDatabase.select("SELECT * FROM items", Vec.new<SqlValue>())?
+            false
+        } catch {
+            err => err.kind == .TableNotFound
+        }
+        assert select_allowed
+        SqlDatabase.close()?
+    }
+}
+
+test "SqlDatabaseStub validates migration input fields" {
+    let migrated = Migration.new(3, "bad", "SELECT 1")
+    let empty_description = try {
+        Migration.new(4, "", "CREATE TABLE empty_desc (id INTEGER)").validate()?
+        false
+    } catch {
+        err => err.kind == .InvalidMigration
+    }
+    assert empty_description
+    let zero = try {
+        Migration.new(0, "zero", "CREATE TABLE zero (id INTEGER)").validate()?
+        false
+    } catch {
+        err => err.kind == .InvalidMigration
+    }
+    assert zero
+    let empty_sql = try {
+        Migration.new(1, "empty", "").validate()?
+        false
+    } catch {
+        err => err.kind == .InvalidMigration
+    }
+    assert empty_sql
+    let control = try {
+        Migration.new(2, "bad\ndesc", "SELECT 1").validate()?
+        false
+    } catch {
+        err => err.kind == .InvalidMigration
+    }
+    assert control
+    migrated.validate()?
+}

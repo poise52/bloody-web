@@ -1,0 +1,469 @@
+// Global shortcut parsing, normalization, conflict registry, and pure Blood host stub.
+namespace web_shortcuts
+
+pub const MAX_SHORTCUT_BYTES: u64 = 64
+pub const MOD_CTRL: u32 = 1
+pub const MOD_ALT: u32 = 2
+pub const MOD_SHIFT: u32 = 4
+pub const MOD_SUPER: u32 = 8
+pub const MOD_ALL: u32 = 15
+
+@derive(Copy, Eq, Show)
+pub struct ModifierBits {
+    pub bits: u32
+}
+
+@derive(Eq, Show)
+pub struct ShortcutSpec {
+    pub modifiers: ModifierBits
+    pub key: str
+    pub normalized: str
+}
+
+pub fn cmd_or_ctrl_bit() -> u32 {
+    match std.os.target() {
+        .MacOs => MOD_SUPER
+        .Windows => MOD_CTRL
+        .Linux => MOD_CTRL
+        .Wasm => MOD_CTRL
+    }
+}
+
+pub fn cmd_or_ctrl_label() -> str {
+    match std.os.target() {
+        .MacOs => "Super"
+        .Windows => "Ctrl"
+        .Linux => "Ctrl"
+        .Wasm => "Ctrl"
+    }
+}
+
+pub fn ModifierBits.empty() -> ModifierBits {
+    ModifierBits { bits: 0 }
+}
+
+pub fn ModifierBits.ctrl(modifiers: ModifierBits) -> bool {
+    (modifiers.bits & MOD_CTRL) != 0
+}
+
+pub fn ModifierBits.alt(modifiers: ModifierBits) -> bool {
+    (modifiers.bits & MOD_ALT) != 0
+}
+
+pub fn ModifierBits.shift(modifiers: ModifierBits) -> bool {
+    (modifiers.bits & MOD_SHIFT) != 0
+}
+
+pub fn ModifierBits.super(modifiers: ModifierBits) -> bool {
+    (modifiers.bits & MOD_SUPER) != 0
+}
+
+pub fn ModifierBits.raw(modifiers: ModifierBits) -> u32 {
+    modifiers.bits
+}
+
+pub fn ModifierBits.with_bit(modifiers: ModifierBits, bit: u32) -> ModifierBits {
+    ModifierBits { bits: modifiers.bits | bit }
+}
+
+priv fn shortcuts_is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn shortcuts_is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn shortcuts_is_ascii_alnum(b: u8) -> bool {
+    shortcuts_is_ascii_alpha(b) || shortcuts_is_ascii_digit(b)
+}
+
+priv fn shortcuts_ascii_upper(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' {
+        b - 32
+    } else {
+        b
+    }
+}
+
+priv fn shortcuts_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+priv fn shortcuts_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if shortcuts_ascii_lower(a.byte(i)) != shortcuts_ascii_lower(b.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn shortcuts_invalid(detail: str) -> web_core.WebError {
+    web_core.WebError { kind: .InvalidPayload, detail: detail.clone() }
+}
+
+priv fn shortcuts_modifier_bit(token: str) -> Option<u32> {
+    if token == "Ctrl" || token == "Control" {
+        return .Some(MOD_CTRL)
+    }
+    if token == "Alt" || token == "Option" {
+        return .Some(MOD_ALT)
+    }
+    if token == "Shift" {
+        return .Some(MOD_SHIFT)
+    }
+    if token == "Super" || token == "Cmd" || token == "Command" || token == "Meta" {
+        return .Some(MOD_SUPER)
+    }
+    if token == "CmdOrCtrl" || token == "CommandOrControl" {
+        return .Some(cmd_or_ctrl_bit())
+    }
+    .None
+}
+
+priv fn shortcuts_named_key(token: str) -> Option<str> {
+    if shortcuts_eq_ignore_case(token, "Space") {
+        return .Some("Space")
+    }
+    if shortcuts_eq_ignore_case(token, "Enter") || shortcuts_eq_ignore_case(token, "Return") {
+        return .Some("Enter")
+    }
+    if shortcuts_eq_ignore_case(token, "Escape") || shortcuts_eq_ignore_case(token, "Esc") {
+        return .Some("Escape")
+    }
+    if shortcuts_eq_ignore_case(token, "Tab") {
+        return .Some("Tab")
+    }
+    if shortcuts_eq_ignore_case(token, "Backspace") {
+        return .Some("Backspace")
+    }
+    if shortcuts_eq_ignore_case(token, "Delete") || shortcuts_eq_ignore_case(token, "Del") {
+        return .Some("Delete")
+    }
+    if shortcuts_eq_ignore_case(token, "Insert") {
+        return .Some("Insert")
+    }
+    if shortcuts_eq_ignore_case(token, "Up") {
+        return .Some("Up")
+    }
+    if shortcuts_eq_ignore_case(token, "Down") {
+        return .Some("Down")
+    }
+    if shortcuts_eq_ignore_case(token, "Left") {
+        return .Some("Left")
+    }
+    if shortcuts_eq_ignore_case(token, "Right") {
+        return .Some("Right")
+    }
+    if shortcuts_eq_ignore_case(token, "Home") {
+        return .Some("Home")
+    }
+    if shortcuts_eq_ignore_case(token, "End") {
+        return .Some("End")
+    }
+    if shortcuts_eq_ignore_case(token, "PageUp") {
+        return .Some("PageUp")
+    }
+    if shortcuts_eq_ignore_case(token, "PageDown") {
+        return .Some("PageDown")
+    }
+    .None
+}
+
+priv fn shortcuts_function_key_value(token: str) -> Option<u64> {
+    let n = token.len()
+    if n < 2 || n > 3 {
+        return .None
+    }
+    if shortcuts_ascii_upper(token.byte(0)) != 'F' {
+        return .None
+    }
+    if n == 3 && token.byte(1) == '0' {
+        return .None
+    }
+    let value: u64 = 0
+    let i: u64 = 1
+    while i < n {
+        let b = token.byte(i)
+        if !shortcuts_is_ascii_digit(b) {
+            return .None
+        }
+        value = value * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    if value < 1 || value > 24 {
+        return .None
+    }
+    .Some(value)
+}
+
+priv fn shortcuts_normalize_key(token: str) -> Option<str> {
+    let n = token.len()
+    if n == 0 {
+        return .None
+    }
+    if n == 1 {
+        let b = token.byte(0)
+        if !shortcuts_is_ascii_alnum(b) {
+            return .None
+        }
+        let out = std.bytes.Bytes.with_capacity(1)
+        out.push_byte(shortcuts_ascii_upper(b))
+        return .Some(out.to_str() ?? "")
+    }
+    let function_value: Option<u64> = if n == 2 || n == 3 {
+        shortcuts_function_key_value(token)
+    } else {
+        .None
+    }
+    match function_value {
+        .Some(value) => return .Some("F$value")
+        .None => ()
+    }
+    shortcuts_named_key(token)
+}
+
+priv fn shortcuts_append_part(mut out: std.bytes.Bytes, part: str) {
+    if out.len() > 0 {
+        out.push_byte('+')
+    }
+    out.push_str(part)
+}
+
+priv fn shortcuts_normalize_combo(modifiers: ModifierBits, key: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(32)
+    if modifiers.ctrl() {
+        shortcuts_append_part(mut out, "Ctrl")
+    }
+    if modifiers.alt() {
+        shortcuts_append_part(mut out, "Alt")
+    }
+    if modifiers.shift() {
+        shortcuts_append_part(mut out, "Shift")
+    }
+    if modifiers.super() {
+        shortcuts_append_part(mut out, "Super")
+    }
+    shortcuts_append_part(mut out, key)
+    out.to_str() ?? ""
+}
+
+priv fn shortcuts_validate_spec(spec: ShortcutSpec) -> () fails { web_core.WebError } {
+    if spec.modifiers.bits == 0 || (spec.modifiers.bits & ~MOD_ALL) != 0 {
+        fail shortcuts_invalid("shortcut modifiers are invalid")
+    }
+    match shortcuts_normalize_key(spec.key) {
+        .Some(canonical) => {
+            if canonical != spec.key {
+                fail shortcuts_invalid("shortcut key is not canonical")
+            }
+        }
+        .None => fail shortcuts_invalid("shortcut key is invalid")
+    }
+    let expected = shortcuts_normalize_combo(spec.modifiers, spec.key)
+    if expected != spec.normalized {
+        fail shortcuts_invalid("shortcut normalized form is inconsistent")
+    }
+}
+
+pub fn parse_shortcut(raw: str) -> ShortcutSpec fails { web_core.WebError } {
+    let n = raw.len()
+    if n == 0 {
+        fail shortcuts_invalid("shortcut must not be empty")
+    }
+    if n > MAX_SHORTCUT_BYTES {
+        fail shortcuts_invalid("shortcut exceeds 64 bytes")
+    }
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if b < 33 || b > 126 {
+            fail shortcuts_invalid("shortcut contains invalid characters")
+        }
+        i += 1
+    }
+    if raw.byte(0) == '+' {
+        fail shortcuts_invalid("shortcut has an empty modifier")
+    }
+    if raw.byte(n - 1) == '+' {
+        fail shortcuts_invalid("shortcut is missing a key")
+    }
+    let parts = raw.split("+")
+    if parts.len() < 2 {
+        fail shortcuts_invalid("shortcut requires a modifier and key")
+    }
+    let bits: u32 = 0
+    let k: u64 = 0
+    while k + 1 < parts.len() {
+        let token = parts[k]
+        let bit = match shortcuts_modifier_bit(token) {
+            .Some(value) => value
+            .None => fail shortcuts_invalid("shortcut has an unknown or empty modifier")
+        }
+        if (bits & bit) != 0 {
+            fail shortcuts_invalid("shortcut repeats a modifier")
+        }
+        bits = bits | bit
+        k += 1
+    }
+    if bits == 0 {
+        fail shortcuts_invalid("shortcut requires at least one modifier")
+    }
+    let key_token = parts[parts.len() - 1]
+    let key = match shortcuts_normalize_key(key_token) {
+        .Some(canonical) => canonical
+        .None => fail shortcuts_invalid("shortcut has an invalid or missing key")
+    }
+    let modifiers = ModifierBits { bits: bits }
+    let normalized = shortcuts_normalize_combo(modifiers, key)
+    ShortcutSpec {
+        modifiers: modifiers
+        key: key
+        normalized: normalized
+    }
+}
+
+@derive(Eq, Show)
+pub struct ShortcutRegistry {
+    priv entries: Vec<ShortcutSpec>
+}
+
+pub fn ShortcutRegistry.new() -> ShortcutRegistry {
+    ShortcutRegistry { entries: Vec.new<ShortcutSpec>() }
+}
+
+pub fn ShortcutRegistry.len(registry: ShortcutRegistry) -> u64 {
+    registry.entries.len()
+}
+
+pub fn ShortcutRegistry.is_registered(registry: ShortcutRegistry, normalized: str) -> bool {
+    let i: u64 = 0
+    while i < registry.entries.len() {
+        if registry.entries[i].normalized == normalized {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn ShortcutRegistry.lookup(registry: ShortcutRegistry, normalized: str) -> Option<ShortcutSpec> {
+    let i: u64 = 0
+    while i < registry.entries.len() {
+        if registry.entries[i].normalized == normalized {
+            return .Some(registry.entries[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn ShortcutRegistry.register(
+    mut registry: ShortcutRegistry,
+    spec: ShortcutSpec,
+) -> () fails { web_core.WebError } {
+    shortcuts_validate_spec(spec)?
+    if ShortcutRegistry.is_registered(registry, spec.normalized) {
+        fail shortcuts_invalid("shortcut conflicts with an existing registration")
+    }
+    registry.entries.push(spec.clone())
+}
+
+pub fn ShortcutRegistry.unregister(mut registry: ShortcutRegistry, normalized: str) -> bool {
+    let idx: Option<u64> = .None
+    for i in 0..registry.entries.len() {
+        if idx is .None && registry.entries[i].normalized == normalized {
+            idx = .Some(i)
+        }
+    }
+    if idx is .Some(i) {
+        let removed = try {
+            registry.entries.swap_remove(i)?
+        } catch {
+            std.NotFound { .. } => return false
+        }
+        return removed.normalized == normalized
+    }
+    false
+}
+
+pub fn ShortcutRegistry.unregister_all(mut registry: ShortcutRegistry) -> () {
+    registry.entries.clear()
+}
+
+pub service GlobalShortcutHost {
+    fn register(spec: ShortcutSpec) -> () fails { web_core.WebError }
+    fn unregister(spec: ShortcutSpec) -> bool
+    fn unregister_all() -> ()
+    fn is_registered(spec: ShortcutSpec) -> bool
+}
+
+priv fn shortcuts_stub_register(
+    registry: std.sync.Shared<std.sync.Mutex<ShortcutRegistry>>,
+    spec: ShortcutSpec,
+) -> () fails { web_core.WebError } {
+    std.sync.Shared.with_mutex<ShortcutRegistry, ()>(registry, |mut state: ShortcutRegistry| {
+        ShortcutRegistry.register(mut state, spec)?
+    })
+}
+
+priv fn shortcuts_stub_unregister(
+    registry: std.sync.Shared<std.sync.Mutex<ShortcutRegistry>>,
+    normalized: str,
+) -> bool {
+    let removed = false
+    std.sync.Shared.with_mutex<ShortcutRegistry, ()>(registry, |mut state: ShortcutRegistry| {
+        removed = ShortcutRegistry.unregister(mut state, normalized)
+    })
+    removed
+}
+
+priv fn shortcuts_stub_unregister_all(
+    registry: std.sync.Shared<std.sync.Mutex<ShortcutRegistry>>,
+) -> () {
+    std.sync.Shared.with_mutex<ShortcutRegistry, ()>(registry, |mut state: ShortcutRegistry| {
+        ShortcutRegistry.unregister_all(mut state)
+    })
+}
+
+priv fn shortcuts_stub_is_registered(
+    registry: std.sync.Shared<std.sync.Mutex<ShortcutRegistry>>,
+    normalized: str,
+) -> bool {
+    let present = false
+    std.sync.Shared.with_mutex<ShortcutRegistry, ()>(registry, |mut state: ShortcutRegistry| {
+        present = ShortcutRegistry.is_registered(state, normalized)
+    })
+    present
+}
+
+pub layer GlobalShortcutStub: GlobalShortcutHost {
+    let registry: std.sync.Shared<std.sync.Mutex<ShortcutRegistry>> =
+        std.sync.Shared.new_mutex<ShortcutRegistry>(ShortcutRegistry.new())
+
+    fn register(spec: ShortcutSpec) -> () fails { web_core.WebError } {
+        shortcuts_stub_register(registry, spec)?
+    }
+
+    fn unregister(spec: ShortcutSpec) -> bool {
+        shortcuts_stub_unregister(registry, spec.normalized)
+    }
+
+    fn unregister_all() -> () {
+        shortcuts_stub_unregister_all(registry)
+    }
+
+    fn is_registered(spec: ShortcutSpec) -> bool {
+        shortcuts_stub_is_registered(registry, spec.normalized)
+    }
+}

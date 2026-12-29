@@ -1,0 +1,26 @@
+{
+  "name": "bloody-web-template-solid",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "bloody": "bloody-web"
+  },
+  "dependencies": {
+    "@bloody-web/api": "^0.1.0",
+    "solid-js": "^1.9.21"
+  },
+  "devDependencies": {
+    "@bloody-web/cli": "^0.1.0",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.6",
+    "vite-plugin-solid": "^2.11.17"
+  }
+}

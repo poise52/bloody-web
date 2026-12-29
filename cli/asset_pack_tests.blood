@@ -1,0 +1,168 @@
+// Headless tests for static asset packing, sorting, ETag hashing, and C23 output.
+namespace cli
+
+priv fn asset_pack_test_index_of(text: str, needle: str) -> u64 {
+    try {
+        text.find(needle)?
+    } catch {
+        std.NotFound {} => 0
+    }
+}
+
+priv fn asset_pack_test_rejects(
+    dist_dir: str,
+    out_path: str,
+    expected: AssetPackErrorKind,
+) -> bool needs { std.sys.Fs } {
+    try {
+        pack_frontend_assets(dist_dir, out_path)?
+        false
+    } catch {
+        err => err.kind == expected
+    }
+}
+
+priv fn asset_pack_test_body_after_header(text: str) -> str {
+    let first = asset_pack_test_index_of(text, "\n")
+    let rest = text[first + 1..].clone()
+    let second = asset_pack_test_index_of(rest, "\n")
+    rest[second + 1..].clone()
+}
+
+test "fnv1a64 weak etag vectors are deterministic" {
+    assert fnv1a64(b"") == FNV1A64_OFFSET_BASIS
+    assert etag_hex(b"") == "cbf29ce484222325"
+    assert etag_hex(b"a") == "af63dc4c8601ec8c"
+    assert etag_hex(b"hello") == "a430d84680aabd0b"
+    assert weak_etag(b"hello") == "W/\"a430d84680aabd0b\""
+    assert fnv1a64(b"hello") == fnv1a64(b"hello")
+    assert etag_hex(b"hello") != etag_hex(b"hellp")
+    assert MAX_ASSET_FILE_BYTES == 33_554_432
+    assert MAX_ASSET_FILES == 4096
+}
+
+test "collect_packed_assets sorts paths and attaches mime and etag" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("dist/assets")?
+        std.sys.Fs.write("dist/index.html", std.bytes.of_str("<html>"))?
+        std.sys.Fs.write("dist/assets/app.js", std.bytes.of_str("console.log(1)"))?
+        std.sys.Fs.write("dist/assets/site.css", std.bytes.of_str("body{}"))?
+        let assets = collect_packed_assets("dist")?
+        assert assets.len() == 3
+        assert assets[0].path == "/assets/app.js"
+        assert assets[0].mime == "text/javascript; charset=utf-8"
+        assert assets[0].size == 14
+        assert assets[0].etag_hex == "a7c5636e921e0630"
+        assert assets[0].etag == "W/\"a7c5636e921e0630\""
+        assert assets[1].path == "/assets/site.css"
+        assert assets[1].mime == "text/css; charset=utf-8"
+        assert assets[1].etag_hex == etag_hex(assets[1].body)
+        assert assets[2].path == "/index.html"
+        assert assets[2].mime == "text/html; charset=utf-8"
+        assert assets[2].etag_hex == "097bcbf0bb71c6b8"
+        assert assets[2].etag == weak_etag(assets[2].body)
+    }
+}
+
+test "pack_frontend_assets emits valid C23 table and binary search lookup" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("dist/assets")?
+        std.sys.Fs.write("dist/index.html", std.bytes.of_str("<html>"))?
+        std.sys.Fs.write("dist/assets/app.js", std.bytes.of_str("console.log(1)"))?
+        pack_frontend_assets("dist", "bw_assets.c")?
+        let text = std.sys.Fs.read_text("bw_assets.c")?
+        let lines = text.lines()
+        assert lines.len() > 3
+        assert lines[0].starts_with("// ")
+        assert lines[1].starts_with("// ")
+        assert !lines[2].starts_with("//")
+        let body = asset_pack_test_body_after_header(text)
+        assert !body.contains("//")
+        assert !body.contains("/*")
+        assert body.contains("#include <stddef.h>")
+        assert body.contains("#include <stdint.h>")
+        assert body.contains("#include <string.h>")
+        assert body.contains("typedef struct bw_embedded_asset {")
+        assert body.contains("} bw_embedded_asset;")
+        assert body.contains("const bw_embedded_asset bw_embedded_assets[] = {")
+        assert body.contains("bw_embedded_asset_lookup(const char *path, size_t path_len)")
+        assert body.contains("while (lo < hi)")
+        assert body.contains("size_t mid = lo + (hi - lo) / 2;")
+        assert body.contains("memcmp(path, asset->path, common)")
+        assert body.contains("\"/assets/app.js\"")
+        assert body.contains("\"/index.html\"")
+        assert body.contains("\"text/javascript; charset=utf-8\"")
+        assert body.contains("\"text/html; charset=utf-8\"")
+        assert body.contains("\"W/\\\"a7c5636e921e0630\\\"\"")
+        assert body.contains("0x3c,0x68,0x74,0x6d,0x6c,0x3e,")
+        let app_pos = asset_pack_test_index_of(body, "\"/assets/app.js\"")
+        let index_pos = asset_pack_test_index_of(body, "\"/index.html\"")
+        assert app_pos > 0
+        assert index_pos > app_pos
+    }
+}
+
+test "pack_frontend_assets is deterministic across repeated runs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("dist/sub")?
+        std.sys.Fs.write("dist/sub/b.txt", std.bytes.of_str("beta"))?
+        std.sys.Fs.write("dist/a.txt", std.bytes.of_str("alpha"))?
+        pack_frontend_assets("dist", "first.c")?
+        pack_frontend_assets("dist", "second.c")?
+        let first = std.sys.Fs.read_text("first.c")?
+        let second = std.sys.Fs.read_text("second.c")?
+        assert first == second
+        let body = asset_pack_test_body_after_header(first)
+        let a_pos = asset_pack_test_index_of(body, "\"/a.txt\"")
+        let b_pos = asset_pack_test_index_of(body, "\"/sub/b.txt\"")
+        assert a_pos > 0
+        assert b_pos > a_pos
+    }
+}
+
+test "pack_frontend_assets rejects empty asset directories" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("empty")?
+        assert asset_pack_test_rejects("empty", "out.c", .EmptyAssets)
+        assert !std.sys.Fs.exists("out.c")?
+    }
+}
+
+test "pack_frontend_assets rejects traversal and unsafe paths" {
+    provide { std.sys.MemFs } {
+        assert asset_pack_normalize_rel("../secret").is_none()
+        assert asset_pack_normalize_rel("assets/../secret").is_none()
+        assert asset_pack_normalize_rel("/absolute").is_none()
+        assert asset_pack_normalize_rel("assets\\evil").is_none()
+        assert asset_pack_normalize_rel("assets/%2e%2e/evil").is_none()
+        assert asset_pack_normalize_rel("index.html").is_some()
+        assert !asset_pack_validate_name("..")
+        assert !asset_pack_validate_name(".")
+        assert !asset_pack_validate_name("a/b")
+        assert !asset_pack_validate_name("a\\b")
+        assert asset_pack_validate_name("index.html")
+        std.sys.Fs.make_dir_all("dist")?
+        std.sys.Fs.write("dist/index.html", std.bytes.of_str("<html>"))?
+        assert asset_pack_test_rejects("../outside", "out.c", .UnsafePath)
+        assert asset_pack_test_rejects("dist/../dist", "out.c", .UnsafePath)
+        assert asset_pack_test_rejects("dist", "", .UnsafePath)
+        assert !std.sys.Fs.exists("out.c")?
+    }
+}
+
+test "pack_frontend_assets rejects symbolic links inside the asset tree" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("dist")?
+        std.sys.Fs.write("secret.txt", std.bytes.of_str("secret"))?
+        std.sys.Fs.symlink("secret.txt", "dist/link.txt")?
+        assert asset_pack_test_rejects("dist", "out.c", .SymlinkRejected)
+        assert !std.sys.Fs.exists("out.c")?
+    }
+}
+
+test "pack_frontend_assets rejects missing asset root" {
+    provide { std.sys.MemFs } {
+        assert asset_pack_test_rejects("missing", "out.c", .IoFailed)
+        assert !std.sys.Fs.exists("out.c")?
+    }
+}

@@ -1,0 +1,496 @@
+// Async IPC cancellation tokens, ordered stream channels, and targeted event routing.
+namespace web_core
+
+pub const STREAM_MAX_PENDING_CAP: u64 = 1024
+pub const MAX_CHANNEL_FAILURE_LEN: u64 = 1024
+
+@derive(Copy, Eq, Show)
+pub enum CancelState {
+    Active
+    Cancelled
+    Completed
+}
+
+@derive(Copy, Eq, Show)
+pub struct CancelToken {
+    pub call_id: u64
+    pub state: CancelState
+}
+
+pub struct CancelRegistry {
+    priv tokens: Vec<CancelToken>
+}
+
+priv fn async_cancel_index(r: CancelRegistry, call_id: u64) -> Option<u64> {
+    let i: u64 = 0
+    let n = r.tokens.len()
+    while i < n {
+        if r.tokens[i].call_id == call_id {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn CancelRegistry.new() -> CancelRegistry {
+    CancelRegistry { tokens: [] }
+}
+
+pub fn CancelRegistry.len(r: CancelRegistry) -> u64 {
+    r.tokens.len()
+}
+
+pub fn CancelRegistry.active_count(r: CancelRegistry) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < r.tokens.len() {
+        if r.tokens[i].state is .Active {
+            count = count + 1
+        }
+        i = i + 1
+    }
+    count
+}
+
+pub fn CancelRegistry.register(mut r: CancelRegistry, call_id: u64) -> bool {
+    if call_id == 0 {
+        return false
+    }
+    let existing = async_cancel_index(r, call_id)
+    if existing is .Some(_) {
+        return false
+    }
+    r.tokens.push(CancelToken {
+        call_id: call_id
+        state: .Active
+    })
+    true
+}
+
+pub fn CancelRegistry.cancel(mut r: CancelRegistry, call_id: u64) -> bool {
+    let found = async_cancel_index(r, call_id)
+    let .Some(i) = found else { return false }
+    if r.tokens[i].state is .Active {
+        r.tokens[i].state = .Cancelled
+        return true
+    }
+    false
+}
+
+pub fn CancelRegistry.is_cancelled(r: CancelRegistry, call_id: u64) -> bool {
+    let found = async_cancel_index(r, call_id)
+    let .Some(i) = found else { return false }
+    r.tokens[i].state is .Cancelled
+}
+
+pub fn CancelRegistry.complete(mut r: CancelRegistry, call_id: u64) -> bool {
+    let found = async_cancel_index(r, call_id)
+    let .Some(i) = found else { return false }
+    if r.tokens[i].state is .Completed {
+        return false
+    }
+    r.tokens[i].state = .Completed
+    true
+}
+
+pub fn CancelRegistry.state_of(r: CancelRegistry, call_id: u64) -> Option<CancelState> {
+    let found = async_cancel_index(r, call_id)
+    let .Some(i) = found else { return .None }
+    .Some(r.tokens[i].state)
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChannelStatus {
+    Open
+    Closed
+    Failed
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChannelFrameKind {
+    Json
+    Binary
+}
+
+pub struct ChannelFrame {
+    pub seq: u64
+    pub kind: ChannelFrameKind
+    pub text: str
+    pub data: Vec<u8>
+}
+
+pub struct StreamChannel {
+    priv channel_id: u64
+    priv next_seq: u64
+    priv max_pending: u64
+    priv status: ChannelStatus
+    priv failure: str
+    priv pending: Vec<ChannelFrame>
+}
+
+priv fn async_valid_json(text: str) -> bool {
+    if text.len() == 0 {
+        return false
+    }
+    let cursor = std.json.Cursor.new(text)
+    let doc = try {
+        cursor.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return false
+    }
+    if doc is .None {
+        return false
+    }
+    let extra = try {
+        cursor.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return false
+    }
+    extra is .None
+}
+
+pub fn StreamChannel.new(channel_id: u64, max_pending: u64) -> StreamChannel fails { WebError } {
+    if channel_id == 0 {
+        fail WebError { kind: .InvalidHandle, detail: "channel id must be non-zero" }
+    }
+    if max_pending == 0 || max_pending > STREAM_MAX_PENDING_CAP {
+        fail WebError { kind: .InvalidPayload, detail: "channel pending cap out of range" }
+    }
+    StreamChannel {
+        channel_id: channel_id
+        next_seq: 1
+        max_pending: max_pending
+        status: .Open
+        failure: ""
+        pending: []
+    }
+}
+
+pub fn StreamChannel.id(ch: StreamChannel) -> u64 {
+    ch.channel_id
+}
+
+pub fn StreamChannel.status(ch: StreamChannel) -> ChannelStatus {
+    ch.status
+}
+
+pub fn StreamChannel.max_pending(ch: StreamChannel) -> u64 {
+    ch.max_pending
+}
+
+pub fn StreamChannel.pending_count(ch: StreamChannel) -> u64 {
+    ch.pending.len()
+}
+
+pub fn StreamChannel.failure_reason(ch: StreamChannel) -> str {
+    ch.failure.clone()
+}
+
+pub fn StreamChannel.push_json_frame(mut ch: StreamChannel, text: str) -> bool {
+    if ch.status != .Open {
+        return false
+    }
+    if text.len() > MAX_JSONRPC_PAYLOAD || !async_valid_json(text) {
+        return false
+    }
+    if ch.pending.len() >= ch.max_pending {
+        return false
+    }
+    let seq = ch.next_seq
+    ch.next_seq = seq + 1
+    ch.pending.push(ChannelFrame {
+        seq: seq
+        kind: .Json
+        text: text.clone()
+        data: []
+    })
+    true
+}
+
+pub fn StreamChannel.push_binary_frame(mut ch: StreamChannel, data: [u8]) -> bool {
+    if ch.status != .Open {
+        return false
+    }
+    if data.len() == 0 || data.len() > BINARY_FRAME_MAX_PAYLOAD.to_u64() {
+        return false
+    }
+    if ch.pending.len() >= ch.max_pending {
+        return false
+    }
+    let seq = ch.next_seq
+    ch.next_seq = seq + 1
+    let owned: Vec<u8> = []
+    owned.push_bytes(data)
+    ch.pending.push(ChannelFrame {
+        seq: seq
+        kind: .Binary
+        text: ""
+        data: move owned
+    })
+    true
+}
+
+pub fn StreamChannel.close(mut ch: StreamChannel) -> bool {
+    if ch.status != .Open {
+        return false
+    }
+    ch.status = .Closed
+    true
+}
+
+pub fn StreamChannel.fail_channel(mut ch: StreamChannel, reason: str) -> bool {
+    if ch.status != .Open {
+        return false
+    }
+    if reason.len() == 0 || reason.len() > MAX_CHANNEL_FAILURE_LEN {
+        return false
+    }
+    ch.status = .Failed
+    ch.failure = reason.clone()
+    true
+}
+
+pub fn StreamChannel.drain_frames(mut ch: StreamChannel) -> Vec<ChannelFrame> {
+    std.mem.replace(mut ch.pending, [])
+}
+
+pub fn channel_frame_script(channel_id: u64, frame: ChannelFrame) -> str {
+    let script = ""
+    script.push("window.__BLOODY_STREAM__&&window.__BLOODY_STREAM__(")
+    script.push_u64(channel_id)
+    script.push(",")
+    script.push_u64(frame.seq)
+    script.push(",")
+    if frame.kind is .Json {
+        script.push("\"json\",JSON.parse(")
+        script.push(json_quote(frame.text))
+        script.push("))")
+    } else {
+        script.push("\"binary\",[")
+        let i: u64 = 0
+        while i < frame.data.len() {
+            if i > 0 {
+                script.push(",")
+            }
+            let b = frame.data[i]
+            script.push_u64(b.to_u64())
+            i = i + 1
+        }
+        script.push("])")
+    }
+    script
+}
+
+pub fn StreamChannel.dispatch_script(ch: StreamChannel) -> str {
+    let script = ""
+    let i: u64 = 0
+    while i < ch.pending.len() {
+        if i > 0 {
+            script.push(";")
+        }
+        script.push(channel_frame_script(ch.channel_id, ch.pending[i]))
+        i = i + 1
+    }
+    script
+}
+
+pub struct RouteSubscription {
+    pub window_id: u64
+    pub topic: str
+    pub once: bool
+}
+
+pub struct TargetedEventRouter {
+    priv pending: Vec<WebEvent>
+    priv subscriptions: Vec<RouteSubscription>
+    priv once_delivered: u64
+}
+
+priv fn async_subscription_index(
+    r: TargetedEventRouter,
+    window_id: u64,
+    topic: str,
+) -> Option<u64> {
+    let i: u64 = 0
+    let n = r.subscriptions.len()
+    while i < n {
+        if r.subscriptions[i].window_id == window_id && r.subscriptions[i].topic == topic {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn async_consume_once(mut r: TargetedEventRouter, window_id: u64, topic: str) {
+    let found = async_subscription_index(r, window_id, topic)
+    let .Some(i) = found else { return }
+    if !r.subscriptions[i].once {
+        return
+    }
+    let removed = try {
+        r.subscriptions.swap_remove(i)?
+    } catch {
+        std.NotFound { .. } => return
+    }
+    if removed.once {
+        r.once_delivered = r.once_delivered + 1
+    }
+}
+
+priv fn async_route(
+    mut r: TargetedEventRouter,
+    window_id: u64,
+    topic: str,
+    payload: str,
+) -> bool fails { WebError } {
+    validate_event(window_id, topic)?
+    r.pending.push(WebEvent {
+        window_id: window_id
+        topic: topic.clone()
+        payload: payload.clone()
+    })
+    async_consume_once(mut r, window_id, topic)
+    true
+}
+
+pub fn TargetedEventRouter.new() -> TargetedEventRouter {
+    TargetedEventRouter {
+        pending: []
+        subscriptions: []
+        once_delivered: 0
+    }
+}
+
+pub fn TargetedEventRouter.pending(r: TargetedEventRouter) -> u64 {
+    r.pending.len()
+}
+
+pub fn TargetedEventRouter.subscription_count(r: TargetedEventRouter) -> u64 {
+    r.subscriptions.len()
+}
+
+pub fn TargetedEventRouter.once_count(r: TargetedEventRouter) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < r.subscriptions.len() {
+        if r.subscriptions[i].once {
+            count = count + 1
+        }
+        i = i + 1
+    }
+    count
+}
+
+pub fn TargetedEventRouter.once_delivered(r: TargetedEventRouter) -> u64 {
+    r.once_delivered
+}
+
+pub fn TargetedEventRouter.is_subscribed(
+    r: TargetedEventRouter,
+    window_id: u64,
+    topic: str,
+) -> bool {
+    let found = async_subscription_index(r, window_id, topic)
+    if found is .Some(_) {
+        return true
+    }
+    false
+}
+
+pub fn TargetedEventRouter.subscribe(
+    mut r: TargetedEventRouter,
+    window_id: u64,
+    topic: str,
+    once: bool,
+) -> bool fails { WebError } {
+    validate_event(window_id, topic)?
+    let existing = async_subscription_index(r, window_id, topic)
+    if existing is .Some(_) {
+        return false
+    }
+    r.subscriptions.push(RouteSubscription {
+        window_id: window_id
+        topic: topic.clone()
+        once: once
+    })
+    true
+}
+
+pub fn TargetedEventRouter.subscribe_once(
+    mut r: TargetedEventRouter,
+    window_id: u64,
+    topic: str,
+) -> bool fails { WebError } {
+    let added = r.subscribe(window_id, topic, true)?
+    added
+}
+
+pub fn TargetedEventRouter.unsubscribe(
+    mut r: TargetedEventRouter,
+    window_id: u64,
+    topic: str,
+) -> bool {
+    let found = async_subscription_index(r, window_id, topic)
+    let .Some(i) = found else { return false }
+    let removed = try {
+        r.subscriptions.swap_remove(i)?
+    } catch {
+        std.NotFound { .. } => return false
+    }
+    removed.window_id == window_id && removed.topic == topic
+}
+
+pub fn TargetedEventRouter.emit_to(
+    mut r: TargetedEventRouter,
+    window_id: u64,
+    topic: str,
+    payload: str,
+) -> bool fails { WebError } {
+    let ok = async_route(mut r, window_id, topic, payload)?
+    ok
+}
+
+pub fn TargetedEventRouter.emit_all(
+    mut r: TargetedEventRouter,
+    registry: WindowRegistry,
+    topic: str,
+    payload: str,
+) -> u64 fails { WebError } {
+    if topic.len() == 0 {
+        fail WebError { kind: .InvalidPayload, detail: "event topic must not be empty" }
+    }
+    let labels = registry.all_labels()
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < labels.len() {
+        let maybe_id = registry.get_by_label(labels[i])
+        if maybe_id is .Some(window_id) {
+            async_route(mut r, window_id, topic, payload)?
+            count = count + 1
+        }
+        i = i + 1
+    }
+    count
+}
+
+pub fn TargetedEventRouter.emit_to_label(
+    mut r: TargetedEventRouter,
+    registry: WindowRegistry,
+    label: str,
+    topic: str,
+    payload: str,
+) -> bool fails { WebError } {
+    if topic.len() == 0 {
+        fail WebError { kind: .InvalidPayload, detail: "event topic must not be empty" }
+    }
+    let maybe_id = registry.get_by_label(label)
+    let .Some(window_id) = maybe_id else { return false }
+    async_route(mut r, window_id, topic, payload)?
+    true
+}
+
+pub fn TargetedEventRouter.drain(mut r: TargetedEventRouter) -> Vec<WebEvent> {
+    std.mem.replace(mut r.pending, [])
+}
