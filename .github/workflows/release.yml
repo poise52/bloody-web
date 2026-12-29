@@ -73,6 +73,18 @@ jobs:
           echo "${HOME}/.blood/bin" >> "${GITHUB_PATH}"
           "${HOME}/.blood/bin/blood" --version
 
+      - name: Fetch WebView2 C header on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $nupkg = Join-Path $env:RUNNER_TEMP 'webview2.zip'
+          $extract = Join-Path $env:RUNNER_TEMP 'webview2'
+          Invoke-WebRequest -Uri 'https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/1.0.2903.40' -OutFile $nupkg
+          Expand-Archive -Path $nupkg -DestinationPath $extract -Force
+          New-Item -ItemType Directory -Force -Path 'web_host/native/vendor' | Out-Null
+          Copy-Item (Join-Path $extract 'build/native/include/WebView2.h') 'web_host/native/vendor/WebView2.h'
+
       - name: Install Blood (Windows)
         if: runner.os == 'Windows'
         shell: pwsh

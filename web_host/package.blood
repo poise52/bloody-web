@@ -23,9 +23,9 @@ Package {
         }
         windows: Link {
             c_sources: ["native/bw_windows.c"]
-            include_dirs: ["native"]
+            include_dirs: ["native", "native/vendor"]
             c_flags: ["-std=c23", "-O3"]
-            libs: ["user32", "ole32", "shell32", "shlwapi"]
+            libs: ["user32", "ole32", "shell32", "shlwapi", "comdlg32", "dwmapi"]
         }
     }
 }
